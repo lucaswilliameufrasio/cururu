@@ -27,7 +27,9 @@ pub async fn reached(
         }
     };
     let count = crate::review_usage::paid_reviews(&history);
-    Ok((count >= max).then_some(count))
+    // Past GitHub's listed commits the count is only a floor: the limit may
+    // already be reached, so the cap holds (fail closed).
+    Ok((count >= max || !history.complete).then_some(count))
 }
 
 /// Ask for a human instead of reviewing: dismiss Cururu's earlier approval
@@ -108,6 +110,7 @@ mod tests {
     #[derive(Default)]
     struct LimitScm {
         records: Vec<UsageRecord>,
+        incomplete: bool,
         notices: Mutex<Vec<String>>,
         dismissed: Mutex<Vec<String>>,
         checks: Mutex<Vec<String>>,
@@ -124,7 +127,7 @@ mod tests {
         async fn review_usage_history(&self) -> anyhow::Result<UsageHistory> {
             Ok(UsageHistory {
                 records: self.records.clone(),
-                complete: true,
+                complete: !self.incomplete,
             })
         }
         async fn dismiss_stale_auto_approvals(&self, head: &str) -> anyhow::Result<usize> {
@@ -177,6 +180,13 @@ mod tests {
         assert_eq!(reached(&config, &scm).await.unwrap(), None);
         config.review.max_reviews_per_pr = 2;
         assert_eq!(reached(&config, &scm).await.unwrap(), Some(2));
+        // An incomplete history is only a floor: the limit holds.
+        let partial = LimitScm {
+            records: vec![record("1", false)],
+            incomplete: true,
+            ..LimitScm::default()
+        };
+        assert_eq!(reached(&config, &partial).await.unwrap(), Some(1));
 
         config.auto_approval.enabled = true;
         let decision = escalate(&config, &scm, 2).await.unwrap().unwrap();

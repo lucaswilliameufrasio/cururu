@@ -30,6 +30,9 @@ pub enum Veto {
         path: String,
         /// Changed paths matching the rule, `path` included.
         count: usize,
+        /// Those paths, for the reading guide; not part of the outputs.
+        #[serde(skip)]
+        paths: Vec<String>,
     },
     UnparsedPath {
         path: String,
@@ -272,7 +275,7 @@ fn path_vetoes(
 ) -> anyhow::Result<usize> {
     let allowed = matcher(&policy.allowed_paths)?;
     let blocked = matcher(&policy.blocked_paths)?;
-    let mut human_rules: std::collections::BTreeMap<usize, (String, usize)> =
+    let mut human_rules: std::collections::BTreeMap<usize, Vec<String>> =
         std::collections::BTreeMap::new();
     let mut changed_lines = 0usize;
     for file in &output.changed_files {
@@ -287,10 +290,10 @@ fn path_vetoes(
         for path in paths {
             for (index, (set, rule)) in rules.rules.iter().enumerate() {
                 if !rule.approve && set.is_match(&path) {
-                    let entry = human_rules
-                        .entry(index)
-                        .or_insert_with(|| (path.clone(), 0));
-                    entry.1 += 1;
+                    let entry = human_rules.entry(index).or_default();
+                    if !entry.contains(&path) {
+                        entry.push(path.clone());
+                    }
                 }
             }
             if let Some(index) = blocked.matches(&path).first() {
@@ -304,11 +307,12 @@ fn path_vetoes(
             }
         }
     }
-    for (index, (path, count)) in human_rules {
+    for (index, paths) in human_rules {
         vetoes.push(Veto::RuleRequiresHuman {
             purpose: rules.rules[index].1.purpose.clone(),
-            path,
-            count,
+            path: paths[0].clone(),
+            count: paths.len(),
+            paths,
         });
     }
     Ok(changed_lines)
@@ -516,6 +520,7 @@ pub fn describe(veto: &Veto, language: &str) -> String {
             purpose,
             path,
             count,
+            ..
         } => {
             let purpose = if purpose.is_empty() {
                 String::new()
@@ -548,11 +553,11 @@ pub fn describe(veto: &Veto, language: &str) -> String {
         Veto::ReviewLimitReached { count, max } => {
             if pt {
                 format!(
-                    "o PR já teve {count} review(s) do Cururu que chamaram o modelo (limite `review.max_reviews_per_pr` = {max}), então novos pushes não são revisados automaticamente; comente `/cururu review` para revisar de novo"
+                    "o PR já teve pelo menos {count} review(s) do Cururu que chamaram o modelo (limite `review.max_reviews_per_pr` = {max}), então novos pushes não são revisados automaticamente; comente `/cururu review` para revisar de novo"
                 )
             } else {
                 format!(
-                    "the PR already had {count} Cururu review(s) that called the model (limit `review.max_reviews_per_pr` = {max}), so new pushes are not reviewed automatically; comment `/cururu review` to review again"
+                    "the PR already had at least {count} Cururu review(s) that called the model (limit `review.max_reviews_per_pr` = {max}), so new pushes are not reviewed automatically; comment `/cururu review` to review again"
                 )
             }
         }
@@ -779,15 +784,26 @@ fn rest_is_covered(decision: &Decision) -> bool {
 /// files than the ones it names; empty otherwise.
 fn render_reading_guide(decision: &Decision, language: &str) -> String {
     let paths = human_review_paths(decision);
-    // A rule names its first path; the others it matched are counted.
+    // A rule names its first path; the others it matched are counted once,
+    // even when several rules or reasons name the same file.
     let mut more_by_path: std::collections::BTreeMap<&str, usize> =
         std::collections::BTreeMap::new();
+    let mut counted: std::collections::BTreeSet<&str> = paths.iter().map(String::as_str).collect();
     for veto in &decision.vetoes {
-        if let Veto::RuleRequiresHuman { path, count, .. } = veto {
-            *more_by_path.entry(path.as_str()).or_default() += count.saturating_sub(1);
+        if let Veto::RuleRequiresHuman {
+            path,
+            paths: matched,
+            ..
+        } = veto
+        {
+            for other in matched {
+                if counted.insert(other.as_str()) {
+                    *more_by_path.entry(path.as_str()).or_default() += 1;
+                }
+            }
         }
     }
-    let focus = paths.len() + more_by_path.values().sum::<usize>();
+    let focus = counted.len();
     if paths.is_empty() || decision.changed_files <= focus {
         return String::new();
     }
@@ -1393,6 +1409,11 @@ mod tests {
                 purpose: "Auth needs a person".into(),
                 path: "src/auth/m0.rs".into(),
                 count: 3,
+                paths: vec![
+                    "src/auth/m0.rs".into(),
+                    "src/auth/m1.rs".into(),
+                    "src/auth/m2.rs".into()
+                ],
             }]
         );
         assert!(describe(&decision.vetoes[0], "en").contains("and 2 more file(s)"));
@@ -1450,11 +1471,19 @@ mod tests {
         };
         let mut decision = needs_human_without_review(&config, "h", finding_at("src/a.rs"));
         decision.vetoes.push(finding_at("src/a.rs"));
-        decision.vetoes.push(Veto::RuleRequiresHuman {
-            purpose: "Auth".into(),
+        let auth = |purpose: &str| Veto::RuleRequiresHuman {
+            purpose: purpose.into(),
             path: "src/auth/x.rs".into(),
             count: 3,
-        });
+            paths: vec![
+                "src/auth/x.rs".into(),
+                "src/auth/y.rs".into(),
+                "src/auth/z.rs".into(),
+            ],
+        };
+        decision.vetoes.push(auth("Auth"));
+        // A second rule over the same files does not count them again.
+        decision.vetoes.push(auth("Security"));
         decision.changed_files = 60;
         assert_eq!(human_review_paths(&decision), ["src/a.rs", "src/auth/x.rs"]);
         let guide = render_reading_guide(&decision, "en");
@@ -1486,6 +1515,7 @@ mod tests {
                 purpose: path(),
                 path: path(),
                 count: 1,
+                paths: vec![path()],
             },
             Veto::UnparsedPath { path: path() },
             Veto::Unreviewable { path: path() },
