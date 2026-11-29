@@ -897,7 +897,18 @@ fn auto_approval_is_opt_in_and_validated() {
         (5, 50)
     );
     assert_eq!(cfg.auto_approval.block_on, crate::config::Severity::Medium);
+    assert_eq!(
+        cfg.auto_approval.mode,
+        crate::config::AutoApprovalMode::Enforce
+    );
+    cfg.merge_toml_str("version = 1\n[auto_approval]\nmode = \"observe\"\n")
+        .unwrap();
+    assert_eq!(
+        cfg.auto_approval.mode,
+        crate::config::AutoApprovalMode::Observe
+    );
     for invalid in [
+        "version = 1\n[auto_approval]\nmode = \"shadow\"\n",
         "version = 1\n[auto_approval]\nblocked_path = [\"x\"]\n",
         "version = 1\n[auto_approval]\nallowed_paths = [\"[\"]\n",
         "version = 1\n[auto_approval]\nblock_on = \"severe\"\n",

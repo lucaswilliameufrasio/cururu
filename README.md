@@ -263,7 +263,8 @@ repository's checks and run summaries before approval. See
 
 Cururu can approve clearly low-risk pull requests (for example docs-only
 changes) and ask for a human reviewer otherwise, based on deterministic rules
-in `[auto_approval]`. It is disabled by default and never merges. Run
+in `[auto_approval]`. It is disabled by default and never merges. Start with
+`mode = "observe"` to see what it would decide without approving. Run
 `cururu setup auto-approval` to preview a policy and check repository
 requirements, and `cururu status` to see which features are enabled. See
 [auto-approval](docs/auto-approval.md), including workflow outputs for your own

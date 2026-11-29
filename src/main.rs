@@ -1493,23 +1493,35 @@ fn write_auto_approval_outputs(
     result.auto_approval.as_ref().map_or_else(
         || write_auto_approval_status(config, "disabled", "[]"),
         |decision| {
-            write_auto_approval_status(
+            write_auto_approval_outputs_for(
                 config,
                 decision.status(),
+                decision.verdict(),
                 &auto_approval::reasons_json(decision, &result.language),
             )
         },
     )
 }
 
-/// Always write all three outputs so consuming workflows can rely on them.
+/// Outputs when no decision was made: the verdict equals the status.
 fn write_auto_approval_status(
     config: &AppConfig,
     status: &str,
     reasons: &str,
 ) -> anyhow::Result<()> {
+    write_auto_approval_outputs_for(config, status, status, reasons)
+}
+
+/// Always write every output so consuming workflows can rely on them.
+fn write_auto_approval_outputs_for(
+    config: &AppConfig,
+    status: &str,
+    verdict: &str,
+    reasons: &str,
+) -> anyhow::Result<()> {
     append_github_output(&format!(
-        "auto_approval={status}\nauto_approval_reasons={reasons}\npr_url={}/{}/pull/{}\n",
+        "auto_approval={status}\nauto_approval_verdict={verdict}\nauto_approval_mode={}\nauto_approval_reasons={reasons}\npr_url={}/{}/pull/{}\n",
+        config.auto_approval.mode.as_str(),
         config.source_control.web_url.trim_end_matches('/'),
         config.source_control.repository,
         config.source_control.change_request_number

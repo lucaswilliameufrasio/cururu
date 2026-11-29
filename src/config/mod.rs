@@ -15,7 +15,7 @@ mod summary;
 mod tests;
 
 pub use analysis::AnalysisConfig;
-pub use auto_approval::AutoApprovalConfig;
+pub use auto_approval::{AutoApprovalConfig, AutoApprovalMode};
 pub use codebase::CodebaseConfig;
 pub use context::ContextConfig;
 pub use github::GitHubConfig;
@@ -653,6 +653,11 @@ impl AppConfig {
         let target = &mut self.auto_approval;
         if let Some(v) = approval.enabled {
             target.enabled = v;
+        }
+        if let Some(v) = approval.mode {
+            target.mode = AutoApprovalMode::from_name(&v).with_context(|| {
+                format!("invalid auto_approval.mode: {v}; expected enforce or observe")
+            })?;
         }
         for (field, value) in [
             ("auto_approval.allowed_paths", approval.allowed_paths),

@@ -27,9 +27,9 @@ max_changed_lines = 50
 """
 
 
-def reset(path, findings=None, enabled="true", approval_status=200, reviews=None, finish="stop", required="true"):
+def reset(path, findings=None, enabled="true", approval_status=200, reviews=None, finish="stop", required="true", mode=None):
     state.clear()
-    state.update(path=path, findings=findings or [], enabled=enabled, approval_status=approval_status, finish=finish, required=required,
+    state.update(path=path, findings=findings or [], enabled=enabled, approval_status=approval_status, finish=finish, required=required, mode=mode,
                  reviews=reviews or [], posts=[], patches=[], puts=[], checks=[])
 
 
@@ -56,6 +56,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path.startswith("/repos/test/repo/contents/.cururu.toml?"):
             # enabled=None omits the section entirely, which is the default.
             section = "" if state["enabled"] is None else AUTO_APPROVAL.format(enabled=state["enabled"])
+            if state["mode"]:
+                section += f'mode = "{state["mode"]}"\n'
             self.reply(200, POLICY + APPROVAL.format(required=state["required"]) + section)
         elif self.path == "/user":
             self.reply(200, {"login": "fixture[bot]"})
@@ -140,6 +142,7 @@ with tempfile.TemporaryDirectory() as directory:
     reset("docs/guide.md")
     out = review("docs")
     assert out["auto_approval"] == "approved" and out["review_status"] == "completed", out
+    assert out["auto_approval_verdict"] == "approved" and out["auto_approval_mode"] == "enforce", out
     assert json.loads(out["auto_approval_reasons"]) == [] and out["pr_url"] == "https://github.example/test/repo/pull/1", out
     approval = approvals()[0][1]
     assert approval["commit_id"] == head and "Auto-aprovado" in approval["body"], approval
@@ -152,6 +155,19 @@ with tempfile.TemporaryDirectory() as directory:
     # No candidate when approved: only the published record, with the usage marker.
     assert [c["conclusion"] for c in review_checks] == ["success"], review_checks
     assert "cururu:usage:v1" in review_checks[0]["output"]["summary"], review_checks
+
+    # Observe mode: the policy would approve, but nothing is approved and the
+    # outputs tell what it decided.
+    reset("docs/guide.md", mode="observe")
+    out = review("observe")
+    assert out["auto_approval"] == "needs_human" and out["auto_approval_verdict"] == "approved", out
+    assert out["auto_approval_mode"] == "observe", out
+    assert [r["code"] for r in json.loads(out["auto_approval_reasons"])] == ["observe_mode"], out
+    assert not approvals(), state["posts"]
+    triage = [c for c in state["checks"] if c["name"] == "Cururu triage"]
+    assert triage[0]["conclusion"] == "neutral" and triage[0]["output"]["title"] == "Observe mode: would approve", triage
+    notices = [b["body"] for p, b in state["posts"] if p == "/repos/test/repo/issues/1/comments"]
+    assert notices and "Modo observação: o Cururu aprovaria" in notices[0], notices
 
     # Scenario 1: a payments change needs a human; nothing is approved and only the notice is posted.
     reset("src/payments/fees.rs")

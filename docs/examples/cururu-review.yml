@@ -104,6 +104,7 @@ jobs:
       candidate_uploaded: ${{ steps.keep_candidate.outcome }}
       # Opt-in auto-approval results, for your own notifications (docs/auto-approval.md).
       auto_approval: ${{ steps.review.outputs.auto_approval }}
+      auto_approval_verdict: ${{ steps.review.outputs.auto_approval_verdict }}
       auto_approval_reasons: ${{ steps.review.outputs.auto_approval_reasons }}
       pr_url: ${{ steps.review.outputs.pr_url }}
     steps:

@@ -18,6 +18,24 @@ max_changed_lines = 400
 block_on = "low"                                  # findings at or above this block
 ```
 
+## Start in observe mode
+
+```toml
+[auto_approval]
+enabled = true
+mode = "observe"   # default "enforce"
+```
+
+In observe mode Cururu evaluates the policy on every review and reports what it
+**would** decide (the `Cururu triage` check, the notice on the PR and the
+`auto_approval_verdict` output) but approves nothing; every PR keeps needing
+its usual reviewers. `cururu setup auto-approval` writes a policy in observe
+mode. After a week or two, compare the recorded decisions with what your
+reviewers did on the merged PRs: pay most attention to PRs the policy would
+have approved that a reviewer had to change, and tighten the rules for those
+before you switch to `mode = "enforce"`. Switching modes does not discard the
+reviews already recorded.
+
 ## How it decides
 
 Every rule must pass on the **whole pull request at the reviewed head**:
@@ -63,8 +81,11 @@ meets every rule.
 ## Workflow outputs
 
 The Action exposes `auto_approval` (`approved`, `needs_human`, `disabled`,
-`not_evaluated`), `auto_approval_reasons` (JSON array with `code` and a
-localized `message`) and `pr_url`. Cururu does not talk to chat tools; wire the
+`not_evaluated`: what happened; in observe mode it is never `approved`),
+`auto_approval_verdict` (the same values, but what the policy decided, in
+either mode), `auto_approval_mode` (`enforce` or `observe`),
+`auto_approval_reasons` (JSON array with `code` and a localized `message`; in
+observe mode it also has `observe_mode`) and `pr_url`. Cururu does not talk to chat tools; wire the
 outputs to the channel you use. The workflow needs `checks: write` and
 `pull-requests: write`. Example job for an incoming webhook (Discord-style;
 adapt the payload for Slack, Telegram or others):
@@ -88,7 +109,7 @@ adapt the payload for Slack, Telegram or others):
               -H 'Content-Type: application/json' -d @- "$WEBHOOK_URL"
 ```
 
-Add `auto_approval`, `auto_approval_reasons` and `pr_url` to the review job's
+Add `auto_approval`, `auto_approval_verdict`, `auto_approval_reasons` and `pr_url` to the review job's
 `outputs:` (as `${{ steps.review.outputs.<name> }}`) to use them in other jobs.
 The GitHub App reports the same decision through the `Cururu triage` check,
 which a repository workflow can react to with a `check_run` trigger.

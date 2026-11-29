@@ -14,6 +14,11 @@ All notable changes to this project will be documented in this file.
   which are reviewed again). The first review after upgrading is complete.
   `fail_on` with `incremental = "changed_files"` gets the same carry-over.
   `/cururu review --full` still reviews everything.
+- New `[auto_approval] mode = "observe"` evaluates the policy and reports what
+  it would decide (triage check, notice, new `auto_approval_verdict` output)
+  without approving. The default stays `"enforce"`, so existing policies keep
+  approving; `cururu setup auto-approval` now writes new policies in observe
+  mode. New outputs: `auto_approval_verdict`, `auto_approval_mode`.
 
 ## [6.4.0] - 2026-11-26
 

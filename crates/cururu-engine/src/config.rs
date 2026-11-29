@@ -131,6 +131,7 @@ pub struct AnalysisToml {
 #[serde(deny_unknown_fields)]
 pub struct AutoApprovalToml {
     pub enabled: Option<bool>,
+    pub mode: Option<String>,
     pub allowed_paths: Option<Vec<String>>,
     pub blocked_paths: Option<Vec<String>>,
     pub max_changed_files: Option<usize>,

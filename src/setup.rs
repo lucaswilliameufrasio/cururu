@@ -12,6 +12,10 @@ pub const AUTO_APPROVAL_TEMPLATE: &str = r#"
 # Opt-in: approve a PR without a human only when every rule below passes.
 # A PR outside these rules gets a "needs human review" notice instead.
 enabled = true
+# Start in observe mode: Cururu reports what it would decide (triage check,
+# notice, workflow outputs) and approves nothing. Compare with your reviewers
+# for a week or two, then switch to "enforce".
+mode = "observe"
 # Every changed file must match one of these globs (an empty list allows any path).
 allowed_paths = ["docs/**", "**/*.md", "**/*.mdx", "**/locales/**", "**/i18n/**"]
 # Any change in these paths always needs a human reviewer.
@@ -42,7 +46,8 @@ Requirements for Cururu to approve PRs:
   - Cururu never merges. If approval is refused, it posts a \"needs human review\" notice
     explaining why, and the workflow output auto_approval is needs_human.
   - Workflow outputs for your own notifications: auto_approval (approved, needs_human,
-    disabled, not_evaluated), auto_approval_reasons (JSON) and pr_url.";
+    disabled, not_evaluated), auto_approval_verdict (what the policy decided, also in
+    observe mode), auto_approval_mode, auto_approval_reasons (JSON) and pr_url.";
 
 /// Estimated diff bytes per changed line and per file header; GitHub reports
 /// line counts, not diff sizes, so diff sizes are estimates.
@@ -373,7 +378,8 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
     let approval = &config.auto_approval;
     if approval.enabled {
         println!(
-            "  Auto-approval: enabled — {} allowed and {} blocked path patterns, at most {} files and {} lines, findings at or above {} block (setup: `cururu setup auto-approval`)",
+            "  Auto-approval: enabled in {} mode — {} allowed and {} blocked path patterns, at most {} files and {} lines, findings at or above {} block (setup: `cururu setup auto-approval`)",
+            approval.mode.as_str(),
             approval.allowed_paths.len(),
             approval.blocked_paths.len(),
             approval.max_changed_files,
@@ -431,6 +437,11 @@ mod tests {
             .merge_toml_str(&format!("{base}{AUTO_APPROVAL_TEMPLATE}"))
             .unwrap();
         assert!(config.auto_approval.enabled);
+        assert_eq!(
+            config.auto_approval.mode,
+            crate::config::AutoApprovalMode::Observe,
+            "a new policy starts by observing"
+        );
         assert!(
             config
                 .auto_approval

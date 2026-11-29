@@ -79,7 +79,12 @@ pub enum Veto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Decision {
+    /// Whether Cururu approves. Always false in observe mode.
     pub approved: bool,
+    /// What the policy decided: equal to `approved` unless observing.
+    pub would_approve: bool,
+    /// The policy runs in observe mode: nothing is approved.
+    pub observe: bool,
     pub head_sha: String,
     pub changed_files: usize,
     pub changed_lines: usize,
@@ -90,7 +95,8 @@ pub struct Decision {
 }
 
 impl Decision {
-    /// The value of the `auto_approval` workflow output.
+    /// The value of the `auto_approval` workflow output: what happened. In
+    /// observe mode nothing is approved, so it is `needs_human`.
     pub const fn status(&self) -> &'static str {
         if self.approved {
             "approved"
@@ -99,9 +105,27 @@ impl Decision {
         }
     }
 
+    /// The value of the `auto_approval_verdict` workflow output: what the
+    /// policy decided, in either mode.
+    pub const fn verdict(&self) -> &'static str {
+        if self.would_approve {
+            "approved"
+        } else {
+            "needs_human"
+        }
+    }
+
+    /// Block the decision with `veto`.
+    pub fn veto(&mut self, veto: Veto) {
+        self.approved = false;
+        self.would_approve = false;
+        self.vetoes.push(veto);
+    }
+
     /// Record that the SCM refused the approval; a human must review instead.
     pub fn refuse(&mut self, detail: &str) {
         self.approved = false;
+        self.would_approve = false;
         self.vetoes.push(Veto::ApprovalNotPermitted {
             detail: detail.into(),
         });
@@ -268,6 +292,8 @@ pub fn evaluate(
     }
     Ok(Decision {
         approved: vetoes.is_empty(),
+        would_approve: vetoes.is_empty(),
+        observe: false,
         head_sha: output.head_sha.clone(),
         changed_files,
         changed_lines,
@@ -351,10 +377,13 @@ pub fn attach(config: &AppConfig, output: &mut ReviewOutput) -> anyhow::Result<(
         // whatever `block_on` says.
         let report = crate::quality::evaluate(&output.review, config.review.policy.fail_on);
         if !report.passed {
-            decision.approved = false;
-            decision.vetoes.push(Veto::QualityGateFailed {
+            decision.veto(Veto::QualityGateFailed {
                 findings: report.findings_count,
             });
+        }
+        if config.auto_approval.mode == crate::config::AutoApprovalMode::Observe {
+            decision.observe = true;
+            decision.approved = false;
         }
         output.auto_approval = Some(decision);
     }
@@ -593,9 +622,68 @@ pub fn render_section(decision: &Decision, language: &str) -> String {
     out
 }
 
+/// The section in observe mode: what the policy would decide.
+fn render_observed(decision: &Decision, language: &str) -> String {
+    let pt = portuguese(language);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "### {}\n",
+        match (pt, decision.would_approve) {
+            (true, true) => "🔭 Modo observação: o Cururu aprovaria",
+            (true, false) => "🔭 Modo observação: precisaria de review humano",
+            (false, true) => "🔭 Observe mode: Cururu would approve",
+            (false, false) => "🔭 Observe mode: would need human review",
+        }
+    );
+    let _ = writeln!(
+        out,
+        "{}\n",
+        if pt {
+            "A política de auto-aprovação está em `mode = \"observe\"`: ela registra a decisão, mas nada é aprovado. Compare com a decisão das pessoas revisoras antes de mudar para `enforce`."
+        } else {
+            "The auto-approval policy runs with `mode = \"observe\"`: it records its decision but approves nothing. Compare it with your reviewers' decisions before switching to `enforce`."
+        }
+    );
+    if decision.would_approve {
+        let _ = writeln!(
+            out,
+            "{}",
+            if pt {
+                format!(
+                    "Todas as regras passariam: {} arquivos e {} linhas alterados.",
+                    decision.changed_files, decision.changed_lines
+                )
+            } else {
+                format!(
+                    "Every rule would pass: {} changed files and {} changed lines.",
+                    decision.changed_files, decision.changed_lines
+                )
+            }
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{}\n",
+            if pt {
+                "A auto-aprovação não se aplicaria porque:"
+            } else {
+                "Auto-approval would not apply because:"
+            }
+        );
+        for veto in &decision.vetoes {
+            let _ = writeln!(out, "- {}", describe(veto, language));
+        }
+    }
+    out
+}
+
 fn render_decision(decision: &Decision, language: &str) -> String {
     let pt = portuguese(language);
     let mut out = String::new();
+    if decision.observe {
+        return render_observed(decision, language);
+    }
     if decision.approved {
         let _ = writeln!(
             out,
@@ -723,8 +811,7 @@ pub async fn decide(
     if let (Some(detail), Some(decision)) = (dismissal_error, output.auto_approval.as_mut()) {
         // An earlier approval may still satisfy branch protection; never add
         // another one and ask a human to dismiss it.
-        decision.approved = false;
-        decision.vetoes.push(Veto::StaleApprovalNotDismissed {
+        decision.veto(Veto::StaleApprovalNotDismissed {
             detail: detail.chars().take(300).collect(),
         });
     }
@@ -822,10 +909,11 @@ async fn report_check(
     decision: &Decision,
     language: &str,
 ) {
-    let (conclusion, title) = if decision.approved {
-        ("success", "Auto-approved")
-    } else {
-        ("neutral", "Needs human review")
+    let (conclusion, title) = match (decision.approved, decision.observe, decision.would_approve) {
+        (true, _, _) => ("success", "Auto-approved"),
+        (false, true, true) => ("neutral", "Observe mode: would approve"),
+        (false, true, false) => ("neutral", "Observe mode: would need human review"),
+        (false, false, _) => ("neutral", "Needs human review"),
     };
     if let Err(error) = source_control
         .create_status_check(
@@ -850,14 +938,29 @@ struct OutputReason<'a> {
 
 /// JSON for the `auto_approval_reasons` workflow output.
 pub fn reasons_json(decision: &Decision, language: &str) -> String {
-    let reasons: Vec<OutputReason<'_>> = decision
+    let mut reasons: Vec<serde_json::Value> = decision
         .vetoes
         .iter()
-        .map(|veto| OutputReason {
-            veto,
-            message: describe(veto, language),
+        .filter_map(|veto| {
+            serde_json::to_value(OutputReason {
+                veto,
+                message: describe(veto, language),
+            })
+            .ok()
         })
         .collect();
+    if decision.observe {
+        // Observe mode approves nothing: say so, so a notification can tell
+        // "would approve" from "needs a human".
+        reasons.push(serde_json::json!({
+            "code": "observe_mode",
+            "message": if portuguese(language) {
+                "a auto-aprovação está em modo observação e não aprova"
+            } else {
+                "auto-approval runs in observe mode and does not approve"
+            },
+        }));
+    }
     serde_json::to_string(&reasons).unwrap_or_else(|_| "[]".into())
 }
 
@@ -934,6 +1037,7 @@ mod tests {
     fn policy() -> AutoApprovalConfig {
         AutoApprovalConfig {
             enabled: true,
+            mode: crate::config::AutoApprovalMode::Enforce,
             allowed_paths: vec!["docs/**".into(), "**/*.md".into()],
             blocked_paths: vec!["**/payments/**".into()],
             max_changed_files: 3,
