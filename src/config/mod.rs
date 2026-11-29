@@ -15,7 +15,7 @@ mod summary;
 mod tests;
 
 pub use analysis::AnalysisConfig;
-pub use auto_approval::AutoApprovalConfig;
+pub use auto_approval::{AutoApprovalConfig, AutoApprovalMode, AutoApprovalRule, Rereview};
 pub use codebase::CodebaseConfig;
 pub use context::ContextConfig;
 pub use github::GitHubConfig;
@@ -122,6 +122,67 @@ impl std::fmt::Debug for EvaluatorConfig {
     }
 }
 
+/// Serializes tests that change process environment variables with the tests
+/// that read configuration from it, across modules.
+#[cfg(test)]
+pub mod test_env {
+    use std::cell::Cell;
+    use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+    static LOCK: LazyLock<RwLock<()>> = LazyLock::new(|| RwLock::new(()));
+
+    thread_local! {
+        static WRITING: Cell<bool> = const { Cell::new(false) };
+        /// Nested reads on this thread hold the lock once, so a reader never
+        /// waits on itself behind a queued writer.
+        static READING: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Held while this thread reads the environment.
+    pub struct ReadGuard(#[allow(dead_code)] Option<RwLockReadGuard<'static, ()>>);
+
+    impl Drop for ReadGuard {
+        fn drop(&mut self) {
+            READING.with(|reading| reading.set(reading.get().saturating_sub(1)));
+        }
+    }
+
+    /// Held while a test changes the environment.
+    pub struct WriteGuard(#[allow(dead_code)] RwLockWriteGuard<'static, ()>);
+
+    impl Drop for WriteGuard {
+        fn drop(&mut self) {
+            WRITING.with(|writing| writing.set(false));
+        }
+    }
+
+    pub fn write() -> WriteGuard {
+        let guard = LOCK
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        WRITING.with(|writing| writing.set(true));
+        WriteGuard(guard)
+    }
+
+    /// Read access to the environment; free on the thread that holds the
+    /// write side, and reentrant.
+    pub fn read() -> Option<ReadGuard> {
+        if WRITING.with(Cell::get) {
+            return None;
+        }
+        let depth = READING.with(|reading| {
+            let depth = reading.get();
+            reading.set(depth + 1);
+            depth
+        });
+        let guard = (depth == 0).then(|| {
+            LOCK.read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        Some(ReadGuard(guard))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     /// Trusted repository base revision and hash of the loaded configuration.
@@ -137,6 +198,9 @@ pub struct AppConfig {
     pub publication: PublicationConfig,
     pub codebase: CodebaseConfig,
     pub evaluator: EvaluatorConfig,
+    /// Set by `/cururu review --full`: review the whole diff and carry
+    /// nothing over from an earlier review. Not read from configuration.
+    pub full_review_requested: bool,
 }
 
 impl AppConfig {
@@ -156,6 +220,9 @@ impl AppConfig {
     }
 
     pub fn from_local_env() -> anyhow::Result<Self> {
+        // Tests that change the environment hold the write side.
+        #[cfg(test)]
+        let _env = test_env::read();
         let provider = match env::env_optional("CURURU_PROVIDER") {
             Some(name) => LlmProvider::from_name(&name)
                 .context("unsupported CURURU_PROVIDER; refusing to select a different provider")?,
@@ -249,6 +316,7 @@ impl AppConfig {
                 prior_feedback_resolved: PriorFeedbackResolved::default(),
                 prior_feedback_max_resolved: crate::prior_feedback::DEFAULT_MAX_RESOLVED,
                 prior_feedback_summary_bytes: crate::prior_feedback::DEFAULT_SUMMARY_BYTES,
+                max_reviews_per_pr: 0,
                 policy,
             },
             context: ContextConfig::default(),
@@ -263,6 +331,7 @@ impl AppConfig {
                 model: env::env_optional("TYPESAFE_MODEL").unwrap_or_else(|| "jev-latest".into()),
                 repository_allowed: evaluator_repository_allowed,
             },
+            full_review_requested: false,
         })
     }
 
@@ -361,6 +430,9 @@ impl AppConfig {
 
     #[allow(clippy::too_many_lines)]
     pub fn merge_toml_str(&mut self, raw: &str) -> anyhow::Result<()> {
+        // Environment variables take precedence over the file.
+        #[cfg(test)]
+        let _env = test_env::read();
         let parsed = CururuToml::parse(raw)?;
         anyhow::ensure!(
             parsed.evaluator.is_none(),
@@ -477,6 +549,9 @@ impl AppConfig {
                     crate::prior_feedback::LIMIT_SUMMARY_BYTES
                 );
                 self.review.prior_feedback_summary_bytes = bytes;
+            }
+            if let Some(max) = tr.max_reviews_per_pr {
+                self.review.max_reviews_per_pr = max;
             }
 
             if env::env_optional("CURURU_PROFILE").is_none()
@@ -650,6 +725,11 @@ impl AppConfig {
         if let Some(v) = approval.enabled {
             target.enabled = v;
         }
+        if let Some(v) = approval.mode {
+            target.mode = AutoApprovalMode::from_name(&v).with_context(|| {
+                format!("invalid auto_approval.mode: {v}; expected enforce or observe")
+            })?;
+        }
         for (field, value) in [
             ("auto_approval.allowed_paths", approval.allowed_paths),
             ("auto_approval.blocked_paths", approval.blocked_paths),
@@ -673,6 +753,15 @@ impl AppConfig {
             anyhow::ensure!(v > 0, "auto_approval.max_changed_lines must be positive");
             target.max_changed_lines = v;
         }
+        if let Some(v) = approval.rereview {
+            target.rereview = Rereview::from_name(&v).with_context(|| {
+                format!("invalid auto_approval.rereview: {v}; expected full or changed_files")
+            })?;
+        }
+        if let Some(v) = approval.full_review_every {
+            anyhow::ensure!(v > 0, "auto_approval.full_review_every must be positive");
+            target.full_review_every = v;
+        }
         if let Some(v) = approval.block_on {
             target.block_on = Severity::from_name(&v).with_context(|| {
                 format!(
@@ -680,8 +769,46 @@ impl AppConfig {
                 )
             })?;
         }
+        if let Some(rules) = approval.rules {
+            target.rules = rules
+                .into_iter()
+                .enumerate()
+                .map(|(index, rule)| auto_approval_rule(index, rule))
+                .collect::<anyhow::Result<_>>()?;
+        }
         Ok(())
     }
+}
+
+fn auto_approval_rule(
+    index: usize,
+    rule: cururu_engine::config::AutoApprovalRuleToml,
+) -> anyhow::Result<AutoApprovalRule> {
+    let field = format!("auto_approval.rules[{index}]");
+    anyhow::ensure!(!rule.paths.is_empty(), "{field}.paths must not be empty");
+    for pattern in &rule.paths {
+        globset::Glob::new(pattern)
+            .with_context(|| format!("invalid {field}.paths pattern: {pattern}"))?;
+    }
+    let block_on = rule
+        .block_on
+        .map(|value| {
+            Severity::from_name(&value).with_context(|| {
+                format!("invalid {field}.block_on: {value}; expected critical, high, medium or low")
+            })
+        })
+        .transpose()?;
+    let approve = rule.approve.unwrap_or(true);
+    anyhow::ensure!(
+        !approve || block_on.is_some(),
+        "{field} changes nothing: set approve = false or block_on"
+    );
+    Ok(AutoApprovalRule {
+        purpose: rule.purpose.unwrap_or_default(),
+        paths: rule.paths,
+        approve,
+        block_on,
+    })
 }
 
 fn evaluator_repository_is_allowed(

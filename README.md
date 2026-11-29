@@ -263,7 +263,8 @@ repository's checks and run summaries before approval. See
 
 Cururu can approve clearly low-risk pull requests (for example docs-only
 changes) and ask for a human reviewer otherwise, based on deterministic rules
-in `[auto_approval]`. It is disabled by default and never merges. Run
+in `[auto_approval]`. It is disabled by default and never merges. Start with
+`mode = "observe"` to see what it would decide without approving. Run
 `cururu setup auto-approval` to preview a policy and check repository
 requirements, and `cururu status` to see which features are enabled. See
 [auto-approval](docs/auto-approval.md), including workflow outputs for your own
@@ -544,10 +545,24 @@ A complete review still runs when:
 
 - there is no earlier summary with a recorded state (the first review, a
   candidate that was never approved, or a state too large to record);
-- auto-approval is enabled or `fail_on` is not `off`: both decide on the whole
-  diff at the current head, and an incremental review never approves or
-  turns a gate green on its own;
+- auto-approval is enabled or `fail_on` is not `off` and a file's patch
+  changed: both decide on the whole diff at the current head, and an
+  incremental review never approves or turns a gate green on its own. When
+  **no** file's patch changed since a review recorded for the same
+  auto-approval and `fail_on` policy (for example, a push that only merged the
+  base branch), that review is carried over without a model call and the
+  rules are evaluated again at the new head. This applies to auto-approval
+  with any `incremental` value, and to `fail_on` with `"changed_files"`;
+  files that had a blocking finding are never carried over. With
+  `[auto_approval] rereview = "changed_files"`, a push whose patches changed
+  also sends only those files, and the `fail_on` gate is decided on them plus
+  the carried files, which by construction had no finding at or above the
+  gate's threshold;
 - someone comments `/cururu review --full`.
+
+With auto-approval, `[auto_approval] rereview = "changed_files"` lets a push
+re-review only the changed files and still approve, on top of a verified
+review; see [auto-approval](docs/auto-approval.md#cost-across-pushes).
 
 The scenario `push-cost` in `tests/review_scenarios/` measures this: for a
 12-file PR with two follow-up pushes that each add one file, the model input
@@ -556,6 +571,9 @@ per push was about 26 KB with `incremental` off or `true`, and about 10 KB
 
 Other ways to bound the cost:
 
+- `[review] max_reviews_per_pr` caps the automatic paid reviews per PR and
+  then asks a human instead (a PR stuck in a fix-and-review loop stops
+  spending);
 - review on demand (`/cururu review`) or only on `ready_for_review` instead of
   on every `synchronize` event;
 - keep `max_diff_bytes` and `chunk_bytes` at the sizes your PRs need
@@ -578,6 +596,7 @@ Other ways to bound the cost:
 | `prior_feedback_resolved` | Resolved review threads sent as prior feedback: `with_human_reply` (default), `with_reviewer_reply` or `none` |
 | `prior_feedback_max_resolved` | At most this many resolved threads are sent in full compact form, within the 20 thread slots left by open threads (default and maximum `20`; `0` summarizes every decision); see [Prior review feedback](#prior-review-feedback) |
 | `prior_feedback_summary_bytes` | Bytes for one-line summaries of the other resolved threads (default `16000`, at most `64000`; `0` drops them as before 6.4) |
+| `max_reviews_per_pr` | Automatic reviews that call the model per PR (default `0`, no limit). Past it, a push is not reviewed: Cururu withdraws its own earlier approval, posts a "needs human review" notice, and the Action reports `review_status=skipped_review_limit`. `/cururu review` still runs; carried-over runs that made no model call do not count. On a PR with more commits than GitHub lists (250), the count is a floor and the limit is treated as reached; when the earlier reviews cannot be read at all, the push is not reviewed either |
 
 `suggestion_detail = "detailed"` asks Cururu to explain the context, why a fix
 addresses the finding, and a concrete safe action. It should acknowledge when the

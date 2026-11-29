@@ -24,6 +24,16 @@ pub enum Veto {
         path: String,
         pattern: String,
     },
+    /// A `[[auto_approval.rules]]` entry with `approve = false` matched.
+    RuleRequiresHuman {
+        purpose: String,
+        path: String,
+        /// Changed paths matching the rule, `path` included.
+        count: usize,
+        /// Those paths, for the reading guide; not part of the outputs.
+        #[serde(skip)]
+        paths: Vec<String>,
+    },
     UnparsedPath {
         path: String,
     },
@@ -75,19 +85,43 @@ pub enum Veto {
     QualityGateFailed {
         findings: usize,
     },
+    /// `review.max_reviews_per_pr` paid reviews ran; pushes are no longer
+    /// reviewed automatically.
+    ReviewLimitReached {
+        count: usize,
+        max: usize,
+    },
+    /// `review.max_reviews_per_pr` is set but the earlier reviews could not
+    /// be counted; pushes are not reviewed automatically meanwhile.
+    ReviewHistoryUnavailable {
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Decision {
+    /// Whether Cururu approves. Always false in observe mode.
     pub approved: bool,
+    /// What the policy decided: equal to `approved` unless observing.
+    pub would_approve: bool,
+    /// The policy runs in observe mode: nothing is approved.
+    pub observe: bool,
     pub head_sha: String,
     pub changed_files: usize,
     pub changed_lines: usize,
     pub vetoes: Vec<Veto>,
+    /// Head of the earlier verified review whose unchanged files were
+    /// carried over instead of being sent again.
+    pub carried_from: Option<String>,
+    /// Files sent again in a verification re-review (0 when nothing changed).
+    pub rereviewed_files: usize,
+    /// Files carried over from the verified review.
+    pub carried_files: usize,
 }
 
 impl Decision {
-    /// The value of the `auto_approval` workflow output.
+    /// The value of the `auto_approval` workflow output: what happened. In
+    /// observe mode nothing is approved, so it is `needs_human`.
     pub const fn status(&self) -> &'static str {
         if self.approved {
             "approved"
@@ -96,12 +130,57 @@ impl Decision {
         }
     }
 
+    /// The value of the `auto_approval_verdict` workflow output: what the
+    /// policy decided, in either mode.
+    pub const fn verdict(&self) -> &'static str {
+        if self.would_approve {
+            "approved"
+        } else {
+            "needs_human"
+        }
+    }
+
+    /// Block the decision with `veto`.
+    pub fn veto(&mut self, veto: Veto) {
+        self.approved = false;
+        self.would_approve = false;
+        self.vetoes.push(veto);
+    }
+
     /// Record that the SCM refused the approval; a human must review instead.
     pub fn refuse(&mut self, detail: &str) {
         self.approved = false;
+        self.would_approve = false;
         self.vetoes.push(Veto::ApprovalNotPermitted {
             detail: detail.into(),
         });
+    }
+}
+
+/// Per-path rules with their compiled globs.
+struct Rules<'a> {
+    rules: Vec<(GlobSet, &'a crate::config::AutoApprovalRule)>,
+}
+
+impl<'a> Rules<'a> {
+    fn new(policy: &'a AutoApprovalConfig) -> anyhow::Result<Self> {
+        let rules = policy
+            .rules
+            .iter()
+            .map(|rule| Ok((matcher(&rule.paths)?, rule)))
+            .collect::<anyhow::Result<_>>()?;
+        Ok(Self { rules })
+    }
+
+    /// The severity at or above which a finding in `path` blocks: the
+    /// strictest `block_on` of the rules matching it, or `default`.
+    fn block_on(&self, path: &str, default: Severity) -> Severity {
+        self.rules
+            .iter()
+            .filter(|(set, _)| set.is_match(path))
+            .filter_map(|(_, rule)| rule.block_on)
+            .max_by_key(|severity| severity.rank())
+            .unwrap_or(default)
     }
 }
 
@@ -168,16 +247,9 @@ fn blocks(severity: &str, threshold: Severity) -> bool {
     Severity::from_name(severity).is_none_or(|severity| severity.rank() <= threshold.rank())
 }
 
-/// Evaluate the policy for a completed review of the current head.
-pub fn evaluate(
-    policy: &AutoApprovalConfig,
-    analysis_enabled: bool,
-    output: &ReviewOutput,
-) -> anyhow::Result<Decision> {
-    let allowed = matcher(&policy.allowed_paths)?;
-    let blocked = matcher(&policy.blocked_paths)?;
+/// Vetoes for parts of the change the review did not fully cover.
+fn coverage_vetoes(output: &ReviewOutput) -> Vec<Veto> {
     let mut vetoes = Vec::new();
-
     for path in &output.ignored_paths {
         vetoes.push(Veto::NotReviewed { path: path.clone() });
     }
@@ -195,6 +267,21 @@ pub fn evaluate(
             count: output.dropped_findings,
         });
     }
+    vetoes
+}
+
+/// Vetoes from the paths each file touches (rules, blocked and allowed
+/// paths); returns the number of changed lines.
+fn path_vetoes(
+    policy: &AutoApprovalConfig,
+    rules: &Rules<'_>,
+    output: &ReviewOutput,
+    vetoes: &mut Vec<Veto>,
+) -> anyhow::Result<usize> {
+    let allowed = matcher(&policy.allowed_paths)?;
+    let blocked = matcher(&policy.blocked_paths)?;
+    let mut human_rules: std::collections::BTreeMap<usize, Vec<String>> =
+        std::collections::BTreeMap::new();
     let mut changed_lines = 0usize;
     for file in &output.changed_files {
         changed_lines = changed_lines.saturating_add(changed_line_count(file));
@@ -206,6 +293,14 @@ pub fn evaluate(
             }
         };
         for path in paths {
+            for (index, (set, rule)) in rules.rules.iter().enumerate() {
+                if !rule.approve && set.is_match(&path) {
+                    let entry = human_rules.entry(index).or_default();
+                    if !entry.contains(&path) {
+                        entry.push(path.clone());
+                    }
+                }
+            }
             if let Some(index) = blocked.matches(&path).first() {
                 vetoes.push(Veto::BlockedPath {
                     path: path.clone(),
@@ -217,6 +312,26 @@ pub fn evaluate(
             }
         }
     }
+    for (index, paths) in human_rules {
+        vetoes.push(Veto::RuleRequiresHuman {
+            purpose: rules.rules[index].1.purpose.clone(),
+            path: paths[0].clone(),
+            count: paths.len(),
+            paths,
+        });
+    }
+    Ok(changed_lines)
+}
+
+/// Evaluate the policy for a completed review of the current head.
+pub fn evaluate(
+    policy: &AutoApprovalConfig,
+    analysis_enabled: bool,
+    output: &ReviewOutput,
+) -> anyhow::Result<Decision> {
+    let rules = Rules::new(policy)?;
+    let mut vetoes = coverage_vetoes(output);
+    let changed_lines = path_vetoes(policy, &rules, output, &mut vetoes)?;
     let changed_files =
         output.changed_files.len() + output.ignored_paths.len() + output.unreviewable_paths.len();
     if changed_files > policy.max_changed_files {
@@ -249,7 +364,12 @@ pub fn evaluate(
             matches!(veto, Veto::Finding { path, line, title, .. }
                 if *path == finding.path && *line == finding.line && *title == finding.title)
         });
-        if !duplicate && blocks(&finding.severity, policy.block_on) {
+        if !duplicate
+            && blocks(
+                &finding.severity,
+                rules.block_on(&finding.path, policy.block_on),
+            )
+        {
             vetoes.push(Veto::Finding {
                 severity: finding.severity.clone(),
                 path: finding.path.clone(),
@@ -258,6 +378,17 @@ pub fn evaluate(
             });
         }
     }
+    let (carried_from, rereviewed_files, carried_files) =
+        output
+            .incremental
+            .as_ref()
+            .map_or((None, 0, 0), |selection| {
+                (
+                    Some(selection.since_head.clone()),
+                    selection.changed.len(),
+                    selection.unchanged.len(),
+                )
+            });
     if analysis_enabled && output.analysis.status != "passed" {
         vetoes.push(Veto::AnalysisNotPassed {
             status: output.analysis.status.clone(),
@@ -265,11 +396,81 @@ pub fn evaluate(
     }
     Ok(Decision {
         approved: vetoes.is_empty(),
+        would_approve: vetoes.is_empty(),
+        observe: false,
         head_sha: output.head_sha.clone(),
         changed_files,
         changed_lines,
         vetoes,
+        carried_from,
+        rereviewed_files,
+        carried_files,
     })
+}
+
+/// Whether runs record a verified state (see
+/// [`crate::incremental::ReviewedFiles::verified`]): auto-approval is on, or
+/// a quality gate is combined with `incremental = "changed_files"`.
+pub fn records_verified_state(config: &AppConfig) -> bool {
+    config.auto_approval.enabled
+        || (config.review.policy.fail_on != cururu_core::FailOn::Off
+            && config.review.policy.incremental.changed_files())
+}
+
+/// The quality gate's threshold, when one is configured.
+const fn gate_threshold(config: &AppConfig) -> Option<Severity> {
+    match config.review.policy.fail_on {
+        cururu_core::FailOn::Off => None,
+        cururu_core::FailOn::Critical => Some(Severity::Critical),
+        cururu_core::FailOn::High => Some(Severity::High),
+        cururu_core::FailOn::Medium => Some(Severity::Medium),
+        cururu_core::FailOn::Low => Some(Severity::Low),
+    }
+}
+
+/// Fingerprint of everything a verified state was checked against. A state
+/// recorded under another policy is not carried over.
+pub fn policy_fingerprint(config: &AppConfig) -> String {
+    use sha2::{Digest, Sha256};
+    // Everything that decides which findings a carried file had: the
+    // findings policy (not how pushes are re-reviewed) and the analyzers.
+    let mut findings_policy = config.review.policy.clone();
+    findings_policy.incremental = cururu_engine::review_policy::Incremental::Off;
+    let policy = serde_json::json!({
+        "auto_approval": config.auto_approval.enabled.then_some(&config.auto_approval),
+        "gate": gate_threshold(config).map(Severity::as_str),
+        "findings_policy": format!("{findings_policy:?}"),
+        "analysis": format!("{:?}", config.analysis),
+    });
+    hex::encode(Sha256::digest(policy.to_string().as_bytes()))
+        .chars()
+        .take(16)
+        .collect()
+}
+
+/// Paths with a finding that blocks auto-approval (per path, with the
+/// rules) or fails the quality gate; an unknown severity counts. A verified
+/// state leaves them out, so they are reviewed again.
+pub fn blocking_paths<'a>(
+    config: &AppConfig,
+    findings: impl IntoIterator<Item = &'a cururu_core::ReviewFinding>,
+) -> anyhow::Result<Vec<String>> {
+    let approval = &config.auto_approval;
+    let rules = Rules::new(approval)?;
+    let gate = gate_threshold(config);
+    let mut paths: Vec<String> = Vec::new();
+    for finding in findings {
+        let approval_blocks = approval.enabled
+            && blocks(
+                &finding.severity,
+                rules.block_on(&finding.path, approval.block_on),
+            );
+        let gate_blocks = gate.is_some_and(|gate| blocks(&finding.severity, gate));
+        if (approval_blocks || gate_blocks) && !paths.contains(&finding.path) {
+            paths.push(finding.path.clone());
+        }
+    }
+    Ok(paths)
 }
 
 /// Attach the decision to a review when the policy is enabled.
@@ -280,10 +481,13 @@ pub fn attach(config: &AppConfig, output: &mut ReviewOutput) -> anyhow::Result<(
         // whatever `block_on` says.
         let report = crate::quality::evaluate(&output.review, config.review.policy.fail_on);
         if !report.passed {
-            decision.approved = false;
-            decision.vetoes.push(Veto::QualityGateFailed {
+            decision.veto(Veto::QualityGateFailed {
                 findings: report.findings_count,
             });
+        }
+        if config.auto_approval.mode == crate::config::AutoApprovalMode::Observe {
+            decision.observe = true;
+            decision.approved = false;
         }
         output.auto_approval = Some(decision);
     }
@@ -319,6 +523,63 @@ pub fn describe(veto: &Veto, language: &str) -> String {
                     "{} matches the protected path {}",
                     code(path),
                     code(pattern)
+                )
+            }
+        }
+        Veto::RuleRequiresHuman {
+            purpose,
+            path,
+            count,
+            ..
+        } => {
+            let purpose = if purpose.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", code(&purpose.replace('\n', " ")))
+            };
+            let others = count.saturating_sub(1);
+            if pt {
+                let more = if others > 0 {
+                    format!(" e mais {others} arquivo(s)")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}{more} exige(m) review humano pela regra de auto-aprovação{purpose}",
+                    code(path)
+                )
+            } else {
+                let more = if others > 0 {
+                    format!(" and {others} more file(s)")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}{more} always need(s) a human reviewer under the auto-approval rule{purpose}",
+                    code(path)
+                )
+            }
+        }
+        Veto::ReviewLimitReached { count, max } => {
+            if pt {
+                format!(
+                    "o PR já teve {count} review(s) do Cururu que chamaram o modelo (limite `review.max_reviews_per_pr` = {max}), então novos pushes não são revisados automaticamente; comente `/cururu review` para revisar de novo"
+                )
+            } else {
+                format!(
+                    "the PR already had {count} Cururu review(s) that called the model (limit `review.max_reviews_per_pr` = {max}), so new pushes are not reviewed automatically; comment `/cururu review` to review again"
+                )
+            }
+        }
+        Veto::ReviewHistoryUnavailable { detail } => {
+            let detail = code(detail);
+            if pt {
+                format!(
+                    "não foi possível contar os reviews anteriores do Cururu ({detail}) para aplicar `review.max_reviews_per_pr`, então este push não foi revisado automaticamente; comente `/cururu review` para revisar"
+                )
+            } else {
+                format!(
+                    "Cururu's earlier reviews could not be counted ({detail}) to apply `review.max_reviews_per_pr`, so this push was not reviewed automatically; comment `/cururu review` to review it"
                 )
             }
         }
@@ -500,10 +761,262 @@ pub fn describe(veto: &Veto, language: &str) -> String {
     }
 }
 
+/// Most files listed in the reading guide; the rest are counted.
+const MAX_FOCUS_PATHS: usize = 20;
+
+/// The changed files a human should read first, from the decision's
+/// reasons, in order of first mention. Empty when nothing names a file.
+pub fn human_review_paths(decision: &Decision) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for veto in &decision.vetoes {
+        let (Veto::BlockedPath { path, .. }
+        | Veto::RuleRequiresHuman { path, .. }
+        | Veto::UnparsedPath { path }
+        | Veto::Unreviewable { path }
+        | Veto::UnconfirmedCoverage { path }
+        | Veto::TruncatedDiff { path }
+        | Veto::OutsideAllowedPaths { path }
+        | Veto::NotReviewed { path }
+        | Veto::Finding { path, .. }) = veto
+        else {
+            continue;
+        };
+        if !paths.contains(path) {
+            paths.push(path.clone());
+        }
+    }
+    paths
+}
+
+/// Whether every file outside the reading guide is known to be reviewed
+/// without a blocking finding.
+fn rest_is_covered(decision: &Decision) -> bool {
+    !decision.vetoes.iter().any(|veto| {
+        matches!(
+            veto,
+            Veto::IncompleteCoverage { .. }
+                | Veto::DroppedFindings { .. }
+                | Veto::AnalysisNotPassed { .. }
+                | Veto::QualityGateFailed { .. }
+                | Veto::ReviewLimitReached { .. }
+                | Veto::ReviewHistoryUnavailable { .. }
+        )
+    })
+}
+
+/// "Where to look" for a decision that needs a human on a PR with more
+/// files than the ones it names; empty otherwise.
+fn render_reading_guide(decision: &Decision, language: &str) -> String {
+    let paths = human_review_paths(decision);
+    // A rule names its first path; the others it matched are counted once,
+    // even when several rules or reasons name the same file.
+    let mut more_by_path: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    let mut counted: std::collections::BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+    for veto in &decision.vetoes {
+        if let Veto::RuleRequiresHuman {
+            path,
+            paths: matched,
+            ..
+        } = veto
+        {
+            for other in matched {
+                if counted.insert(other.as_str()) {
+                    *more_by_path.entry(path.as_str()).or_default() += 1;
+                }
+            }
+        }
+    }
+    let focus = counted.len();
+    if paths.is_empty() || decision.changed_files <= focus {
+        return String::new();
+    }
+    let pt = portuguese(language);
+    let mut out = format!(
+        "\n#### {}\n\n",
+        if pt {
+            format!(
+                "Onde focar: {} de {} arquivos",
+                focus, decision.changed_files
+            )
+        } else {
+            format!(
+                "Where to look: {} of {} files",
+                focus, decision.changed_files
+            )
+        }
+    );
+    for path in paths.iter().take(MAX_FOCUS_PATHS) {
+        match more_by_path.get(path.as_str()) {
+            Some(more) if *more > 0 => {
+                let _ = writeln!(out, "- {} (+{more})", code(path));
+            }
+            _ => {
+                let _ = writeln!(out, "- {}", code(path));
+            }
+        }
+    }
+    if paths.len() > MAX_FOCUS_PATHS {
+        let more = paths.len() - MAX_FOCUS_PATHS;
+        let _ = writeln!(
+            out,
+            "- {}",
+            if pt {
+                format!("e mais {more}")
+            } else {
+                format!("and {more} more")
+            }
+        );
+    }
+    if rest_is_covered(decision) {
+        // The source and destination of a rename are two paths but one
+        // changed file, so `focus` can overcount: the rest only undercounts.
+        let rest = decision.changed_files.saturating_sub(focus);
+        let _ = writeln!(
+            out,
+            "\n{}",
+            if pt {
+                format!(
+                    "Os outros {rest} arquivo(s) foram revisados pelo Cururu sem achado bloqueante. O Cururu pode errar: leia-os se o risco do PR pedir."
+                )
+            } else {
+                format!(
+                    "The other {rest} file(s) were reviewed by Cururu without a blocking finding. Cururu can miss things: read them if the PR's risk calls for it."
+                )
+            }
+        );
+    }
+    out
+}
+
+/// A decision that needs a human for `veto`, made without a review.
+pub fn needs_human_without_review(config: &AppConfig, head: &str, veto: Veto) -> Decision {
+    Decision {
+        approved: false,
+        would_approve: false,
+        observe: config.auto_approval.mode == crate::config::AutoApprovalMode::Observe,
+        head_sha: head.into(),
+        changed_files: 0,
+        changed_lines: 0,
+        vetoes: vec![veto],
+        carried_from: None,
+        rereviewed_files: 0,
+        carried_files: 0,
+    }
+}
+
+/// Report a decision made without a review in the triage check.
+pub async fn report_without_review(
+    source_control: &dyn crate::scm::ScmProvider,
+    decision: &Decision,
+    language: &str,
+) {
+    report_check(source_control, decision, language).await;
+}
+
 /// Markdown section explaining the decision, in the configured language.
 pub fn render_section(decision: &Decision, language: &str) -> String {
+    let mut out = render_decision(decision, language);
+    if let Some(since) = &decision.carried_from
+        && decision.rereviewed_files > 0
+    {
+        let since = code(since.get(..12).unwrap_or(since));
+        let (sent, kept) = (decision.rereviewed_files, decision.carried_files);
+        let _ = writeln!(
+            out,
+            "\n{}",
+            if portuguese(language) {
+                format!(
+                    "Review de verificação: {sent} arquivo(s) com patch alterado foram revisados de novo; {kept} arquivo(s) com o mesmo patch do review verificado em {since} foram reaproveitados (eles não tinham achado bloqueante). As regras foram avaliadas sobre o PR inteiro neste commit. Comente `/cururu review --full` para um review completo."
+                )
+            } else {
+                format!(
+                    "Verification re-review: {sent} file(s) whose patch changed were reviewed again; {kept} file(s) with the same patch as in the verified review at {since} were carried over (they had no blocking finding). The rules were evaluated on the whole PR at this commit. Comment `/cururu review --full` for a complete review."
+                )
+            }
+        );
+    } else if let Some(since) = &decision.carried_from {
+        let since = code(since.get(..12).unwrap_or(since));
+        let _ = writeln!(
+            out,
+            "\n{}",
+            if portuguese(language) {
+                format!(
+                    "Nenhum patch de arquivo mudou desde o review verificado em {since} (por exemplo, só a branch base foi incorporada): o resultado dele foi reaproveitado sem chamar o modelo, e as regras foram avaliadas de novo neste commit. O código novo que veio da base não foi revisado junto com o PR: só os checks de CI obrigatórios conferem essa combinação."
+                )
+            } else {
+                format!(
+                    "No file's patch changed since the verified review at {since} (for example, only the base branch was merged): its result was carried over without a model call, and the rules were evaluated again at this commit. New code from the base was not reviewed together with the PR: only required CI checks verify that combination."
+                )
+            }
+        );
+    }
+    out
+}
+
+/// The section in observe mode: what the policy would decide.
+fn render_observed(decision: &Decision, language: &str) -> String {
     let pt = portuguese(language);
     let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "### {}\n",
+        match (pt, decision.would_approve) {
+            (true, true) => "🔭 Modo observação: o Cururu aprovaria",
+            (true, false) => "🔭 Modo observação: precisaria de review humano",
+            (false, true) => "🔭 Observe mode: Cururu would approve",
+            (false, false) => "🔭 Observe mode: would need human review",
+        }
+    );
+    let _ = writeln!(
+        out,
+        "{}\n",
+        if pt {
+            "A política de auto-aprovação está em `mode = \"observe\"`: ela registra a decisão, mas nada é aprovado. Compare com a decisão das pessoas revisoras antes de mudar para `enforce`."
+        } else {
+            "The auto-approval policy runs with `mode = \"observe\"`: it records its decision but approves nothing. Compare it with your reviewers' decisions before switching to `enforce`."
+        }
+    );
+    if decision.would_approve {
+        let _ = writeln!(
+            out,
+            "{}",
+            if pt {
+                format!(
+                    "Todas as regras passariam: {} arquivos e {} linhas alterados.",
+                    decision.changed_files, decision.changed_lines
+                )
+            } else {
+                format!(
+                    "Every rule would pass: {} changed files and {} changed lines.",
+                    decision.changed_files, decision.changed_lines
+                )
+            }
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{}\n",
+            if pt {
+                "A auto-aprovação não se aplicaria porque:"
+            } else {
+                "Auto-approval would not apply because:"
+            }
+        );
+        for veto in &decision.vetoes {
+            let _ = writeln!(out, "- {}", describe(veto, language));
+        }
+        out.push_str(&render_reading_guide(decision, language));
+    }
+    out
+}
+
+fn render_decision(decision: &Decision, language: &str) -> String {
+    let pt = portuguese(language);
+    let mut out = String::new();
+    if decision.observe {
+        return render_observed(decision, language);
+    }
     if decision.approved {
         let _ = writeln!(
             out,
@@ -551,6 +1064,7 @@ pub fn render_section(decision: &Decision, language: &str) -> String {
         for veto in &decision.vetoes {
             let _ = writeln!(out, "- {}", describe(veto, language));
         }
+        out.push_str(&render_reading_guide(decision, language));
     }
     out
 }
@@ -631,8 +1145,7 @@ pub async fn decide(
     if let (Some(detail), Some(decision)) = (dismissal_error, output.auto_approval.as_mut()) {
         // An earlier approval may still satisfy branch protection; never add
         // another one and ask a human to dismiss it.
-        decision.approved = false;
-        decision.vetoes.push(Veto::StaleApprovalNotDismissed {
+        decision.veto(Veto::StaleApprovalNotDismissed {
             detail: detail.chars().take(300).collect(),
         });
     }
@@ -730,10 +1243,11 @@ async fn report_check(
     decision: &Decision,
     language: &str,
 ) {
-    let (conclusion, title) = if decision.approved {
-        ("success", "Auto-approved")
-    } else {
-        ("neutral", "Needs human review")
+    let (conclusion, title) = match (decision.approved, decision.observe, decision.would_approve) {
+        (true, _, _) => ("success", "Auto-approved"),
+        (false, true, true) => ("neutral", "Observe mode: would approve"),
+        (false, true, false) => ("neutral", "Observe mode: would need human review"),
+        (false, false, _) => ("neutral", "Needs human review"),
     };
     if let Err(error) = source_control
         .create_status_check(
@@ -758,14 +1272,29 @@ struct OutputReason<'a> {
 
 /// JSON for the `auto_approval_reasons` workflow output.
 pub fn reasons_json(decision: &Decision, language: &str) -> String {
-    let reasons: Vec<OutputReason<'_>> = decision
+    let mut reasons: Vec<serde_json::Value> = decision
         .vetoes
         .iter()
-        .map(|veto| OutputReason {
-            veto,
-            message: describe(veto, language),
+        .filter_map(|veto| {
+            serde_json::to_value(OutputReason {
+                veto,
+                message: describe(veto, language),
+            })
+            .ok()
         })
         .collect();
+    if decision.observe {
+        // Observe mode approves nothing: say so, so a notification can tell
+        // "would approve" from "needs a human".
+        reasons.push(serde_json::json!({
+            "code": "observe_mode",
+            "message": if portuguese(language) {
+                "a auto-aprovação está em modo observação e não aprova"
+            } else {
+                "auto-approval runs in observe mode and does not approve"
+            },
+        }));
+    }
     serde_json::to_string(&reasons).unwrap_or_else(|_| "[]".into())
 }
 
@@ -842,11 +1371,15 @@ mod tests {
     fn policy() -> AutoApprovalConfig {
         AutoApprovalConfig {
             enabled: true,
+            mode: crate::config::AutoApprovalMode::Enforce,
             allowed_paths: vec!["docs/**".into(), "**/*.md".into()],
             blocked_paths: vec!["**/payments/**".into()],
             max_changed_files: 3,
             max_changed_lines: 10,
             block_on: Severity::Low,
+            rereview: crate::config::Rereview::Full,
+            full_review_every: 5,
+            rules: Vec::new(),
         }
     }
 
@@ -861,6 +1394,249 @@ mod tests {
         assert!(decision.approved, "{decision:?}");
         assert_eq!(decision.status(), "approved");
         assert_eq!((decision.changed_files, decision.changed_lines), (1, 2));
+    }
+
+    #[test]
+    fn per_path_rules_require_humans_and_set_thresholds_strictest_first() {
+        let rule = |purpose: &str, paths: &[&str], approve: bool, block_on: Option<Severity>| {
+            crate::config::AutoApprovalRule {
+                purpose: purpose.into(),
+                paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+                approve,
+                block_on,
+            }
+        };
+        let mut policy = policy();
+        policy.allowed_paths = Vec::new();
+        policy.max_changed_files = 100;
+        policy.max_changed_lines = 1000;
+        policy.rules = vec![
+            rule("Auth needs a person", &["src/auth/**"], false, None),
+            // Docs: only medium or worse blocks; a stricter rule wins.
+            rule("", &["docs/**"], true, Some(Severity::Medium)),
+            rule("", &["docs/security/**"], true, Some(Severity::Low)),
+        ];
+        let mut many: Vec<_> = (0..3)
+            .map(|index| {
+                file(
+                    &format!("src/auth/m{index}.rs"),
+                    &format!("src/auth/m{index}.rs"),
+                    1,
+                )
+            })
+            .collect();
+        many.push(file("docs/a.md", "docs/a.md", 1));
+        let decision = evaluate(&policy, false, &output(many, vec![finding("low")])).unwrap();
+        // One reason per rule, however many files match it; the low finding
+        // in docs does not block.
+        assert_eq!(
+            decision.vetoes,
+            [Veto::RuleRequiresHuman {
+                purpose: "Auth needs a person".into(),
+                path: "src/auth/m0.rs".into(),
+                count: 3,
+                paths: vec![
+                    "src/auth/m0.rs".into(),
+                    "src/auth/m1.rs".into(),
+                    "src/auth/m2.rs".into()
+                ],
+            }]
+        );
+        assert!(describe(&decision.vetoes[0], "en").contains("and 2 more file(s)"));
+
+        let docs = || vec![file("docs/security/a.md", "docs/security/a.md", 1)];
+        let mut low = finding("low");
+        low.path = "docs/security/a.md".into();
+        let decision = evaluate(&policy, false, &output(docs(), vec![low])).unwrap();
+        assert!(
+            !decision.approved,
+            "the stricter docs/security rule blocks low"
+        );
+        let decision = evaluate(
+            &policy,
+            false,
+            &output(
+                vec![file("docs/a.md", "docs/a.md", 1)],
+                vec![finding("medium")],
+            ),
+        )
+        .unwrap();
+        assert!(
+            !decision.approved,
+            "medium still blocks under the docs rule"
+        );
+    }
+
+    #[test]
+    fn the_fingerprint_follows_the_findings_policy_and_analyzers() {
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.auto_approval.enabled = true;
+        let base = policy_fingerprint(&config);
+        config.review.policy.incremental = cururu_engine::review_policy::Incremental::ChangedFiles;
+        config.auto_approval.rereview = crate::config::Rereview::ChangedFiles;
+        config.auto_approval.full_review_every = 9;
+        config.auto_approval.mode = crate::config::AutoApprovalMode::Observe;
+        assert_eq!(
+            policy_fingerprint(&config),
+            base,
+            "how pushes are re-reviewed"
+        );
+        let mut stricter = config.clone();
+        stricter.review.policy.minimum_confidence += 0.1;
+        assert_ne!(policy_fingerprint(&stricter), base);
+        let mut analyzers = config;
+        analyzers.analysis.max_findings += 1;
+        assert_ne!(policy_fingerprint(&analyzers), base);
+    }
+
+    #[test]
+    fn verified_state_leaves_out_files_blocking_approval_or_the_gate() {
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.auto_approval = policy();
+        config.auto_approval.rules = vec![crate::config::AutoApprovalRule {
+            purpose: String::new(),
+            paths: vec!["docs/**".into()],
+            approve: true,
+            block_on: Some(Severity::Medium),
+        }];
+        let low = finding("low");
+        assert_eq!(
+            blocking_paths(&config, [&low]).unwrap(),
+            Vec::<String>::new()
+        );
+        config.review.policy.fail_on = cururu_core::FailOn::Low;
+        assert_eq!(blocking_paths(&config, [&low]).unwrap(), ["docs/a.md"]);
+    }
+
+    #[test]
+    fn reading_guide_names_the_files_to_read_and_counts_the_rest() {
+        let config = AppConfig::from_local_env().unwrap();
+        let finding_at = |path: &str| Veto::Finding {
+            severity: "high".into(),
+            path: path.into(),
+            line: Some(3),
+            title: "t".into(),
+        };
+        let mut decision = needs_human_without_review(&config, "h", finding_at("src/a.rs"));
+        decision.vetoes.push(finding_at("src/a.rs"));
+        let auth = |purpose: &str| Veto::RuleRequiresHuman {
+            purpose: purpose.into(),
+            path: "src/auth/x.rs".into(),
+            count: 3,
+            paths: vec![
+                "src/auth/x.rs".into(),
+                "src/auth/y.rs".into(),
+                "src/auth/z.rs".into(),
+            ],
+        };
+        decision.vetoes.push(auth("Auth"));
+        // A second rule over the same files does not count them again.
+        decision.vetoes.push(auth("Security"));
+        decision.changed_files = 60;
+        assert_eq!(human_review_paths(&decision), ["src/a.rs", "src/auth/x.rs"]);
+        let guide = render_reading_guide(&decision, "en");
+        assert!(guide.contains("Where to look: 4 of 60 files"), "{guide}");
+        assert!(guide.contains("`src/auth/x.rs` (+2)"), "{guide}");
+        assert!(
+            guide.contains("The other 56 file(s) were reviewed"),
+            "{guide}"
+        );
+        assert!(render_section(&decision, "pt-BR").contains("Onde focar: 4 de 60 arquivos"));
+
+        // A failed gate does not name its files: no claim about the others.
+        let mut gate = decision.clone();
+        gate.vetoes.push(Veto::QualityGateFailed { findings: 1 });
+        assert!(!render_reading_guide(&gate, "en").contains("The other"));
+        // Unknown coverage: no claim about the other files.
+        decision.vetoes.push(Veto::DroppedFindings { count: 1 });
+        assert!(!render_reading_guide(&decision, "en").contains("The other"));
+        // Every changed file is named already: no guide.
+        decision.changed_files = 4;
+        assert_eq!(render_reading_guide(&decision, "en"), "");
+    }
+
+    #[test]
+    fn every_reason_code_is_documented_as_an_output_value() {
+        let path = || String::from("p");
+        let every = [
+            Veto::BlockedPath {
+                path: path(),
+                pattern: path(),
+            },
+            Veto::RuleRequiresHuman {
+                purpose: path(),
+                path: path(),
+                count: 1,
+                paths: vec![path()],
+            },
+            Veto::UnparsedPath { path: path() },
+            Veto::Unreviewable { path: path() },
+            Veto::UnconfirmedCoverage { path: path() },
+            Veto::TruncatedDiff { path: path() },
+            Veto::DroppedFindings { count: 1 },
+            Veto::OutsideAllowedPaths { path: path() },
+            Veto::NotReviewed { path: path() },
+            Veto::TooManyFiles { count: 1, max: 1 },
+            Veto::TooManyLines { count: 1, max: 1 },
+            Veto::IncompleteCoverage {
+                reviewed: 1,
+                changed: 1,
+            },
+            Veto::Finding {
+                severity: path(),
+                path: path(),
+                line: None,
+                title: path(),
+            },
+            Veto::AnalysisNotPassed { status: path() },
+            Veto::ApprovalNotPermitted { detail: path() },
+            Veto::StaleApprovalNotDismissed { detail: path() },
+            Veto::QualityGateFailed { findings: 1 },
+            Veto::ReviewLimitReached { count: 1, max: 1 },
+            Veto::ReviewHistoryUnavailable { detail: path() },
+        ];
+        // A new variant must be added above (the match fails to compile
+        // otherwise) and to the documented list.
+        for veto in &every {
+            match veto {
+                Veto::BlockedPath { .. }
+                | Veto::RuleRequiresHuman { .. }
+                | Veto::UnparsedPath { .. }
+                | Veto::Unreviewable { .. }
+                | Veto::UnconfirmedCoverage { .. }
+                | Veto::TruncatedDiff { .. }
+                | Veto::DroppedFindings { .. }
+                | Veto::OutsideAllowedPaths { .. }
+                | Veto::NotReviewed { .. }
+                | Veto::TooManyFiles { .. }
+                | Veto::TooManyLines { .. }
+                | Veto::IncompleteCoverage { .. }
+                | Veto::Finding { .. }
+                | Veto::AnalysisNotPassed { .. }
+                | Veto::ApprovalNotPermitted { .. }
+                | Veto::StaleApprovalNotDismissed { .. }
+                | Veto::QualityGateFailed { .. }
+                | Veto::ReviewLimitReached { .. }
+                | Veto::ReviewHistoryUnavailable { .. } => {}
+            }
+        }
+        let docs = include_str!("../docs/auto-approval.md");
+        let mut codes: Vec<String> = every
+            .iter()
+            .map(|veto| {
+                serde_json::to_value(veto).unwrap()["code"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        codes.push("observe_mode".into());
+        for code in codes {
+            assert!(
+                docs.contains(&format!("`{code}`")),
+                "{code} is not documented"
+            );
+        }
     }
 
     #[test]

@@ -1,10 +1,7 @@
 use super::*;
 use globset::GlobSetBuilder;
-use std::sync::{LazyLock, Mutex};
 
 use super::env::{build_globs, env_optional, env_parse, env_required};
-
-static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 fn base_config() -> AppConfig {
     AppConfig {
@@ -39,6 +36,7 @@ fn base_config() -> AppConfig {
             prior_feedback_resolved: crate::config::PriorFeedbackResolved::default(),
             prior_feedback_max_resolved: crate::prior_feedback::DEFAULT_MAX_RESOLVED,
             prior_feedback_summary_bytes: crate::prior_feedback::DEFAULT_SUMMARY_BYTES,
+            max_reviews_per_pr: 0,
             policy: ReviewPolicy::default(),
         },
         context: ContextConfig::default(),
@@ -53,6 +51,7 @@ fn base_config() -> AppConfig {
             model: "jev-latest".into(),
             repository_allowed: false,
         },
+        full_review_requested: false,
     }
 }
 
@@ -125,6 +124,10 @@ fn prior_feedback_limits_are_configurable_and_bounded() {
     .unwrap();
     assert_eq!(cfg.review.prior_feedback_max_resolved, 5);
     assert_eq!(cfg.review.prior_feedback_summary_bytes, 0);
+    assert_eq!(cfg.review.max_reviews_per_pr, 0, "no limit by default");
+    cfg.merge_toml_str("version = 1\n[review]\nmax_reviews_per_pr = 8\n")
+        .unwrap();
+    assert_eq!(cfg.review.max_reviews_per_pr, 8);
     for raw in [
         "version = 1\n[review]\nprior_feedback_max_resolved = 21\n",
         "version = 1\n[review]\nprior_feedback_summary_bytes = 64001\n",
@@ -410,7 +413,7 @@ fn provider_defaults() {
 
 #[test]
 fn invalid_provider_never_silently_selects_another_service() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var("CURURU_PROVIDER", Some("not-a-provider"), || {
         assert!(AppConfig::from_local_env().is_err());
     });
@@ -444,7 +447,7 @@ fn accepts_minimal_toml() {
 
 #[test]
 fn overrides_provider() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     let mut cfg = base_config();
     cfg.merge_toml_str("version = 1\n[provider]\nname = \"groq\"\nmodel = \"mixtral-8x7b\"\n")
         .unwrap();
@@ -455,7 +458,7 @@ fn overrides_provider() {
 
 #[test]
 fn provider_change_updates_default_model() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     let mut cfg = base_config();
     assert_eq!(cfg.llm.model, "openai/gpt-6-luna");
     cfg.merge_toml_str("version = 1\n[provider]\nname = \"groq\"\n")
@@ -515,7 +518,7 @@ fn analysis_config_is_loaded() {
 
 #[test]
 fn env_overrides_toml_generation_parameters() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var("LLM_TEMPERATURE", Some("0.7"), || {
         temp_env::with_var("LLM_MAX_OUTPUT_TOKENS", Some("2048"), || {
             let mut cfg = base_config();
@@ -533,7 +536,7 @@ fn env_overrides_toml_generation_parameters() {
 
 #[test]
 fn env_var_overrides_toml_provider() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var("CURURU_PROVIDER", Some("openrouter"), || {
         temp_env::with_var("GITHUB_TOKEN", Some("token"), || {
             temp_env::with_var("GITHUB_REPOSITORY", Some("owner/repo"), || {
@@ -552,7 +555,7 @@ fn env_var_overrides_toml_provider() {
 
 #[test]
 fn local_scm_config_uses_neutral_repository_and_credential_overrides() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var(
         "CURURU_REPOSITORY",
         Some("https://github.example/team/service.git"),
@@ -629,7 +632,7 @@ fn local_scm_config_uses_neutral_repository_and_credential_overrides() {
 
 #[test]
 fn loading_scm_context_does_not_require_llm_credentials_for_diff_only_commands() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var("CURURU_REPOSITORY", None::<&str>, || {
         temp_env::with_var("GITHUB_REPOSITORY", Some("owner/repo"), || {
             temp_env::with_var("CURURU_SCM_TOKEN", None::<&str>, || {
@@ -652,7 +655,7 @@ fn loading_scm_context_does_not_require_llm_credentials_for_diff_only_commands()
 
 #[test]
 fn env_var_overrides_toml_base_url() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var("LLM_BASE_URL", Some("https://custom.example.com"), || {
         temp_env::with_var("GITHUB_TOKEN", Some("token"), || {
             temp_env::with_var("GITHUB_REPOSITORY", Some("owner/repo"), || {
@@ -673,7 +676,7 @@ fn env_var_overrides_toml_base_url() {
 
 #[test]
 fn env_var_overrides_toml_model() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var("LLM_MODEL", Some("custom-model"), || {
         temp_env::with_var("GITHUB_TOKEN", Some("token"), || {
             temp_env::with_var("GITHUB_REPOSITORY", Some("owner/repo"), || {
@@ -802,6 +805,8 @@ fn build_globs_multiple() {
 
 #[test]
 fn env_required_ok() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_ENV_REQUIRED", Some("value"), || {
         assert_eq!(env_required("TEST_ENV_REQUIRED").unwrap(), "value");
     });
@@ -809,6 +814,8 @@ fn env_required_ok() {
 
 #[test]
 fn env_required_missing() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_ENV_UNSET", None::<&str>, || {
         assert!(env_required("TEST_ENV_UNSET").is_err());
     });
@@ -816,6 +823,8 @@ fn env_required_missing() {
 
 #[test]
 fn env_required_empty() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_ENV_EMPTY", Some(""), || {
         assert!(env_required("TEST_ENV_EMPTY").is_err());
     });
@@ -823,6 +832,8 @@ fn env_required_empty() {
 
 #[test]
 fn env_optional_returns_none_for_empty() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_OPT_EMPTY", Some(""), || {
         assert_eq!(env_optional("TEST_OPT_EMPTY"), None);
     });
@@ -830,6 +841,8 @@ fn env_optional_returns_none_for_empty() {
 
 #[test]
 fn env_optional_returns_value() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_OPT_VAL", Some("hello"), || {
         assert_eq!(env_optional("TEST_OPT_VAL"), Some("hello".into()));
     });
@@ -837,6 +850,8 @@ fn env_optional_returns_value() {
 
 #[test]
 fn env_parse_invalid_returns_error() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_PARSE", Some("not-a-number"), || {
         assert!(env_parse::<u32>("TEST_PARSE", 0).is_err());
     });
@@ -844,6 +859,8 @@ fn env_parse_invalid_returns_error() {
 
 #[test]
 fn env_parse_valid() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_PARSE_VALID", Some("42"), || {
         assert_eq!(env_parse::<u32>("TEST_PARSE_VALID", 0).unwrap(), 42);
     });
@@ -851,6 +868,8 @@ fn env_parse_valid() {
 
 #[test]
 fn env_parse_missing_uses_default() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_PARSE_MISSING", None::<&str>, || {
         assert_eq!(env_parse::<u32>("TEST_PARSE_MISSING", 99).unwrap(), 99);
     });
@@ -858,7 +877,7 @@ fn env_parse_missing_uses_default() {
 
 #[test]
 fn provider_name_changes_default_url() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var("CURURU_PROVIDER", Some("groq"), || {
         temp_env::with_var("LLM_BASE_URL", None::<&str>, || {
             temp_env::with_var("LLM_API_KEY", Some("key"), || {
@@ -896,7 +915,18 @@ fn auto_approval_is_opt_in_and_validated() {
         (5, 50)
     );
     assert_eq!(cfg.auto_approval.block_on, crate::config::Severity::Medium);
+    assert_eq!(
+        cfg.auto_approval.mode,
+        crate::config::AutoApprovalMode::Enforce
+    );
+    cfg.merge_toml_str("version = 1\n[auto_approval]\nmode = \"observe\"\n")
+        .unwrap();
+    assert_eq!(
+        cfg.auto_approval.mode,
+        crate::config::AutoApprovalMode::Observe
+    );
     for invalid in [
+        "version = 1\n[auto_approval]\nmode = \"shadow\"\n",
         "version = 1\n[auto_approval]\nblocked_path = [\"x\"]\n",
         "version = 1\n[auto_approval]\nallowed_paths = [\"[\"]\n",
         "version = 1\n[auto_approval]\nblock_on = \"severe\"\n",
@@ -904,6 +934,42 @@ fn auto_approval_is_opt_in_and_validated() {
     ] {
         assert!(base_config().merge_toml_str(invalid).is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn auto_approval_rules_are_validated_and_accumulate_from_a_shared_base() {
+    let mut cfg = base_config();
+    cfg.merge_toml_str(
+        "version = 1\n[auto_approval]\nenabled = true\n[[auto_approval.rules]]\npurpose = \"Auth\"\npaths = [\"src/auth/**\"]\napprove = false\n[[auto_approval.rules]]\npaths = [\"docs/**\"]\nblock_on = \"medium\"\n",
+    )
+    .unwrap();
+    let rules = &cfg.auto_approval.rules;
+    assert_eq!(rules.len(), 2);
+    assert!(!rules[0].approve && rules[0].purpose == "Auth");
+    assert_eq!(rules[1].block_on, Some(crate::config::Severity::Medium));
+    for invalid in [
+        "version = 1\n[[auto_approval.rules]]\npaths = []\napprove = false\n",
+        "version = 1\n[[auto_approval.rules]]\npaths = [\"[\"]\napprove = false\n",
+        "version = 1\n[[auto_approval.rules]]\npaths = [\"x\"]\nblock_on = \"severe\"\n",
+        "version = 1\n[[auto_approval.rules]]\npaths = [\"x\"]\n",
+        "version = 1\n[[auto_approval.rules]]\npaths = [\"x\"]\napprove = false\nseats = 2\n",
+    ] {
+        assert!(base_config().merge_toml_str(invalid).is_err(), "{invalid}");
+    }
+    // An organization's rules stay when a repository adds its own.
+    let base = "version = 1\n[[auto_approval.rules]]\npaths = [\"src/auth/**\"]\napprove = false\n";
+    let local =
+        "version = 1\n[[auto_approval.rules]]\npaths = [\"docs/**\"]\nblock_on = \"high\"\n";
+    let mut cfg = base_config();
+    cfg.merge_toml_str(&AppConfig::compose_toml(base, local).unwrap())
+        .unwrap();
+    let paths: Vec<_> = cfg
+        .auto_approval
+        .rules
+        .iter()
+        .map(|rule| rule.paths[0].as_str())
+        .collect();
+    assert_eq!(paths, ["src/auth/**", "docs/**"]);
 }
 
 #[test]
@@ -919,4 +985,20 @@ fn publication_approval_is_opt_in() {
             .is_err(),
         "a misspelled key must not silently leave publication unprotected"
     );
+}
+
+/// `temp_env` takes its own lock; a test that uses it without first taking the
+/// environment write guard can deadlock with one that holds the guard.
+#[test]
+fn every_temp_env_test_takes_the_environment_write_guard() {
+    let source = include_str!("tests.rs");
+    for test in source.split("\n#[test]\n").skip(1) {
+        let name = test.lines().next().unwrap_or_default();
+        let uses = test.contains(concat!("temp_env", "::"));
+        let guarded = test.contains(concat!("test_env", "::write()"));
+        assert!(
+            !uses || guarded,
+            "{name} uses temp_env without test_env::write()"
+        );
+    }
 }

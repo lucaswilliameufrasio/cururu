@@ -28,6 +28,7 @@ mod repository;
 mod retry;
 mod review;
 mod review_input;
+mod review_limit;
 mod review_usage;
 mod scm;
 mod setup;
@@ -837,6 +838,7 @@ async fn main() -> anyhow::Result<()> {
         .is_some_and(|command| command.full)
     {
         config.review.policy.incremental = cururu_engine::review_policy::Incremental::Off;
+        config.full_review_requested = true;
     }
 
     match cli.command {
@@ -900,6 +902,27 @@ async fn main() -> anyhow::Result<()> {
                     println!("Cururu: review already exists for the current revision");
                     return Ok(());
                 }
+            }
+            if issue_comment_command.is_none()
+                && let Some(veto) = review_limit::reached(&config, source_control.as_ref()).await?
+            {
+                let decision =
+                    review_limit::escalate(&config, source_control.as_ref(), veto).await?;
+                append_github_output(
+                    "review_status=skipped_review_limit\nquality_gate=not_run\nquality_gate_passed=false\n",
+                )?;
+                match &decision {
+                    Some(decision) => write_auto_approval_outputs_for(
+                        &config,
+                        decision,
+                        &auto_approval::reasons_json(decision, &config.review.language),
+                    )?,
+                    None => write_auto_approval_status(&config, "disabled", "[]")?,
+                }
+                println!(
+                    "Cururu: review not performed under review.max_reviews_per_pr; a human was asked to review"
+                );
+                return Ok(());
             }
             let mut result = match review::run_review(&config, source_control.as_ref()).await {
                 Ok(result) => result,
@@ -1492,23 +1515,50 @@ fn write_auto_approval_outputs(
     result.auto_approval.as_ref().map_or_else(
         || write_auto_approval_status(config, "disabled", "[]"),
         |decision| {
-            write_auto_approval_status(
+            write_auto_approval_outputs_for(
                 config,
-                decision.status(),
+                decision,
                 &auto_approval::reasons_json(decision, &result.language),
             )
         },
     )
 }
 
-/// Always write all three outputs so consuming workflows can rely on them.
+/// Outputs when no decision was made: the verdict equals the status.
 fn write_auto_approval_status(
     config: &AppConfig,
     status: &str,
     reasons: &str,
 ) -> anyhow::Result<()> {
+    write_auto_approval_lines(config, status, status, reasons, "[]")
+}
+
+fn write_auto_approval_outputs_for(
+    config: &AppConfig,
+    decision: &auto_approval::Decision,
+    reasons: &str,
+) -> anyhow::Result<()> {
+    let paths = serde_json::to_string(&auto_approval::human_review_paths(decision))?;
+    write_auto_approval_lines(
+        config,
+        decision.status(),
+        decision.verdict(),
+        reasons,
+        &paths,
+    )
+}
+
+/// Always write every output so consuming workflows can rely on them.
+fn write_auto_approval_lines(
+    config: &AppConfig,
+    status: &str,
+    verdict: &str,
+    reasons: &str,
+    paths: &str,
+) -> anyhow::Result<()> {
     append_github_output(&format!(
-        "auto_approval={status}\nauto_approval_reasons={reasons}\npr_url={}/{}/pull/{}\n",
+        "auto_approval={status}\nauto_approval_verdict={verdict}\nauto_approval_mode={}\nauto_approval_reasons={reasons}\nhuman_review_paths={paths}\npr_url={}/{}/pull/{}\n",
+        config.auto_approval.mode.as_str(),
         config.source_control.web_url.trim_end_matches('/'),
         config.source_control.repository,
         config.source_control.change_request_number

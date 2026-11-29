@@ -348,6 +348,34 @@ async fn run_pull_request_review(
     .await
 }
 
+/// Whether an automatic (not requested) review is skipped: the head already
+/// has a summary or a pending candidate, or the PR reached
+/// `review.max_reviews_per_pr` (a human is then asked to review).
+async fn skip_automatic_review(
+    store: &DeliveryStore,
+    config: &AppConfig,
+    source_control: &dyn ScmProvider,
+) -> anyhow::Result<bool> {
+    let head_sha = source_control.fetch_head_sha().await?;
+    if source_control.has_summary_for_revision(&head_sha).await?
+        || store
+            .has_pending_candidate_for_head(
+                &config.source_control.repository,
+                config.source_control.change_request_number,
+                &head_sha,
+            )
+            .await?
+    {
+        return Ok(true);
+    }
+    if let Some(veto) = crate::review_limit::reached(config, source_control).await? {
+        crate::review_limit::escalate(config, source_control, veto).await?;
+        info!("Cururu App review skipped under review.max_reviews_per_pr");
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Review the PR and publish it, or, when `publication.require_approval` is
 /// on, present a publication candidate for approval; then nothing is
 /// commented on the PR here except the diff-limit notice.
@@ -363,13 +391,7 @@ async fn run_pull_request_review_with_evaluator(
     review::ensure_evaluator_mode_allowed(config)?;
     let repository = config.source_control.repository.as_str();
     let pr_number = config.source_control.change_request_number;
-    let head_sha = source_control.fetch_head_sha().await?;
-    if !force
-        && (source_control.has_summary_for_revision(&head_sha).await?
-            || store
-                .has_pending_candidate_for_head(repository, pr_number, &head_sha)
-                .await?)
-    {
+    if !force && skip_automatic_review(store, config, source_control).await? {
         return Ok(());
     }
     if request_reviewer {
@@ -735,6 +757,7 @@ async fn process_issue_comment(state: &AppState, payload: &Value) -> anyhow::Res
     if command {
         if trimmed == "/cururu review --full" {
             config.review.policy.incremental = cururu_engine::review_policy::Incremental::Off;
+            config.full_review_requested = true;
         }
         return run_pull_request_review(
             &state.store,

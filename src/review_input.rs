@@ -607,6 +607,37 @@ pub fn build_chunks(config: &AppConfig, files: &[ChangedFile]) -> (Vec<DiffChunk
     (chunks, truncated_paths)
 }
 
+/// Chunks for an incremental review of `changed`, each annotated with where
+/// the names it defines appear in the `unchanged` files of the PR (which are
+/// not sent), so a change that breaks a caller elsewhere can still be seen.
+/// Also returns the changed files a chunk cut.
+pub fn build_incremental_chunks(
+    config: &AppConfig,
+    changed: &[ChangedFile],
+    unchanged: &[ChangedFile],
+) -> (Vec<DiffChunk>, Vec<String>) {
+    if changed.is_empty() {
+        // A carry-over: nothing is sent, so there is nothing to annotate.
+        return (Vec::new(), Vec::new());
+    }
+    if unchanged.is_empty() {
+        return build_chunks(config, changed);
+    }
+    let chunk_bytes = config.review.chunk_bytes;
+    let reserve = cururu_core::cross_reference_reserve(chunk_bytes);
+    let mut chunks =
+        diff::chunk_files(changed, chunk_bytes - reserve, config.review.max_diff_bytes);
+    let sent = chunks.len();
+    // The unchanged files take part only as places where names are used.
+    chunks.extend(diff::chunk_files(unchanged, chunk_bytes, usize::MAX));
+    cururu_core::annotate_cross_references(&mut chunks, reserve);
+    chunks.truncate(sent);
+    (
+        chunks,
+        diff::truncated_paths(changed, chunk_bytes - reserve),
+    )
+}
+
 /// SHA-256 of each file's patch on the PR diff, by path: what an incremental
 /// review compares to decide which files changed since the last review.
 pub fn patch_hashes(files: &[ChangedFile]) -> std::collections::BTreeMap<String, String> {
@@ -1722,6 +1753,46 @@ mod tests {
                 "local"
             )
             .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod incremental_chunk_tests {
+    use super::*;
+
+    fn file(path: &str, added: &str) -> ChangedFile {
+        ChangedFile {
+            path: path.into(),
+            patch: format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1,2 @@\n context\n+{added}\n"
+            ),
+            right_lines: vec![1, 2],
+        }
+    }
+
+    #[test]
+    fn incremental_chunks_say_where_unchanged_files_use_changed_names() {
+        let config = AppConfig::from_local_env().unwrap();
+        let changed = [file(
+            "src/total.rs",
+            "fn compute_total(items: &[u32]) -> u32 {",
+        )];
+        let unchanged = [file("src/report.rs", "let sum = compute_total(&items);")];
+        let (chunks, cut) = build_incremental_chunks(&config, &changed, &unchanged);
+        assert_eq!(cut, Vec::<String>::new());
+        assert_eq!(chunks.len(), 1, "unchanged files are never sent");
+        assert_eq!(chunks[0].files, ["src/total.rs"]);
+        assert!(!chunks[0].text.contains("diff --git a/src/report.rs"));
+        assert!(
+            chunks[0].text.contains("`compute_total`: src/report.rs:2"),
+            "{}",
+            chunks[0].text
+        );
+        let (chunks, cut) = build_incremental_chunks(&config, &[], &unchanged);
+        assert!(
+            chunks.is_empty() && cut.is_empty(),
+            "a carry-over builds no chunks"
         );
     }
 }

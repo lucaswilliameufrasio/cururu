@@ -12,6 +12,10 @@ pub const AUTO_APPROVAL_TEMPLATE: &str = r#"
 # Opt-in: approve a PR without a human only when every rule below passes.
 # A PR outside these rules gets a "needs human review" notice instead.
 enabled = true
+# Start in observe mode: Cururu reports what it would decide (triage check,
+# notice, workflow outputs) and approves nothing. Compare with your reviewers
+# for a week or two, then switch to "enforce".
+mode = "observe"
 # Every changed file must match one of these globs (an empty list allows any path).
 allowed_paths = ["docs/**", "**/*.md", "**/*.mdx", "**/locales/**", "**/i18n/**"]
 # Any change in these paths always needs a human reviewer.
@@ -30,6 +34,11 @@ max_changed_files = 20
 max_changed_lines = 400
 # Findings at or above this severity block approval: critical, high, medium or low.
 block_on = "low"
+# Per-path rules (the strictest matching rule wins), for example:
+# [[auto_approval.rules]]
+# purpose = "Auth and billing take a person"
+# paths = ["src/auth/**", "src/billing/**"]
+# approve = false
 "#;
 
 const REQUIREMENTS: &str = "\
@@ -39,10 +48,15 @@ Requirements for Cururu to approve PRs:
     Whether an Actions approval counts toward required reviewers depends on your branch
     protection; use the Cururu GitHub App if it must count.
   - GitHub App: grant Pull requests (write) and Checks (write).
+  - Make your CI checks required on the default branch (branch protection or a ruleset)
+    before enforcing. When a push only merges the base branch and the PR's patches are
+    unchanged, Cururu carries its earlier review over without a model call: only required
+    CI verifies the PR together with the new base code.
   - Cururu never merges. If approval is refused, it posts a \"needs human review\" notice
     explaining why, and the workflow output auto_approval is needs_human.
   - Workflow outputs for your own notifications: auto_approval (approved, needs_human,
-    disabled, not_evaluated), auto_approval_reasons (JSON) and pr_url.";
+    disabled, not_evaluated), auto_approval_verdict (what the policy decided, also in
+    observe mode), auto_approval_mode, auto_approval_reasons (JSON) and pr_url.";
 
 /// Estimated diff bytes per changed line and per file header; GitHub reports
 /// line counts, not diff sizes, so diff sizes are estimates.
@@ -318,6 +332,25 @@ const fn on_off(value: bool) -> &'static str {
 }
 
 /// Print which Cururu features the local configuration enables.
+fn print_auto_approval(config: &AppConfig) {
+    let approval = &config.auto_approval;
+    if approval.enabled {
+        println!(
+            "  Auto-approval: enabled in {} mode, re-reviewing {} on new pushes — {} per-path rules, {} allowed and {} blocked path patterns, at most {} files and {} lines, findings at or above {} block (setup: `cururu setup auto-approval`)",
+            approval.mode.as_str(),
+            approval.rereview.as_str(),
+            approval.rules.len(),
+            approval.allowed_paths.len(),
+            approval.blocked_paths.len(),
+            approval.max_changed_files,
+            approval.max_changed_lines,
+            approval.block_on.as_str()
+        );
+    } else {
+        println!("  Auto-approval: disabled (enable with `cururu setup auto-approval`)");
+    }
+}
+
 pub fn status(path: &Path) -> anyhow::Result<()> {
     let mut config = AppConfig::from_local_env()?;
     let raw = match std::fs::read_to_string(path) {
@@ -370,19 +403,7 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
             "  Hosted publication: reviews are published as soon as they complete (opt in to a separate approval per review with `[publication] require_approval = true`)"
         );
     }
-    let approval = &config.auto_approval;
-    if approval.enabled {
-        println!(
-            "  Auto-approval: enabled — {} allowed and {} blocked path patterns, at most {} files and {} lines, findings at or above {} block (setup: `cururu setup auto-approval`)",
-            approval.allowed_paths.len(),
-            approval.blocked_paths.len(),
-            approval.max_changed_files,
-            approval.max_changed_lines,
-            approval.block_on.as_str()
-        );
-    } else {
-        println!("  Auto-approval: disabled (enable with `cururu setup auto-approval`)");
-    }
+    print_auto_approval(&config);
     println!("  Analyzer evidence: {}", on_off(config.analysis.enabled));
     println!(
         "  Automatic context: {}",
@@ -431,6 +452,11 @@ mod tests {
             .merge_toml_str(&format!("{base}{AUTO_APPROVAL_TEMPLATE}"))
             .unwrap();
         assert!(config.auto_approval.enabled);
+        assert_eq!(
+            config.auto_approval.mode,
+            crate::config::AutoApprovalMode::Observe,
+            "a new policy starts by observing"
+        );
         assert!(
             config
                 .auto_approval

@@ -66,6 +66,7 @@ pub struct ReviewToml {
     pub prior_feedback_resolved: Option<String>,
     pub prior_feedback_max_resolved: Option<usize>,
     pub prior_feedback_summary_bytes: Option<usize>,
+    pub max_reviews_per_pr: Option<usize>,
     pub profile: Option<String>,
 }
 
@@ -131,10 +132,24 @@ pub struct AnalysisToml {
 #[serde(deny_unknown_fields)]
 pub struct AutoApprovalToml {
     pub enabled: Option<bool>,
+    pub mode: Option<String>,
     pub allowed_paths: Option<Vec<String>>,
     pub blocked_paths: Option<Vec<String>>,
     pub max_changed_files: Option<usize>,
     pub max_changed_lines: Option<usize>,
+    pub block_on: Option<String>,
+    pub rereview: Option<String>,
+    pub full_review_every: Option<u32>,
+    pub rules: Option<Vec<AutoApprovalRuleToml>>,
+}
+
+/// One `[[auto_approval.rules]]` entry: what changes in `paths` need.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoApprovalRuleToml {
+    pub purpose: Option<String>,
+    pub paths: Vec<String>,
+    pub approve: Option<bool>,
     pub block_on: Option<String>,
 }
 
@@ -205,6 +220,7 @@ fn merge_values(base: toml::Value, local: toml::Value, path: &str) -> toml::Valu
                     | "context.additional"
                     | "context.auto.include"
                     | "context.auto.exclude"
+                    | "auto_approval.rules"
             ) =>
         {
             for value in local {

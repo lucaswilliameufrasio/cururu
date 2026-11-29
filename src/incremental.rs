@@ -24,6 +24,14 @@ pub const MAX_MARKER_CHARS: usize = 32_000;
 pub struct ReviewedFiles {
     pub head: String,
     pub patches: BTreeMap<String, String>,
+    /// Set when the state was recorded for auto-approval or a quality gate:
+    /// the fingerprint of the policy it was checked against. Such a state
+    /// lists only files the review covered without a blocking finding, so a
+    /// later run may carry them over without sending them again.
+    pub verified: Option<String>,
+    /// Verification re-reviews (only changed files sent) since the last
+    /// complete review, for `auto_approval.full_review_every`.
+    pub incremental_runs: u32,
 }
 
 /// What an incremental review sends again.
@@ -35,6 +43,8 @@ pub struct Selection {
     pub changed: Vec<String>,
     /// Files with the same patch as in that review, not sent again.
     pub unchanged: Vec<String>,
+    /// Verification re-reviews recorded by that review's state.
+    pub previous_runs: u32,
 }
 
 fn short(hash: &str) -> &str {
@@ -50,7 +60,14 @@ pub fn render_marker(state: &ReviewedFiles) -> Option<String> {
         .iter()
         .map(|(path, hash)| (path.as_str(), short(hash)))
         .collect();
-    let json = serde_json::json!({"head": state.head, "files": patches}).to_string();
+    let mut json = serde_json::json!({"head": state.head, "files": patches});
+    if let Some(verified) = &state.verified {
+        json["verified"] = serde_json::Value::String(verified.clone());
+    }
+    if state.incremental_runs > 0 {
+        json["runs"] = serde_json::Value::from(state.incremental_runs);
+    }
+    let json = json.to_string();
     let mut marker = String::from(PREFIX);
     let _ = write!(marker, "{} -->", json.replace('-', "\\u002d"));
     (marker.len() <= MAX_MARKER_CHARS).then_some(marker)
@@ -68,7 +85,20 @@ pub fn parse_marker(body: &str) -> Option<ReviewedFiles> {
         .iter()
         .map(|(path, hash)| Some((path.clone(), hash.as_str()?.to_owned())))
         .collect::<Option<BTreeMap<_, _>>>()?;
-    Some(ReviewedFiles { head, patches })
+    let verified = match value.get("verified") {
+        None => None,
+        Some(verified) => Some(verified.as_str()?.to_owned()),
+    };
+    let incremental_runs = match value.get("runs") {
+        None => 0,
+        Some(runs) => u32::try_from(runs.as_u64()?).ok()?,
+    };
+    Some(ReviewedFiles {
+        head,
+        patches,
+        verified,
+        incremental_runs,
+    })
 }
 
 /// Split the current files (`current`: path to full patch hash) into those
@@ -85,6 +115,7 @@ pub fn select(previous: &ReviewedFiles, current: &BTreeMap<String, String>) -> S
         since_head: previous.head.clone(),
         changed,
         unchanged,
+        previous_runs: previous.incremental_runs,
     }
 }
 
@@ -103,6 +134,8 @@ pub fn next_state(
             .filter(|(path, _)| !not_covered.contains(path))
             .map(|(path, hash)| (path.clone(), short(hash).to_owned()))
             .collect(),
+        verified: None,
+        incremental_runs: 0,
     }
 }
 
@@ -126,6 +159,21 @@ mod tests {
         assert_eq!(parse_marker(&body), Some(state));
         assert_eq!(parse_marker("no marker"), None);
         assert_eq!(parse_marker("<!-- cururu:files:v1 {bad -->"), None);
+    }
+
+    #[test]
+    fn verified_fingerprint_round_trips_and_old_markers_stay_unverified() {
+        let mut state = next_state("abc", &hashes(&[("src/x.rs", "2")]), &[]);
+        let old = render_marker(&state).unwrap();
+        assert_eq!(parse_marker(&old).unwrap().verified, None);
+        state.verified = Some("policy-1".into());
+        state.incremental_runs = 3;
+        let marker = render_marker(&state).unwrap();
+        assert_eq!(parse_marker(&marker), Some(state));
+        assert_eq!(
+            parse_marker(r#"<!-- cururu:files:v1 {"head":"h","files":{},"verified":7} -->"#),
+            None
+        );
     }
 
     #[test]

@@ -64,6 +64,10 @@ pub struct ReviewConfig {
     /// `prior_feedback_max_resolved` or the prior-feedback byte budget; 0
     /// drops them instead.
     pub prior_feedback_summary_bytes: usize,
+    /// Automatic reviews that call the model, per PR; 0 means no limit.
+    /// Past it, pushes are not reviewed automatically and a human is asked
+    /// instead; `/cururu review` still runs.
+    pub max_reviews_per_pr: usize,
     pub policy: ReviewPolicy,
 }
 

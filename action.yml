@@ -66,13 +66,19 @@ inputs:
 
 outputs:
   review_status:
-    description: "completed when published; pending_approval, not_approvable or skipped_diff_limit in prepare mode with publication.require_approval; completed in publish mode. None of these is a code approval"
+    description: "completed when published; skipped_review_limit when review.max_reviews_per_pr was reached; pending_approval, not_approvable or skipped_diff_limit in prepare mode with publication.require_approval; completed in publish mode. None of these is a code approval"
   issue_url:
     description: "Codebase mode: URL of the issue with the report, once published"
   auto_approval:
-    description: "Opt-in auto-approval result: approved, needs_human, disabled or not_evaluated"
+    description: "Opt-in auto-approval result: approved, needs_human, disabled or not_evaluated. In observe mode nothing is approved, so it is needs_human"
+  auto_approval_verdict:
+    description: "What the auto-approval policy decided, in enforce or observe mode: approved, needs_human, disabled or not_evaluated"
+  auto_approval_mode:
+    description: "Auto-approval mode from the trusted configuration: enforce or observe"
   auto_approval_reasons:
     description: "JSON array of {code, message, ...} explaining why auto-approval did not apply (empty when approved)"
+  human_review_paths:
+    description: "JSON array of the changed paths a human should read first when auto-approval needs a human (protected paths, rules, findings, files not fully reviewed); empty otherwise"
   pr_url:
     description: "Web URL of the reviewed pull request"
   candidate_digest:
