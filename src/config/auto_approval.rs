@@ -18,9 +18,12 @@ pub struct AutoApprovalConfig {
     pub max_changed_lines: usize,
     /// Findings at or above this severity block approval.
     pub block_on: Severity,
-    /// What a new push re-reviews before deciding again.
+    /// What a new push re-reviews before deciding again. Like `mode` and
+    /// `full_review_every`, not part of the policy fingerprint.
+    #[serde(skip)]
     pub rereview: Rereview,
     /// With `rereview = "changed_files"`, every Nth review is complete.
+    #[serde(skip)]
     pub full_review_every: u32,
     /// Per-path rules; when several match, the strictest wins.
     pub rules: Vec<AutoApprovalRule>,

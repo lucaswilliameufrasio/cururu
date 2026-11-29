@@ -1471,6 +1471,9 @@ mod tests {
         config.auto_approval.enabled = true;
         let base = policy_fingerprint(&config);
         config.review.policy.incremental = cururu_engine::review_policy::Incremental::ChangedFiles;
+        config.auto_approval.rereview = crate::config::Rereview::ChangedFiles;
+        config.auto_approval.full_review_every = 9;
+        config.auto_approval.mode = crate::config::AutoApprovalMode::Observe;
         assert_eq!(
             policy_fingerprint(&config),
             base,
