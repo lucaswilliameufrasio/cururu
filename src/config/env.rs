@@ -12,6 +12,8 @@ pub(super) fn env_required(name: &str) -> anyhow::Result<String> {
 }
 
 pub(super) fn env_optional(name: &str) -> Option<String> {
+    #[cfg(test)]
+    let _env = super::test_env::read();
     let val = env::var(name).ok()?;
     if val.is_empty() { None } else { Some(val) }
 }

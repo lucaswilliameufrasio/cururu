@@ -904,10 +904,10 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             if issue_comment_command.is_none()
-                && let Some(count) = review_limit::reached(&config, source_control.as_ref()).await?
+                && let Some(veto) = review_limit::reached(&config, source_control.as_ref()).await?
             {
                 let decision =
-                    review_limit::escalate(&config, source_control.as_ref(), count).await?;
+                    review_limit::escalate(&config, source_control.as_ref(), veto).await?;
                 append_github_output(
                     "review_status=skipped_review_limit\nquality_gate=not_run\nquality_gate_passed=false\n",
                 )?;
@@ -920,7 +920,7 @@ async fn main() -> anyhow::Result<()> {
                     None => write_auto_approval_status(&config, "disabled", "[]")?,
                 }
                 println!(
-                    "Cururu: review not performed: the PR reached review.max_reviews_per_pr ({count} paid reviews); a human was asked to review"
+                    "Cururu: review not performed under review.max_reviews_per_pr; a human was asked to review"
                 );
                 return Ok(());
             }

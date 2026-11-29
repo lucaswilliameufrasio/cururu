@@ -368,12 +368,9 @@ async fn skip_automatic_review(
     {
         return Ok(true);
     }
-    if let Some(count) = crate::review_limit::reached(config, source_control).await? {
-        crate::review_limit::escalate(config, source_control, count).await?;
-        info!(
-            count,
-            "Cururu App review skipped: the PR reached review.max_reviews_per_pr"
-        );
+    if let Some(veto) = crate::review_limit::reached(config, source_control).await? {
+        crate::review_limit::escalate(config, source_control, veto).await?;
+        info!("Cururu App review skipped under review.max_reviews_per_pr");
         return Ok(true);
     }
     Ok(false)

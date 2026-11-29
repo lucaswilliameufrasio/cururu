@@ -91,6 +91,11 @@ pub enum Veto {
         count: usize,
         max: usize,
     },
+    /// `review.max_reviews_per_pr` is set but the earlier reviews could not
+    /// be counted; pushes are not reviewed automatically meanwhile.
+    ReviewHistoryUnavailable {
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -561,6 +566,18 @@ pub fn describe(veto: &Veto, language: &str) -> String {
                 )
             }
         }
+        Veto::ReviewHistoryUnavailable { detail } => {
+            let detail = code(detail);
+            if pt {
+                format!(
+                    "não foi possível contar os reviews anteriores do Cururu ({detail}) para aplicar `review.max_reviews_per_pr`, então este push não foi revisado automaticamente; comente `/cururu review` para revisar"
+                )
+            } else {
+                format!(
+                    "Cururu's earlier reviews could not be counted ({detail}) to apply `review.max_reviews_per_pr`, so this push was not reviewed automatically; comment `/cururu review` to review it"
+                )
+            }
+        }
         Veto::UnconfirmedCoverage { path } => {
             if pt {
                 format!(
@@ -775,7 +792,9 @@ fn rest_is_covered(decision: &Decision) -> bool {
             Veto::IncompleteCoverage { .. }
                 | Veto::DroppedFindings { .. }
                 | Veto::AnalysisNotPassed { .. }
+                | Veto::QualityGateFailed { .. }
                 | Veto::ReviewLimitReached { .. }
+                | Veto::ReviewHistoryUnavailable { .. }
         )
     })
 }
@@ -1495,6 +1514,10 @@ mod tests {
         );
         assert!(render_section(&decision, "pt-BR").contains("Onde focar: 4 de 60 arquivos"));
 
+        // A failed gate does not name its files: no claim about the others.
+        let mut gate = decision.clone();
+        gate.vetoes.push(Veto::QualityGateFailed { findings: 1 });
+        assert!(!render_reading_guide(&gate, "en").contains("The other"));
         // Unknown coverage: no claim about the other files.
         decision.vetoes.push(Veto::DroppedFindings { count: 1 });
         assert!(!render_reading_guide(&decision, "en").contains("The other"));
@@ -1541,6 +1564,7 @@ mod tests {
             Veto::StaleApprovalNotDismissed { detail: path() },
             Veto::QualityGateFailed { findings: 1 },
             Veto::ReviewLimitReached { count: 1, max: 1 },
+            Veto::ReviewHistoryUnavailable { detail: path() },
         ];
         // A new variant must be added above (the match fails to compile
         // otherwise) and to the documented list.
@@ -1563,7 +1587,8 @@ mod tests {
                 | Veto::ApprovalNotPermitted { .. }
                 | Veto::StaleApprovalNotDismissed { .. }
                 | Veto::QualityGateFailed { .. }
-                | Veto::ReviewLimitReached { .. } => {}
+                | Veto::ReviewLimitReached { .. }
+                | Veto::ReviewHistoryUnavailable { .. } => {}
             }
         }
         let docs = include_str!("../docs/auto-approval.md");

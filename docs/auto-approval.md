@@ -127,7 +127,10 @@ To cap a PR that keeps going around a fix-and-review loop, set
 the model, a push is not reviewed. Cururu withdraws its own earlier approval,
 posts the "needs human review" notice with reason `review_limit_reached`, and
 reports it in the outputs (`review_status=skipped_review_limit`,
-`auto_approval=needs_human`), so your notification step can ask a person.
+`auto_approval=needs_human`), so your notification step can ask a person. When
+the earlier reviews cannot be counted (the checks API fails, or the PR has more
+commits than GitHub lists), the limit holds too, with reason
+`review_history_unavailable` or a count marked as a floor.
 `/cururu review` still runs a review.
 
 ## How it decides
@@ -195,7 +198,7 @@ within a major version. Every review run writes all of them.
 | `auto_approval` | `approved`, `needs_human`, `disabled`, `not_evaluated` | What happened. Never `approved` in observe mode. `not_evaluated` when the diff was over the limit. |
 | `auto_approval_verdict` | same | What the policy decided, in enforce or observe mode. |
 | `auto_approval_mode` | `enforce`, `observe` | The mode read from the trusted configuration. |
-| `auto_approval_reasons` | JSON array | One `{code, message, ...}` per reason, `message` in the configured language. Codes: `blocked_path`, `rule_requires_human`, `outside_allowed_paths`, `not_reviewed`, `unreviewable`, `unparsed_path`, `unconfirmed_coverage`, `truncated_diff`, `dropped_findings`, `too_many_files`, `too_many_lines`, `incomplete_coverage`, `finding`, `analysis_not_passed`, `quality_gate_failed`, `approval_not_permitted`, `stale_approval_not_dismissed`, `review_limit_reached`, `observe_mode`. Empty when approved. |
+| `auto_approval_reasons` | JSON array | One `{code, message, ...}` per reason, `message` in the configured language. Codes: `blocked_path`, `rule_requires_human`, `outside_allowed_paths`, `not_reviewed`, `unreviewable`, `unparsed_path`, `unconfirmed_coverage`, `truncated_diff`, `dropped_findings`, `too_many_files`, `too_many_lines`, `incomplete_coverage`, `finding`, `analysis_not_passed`, `quality_gate_failed`, `approval_not_permitted`, `stale_approval_not_dismissed`, `review_limit_reached`, `review_history_unavailable`, `observe_mode`. Empty when approved. |
 | `human_review_paths` | JSON array of paths | The files a person should read first; empty when approved. |
 | `pr_url` | URL | The pull request. |
 | `review_status` | `completed`, `pending_approval`, `not_approvable`, `skipped_diff_limit`, `skipped_review_limit`, `incomplete` | Whether a review was published, is waiting for publication approval, or did not run. |

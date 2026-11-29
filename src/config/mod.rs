@@ -133,6 +133,18 @@ pub mod test_env {
 
     thread_local! {
         static WRITING: Cell<bool> = const { Cell::new(false) };
+        /// Nested reads on this thread hold the lock once, so a reader never
+        /// waits on itself behind a queued writer.
+        static READING: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Held while this thread reads the environment.
+    pub struct ReadGuard(#[allow(dead_code)] Option<RwLockReadGuard<'static, ()>>);
+
+    impl Drop for ReadGuard {
+        fn drop(&mut self) {
+            READING.with(|reading| reading.set(reading.get().saturating_sub(1)));
+        }
     }
 
     /// Held while a test changes the environment.
@@ -152,15 +164,22 @@ pub mod test_env {
         WriteGuard(guard)
     }
 
-    /// A read guard, or None on the thread that holds the write side.
-    pub fn read() -> Option<RwLockReadGuard<'static, ()>> {
+    /// Read access to the environment; free on the thread that holds the
+    /// write side, and reentrant.
+    pub fn read() -> Option<ReadGuard> {
         if WRITING.with(Cell::get) {
             return None;
         }
-        Some(
+        let depth = READING.with(|reading| {
+            let depth = reading.get();
+            reading.set(depth + 1);
+            depth
+        });
+        let guard = (depth == 0).then(|| {
             LOCK.read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        Some(ReadGuard(guard))
     }
 }
 
@@ -411,6 +430,9 @@ impl AppConfig {
 
     #[allow(clippy::too_many_lines)]
     pub fn merge_toml_str(&mut self, raw: &str) -> anyhow::Result<()> {
+        // Environment variables take precedence over the file.
+        #[cfg(test)]
+        let _env = test_env::read();
         let parsed = CururuToml::parse(raw)?;
         anyhow::ensure!(
             parsed.evaluator.is_none(),

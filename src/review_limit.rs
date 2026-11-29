@@ -8,11 +8,12 @@ use crate::config::AppConfig;
 use crate::scm::ScmProvider;
 use std::fmt::Write as _;
 
-/// The paid reviews recorded on the PR, when they reached the limit.
+/// Why an automatic review must not run, when the limit applies: it was
+/// reached, or the earlier reviews could not be counted (the cap holds).
 pub async fn reached(
     config: &AppConfig,
     source_control: &dyn ScmProvider,
-) -> anyhow::Result<Option<usize>> {
+) -> anyhow::Result<Option<Veto>> {
     let max = config.review.max_reviews_per_pr;
     if max == 0 {
         return Ok(None);
@@ -20,16 +21,16 @@ pub async fn reached(
     let history = match source_control.review_usage_history().await {
         Ok(history) => history,
         Err(error) => {
-            // Without the history the count is unknown; reviewing is the
-            // behavior without a limit, so the PR is not left unreviewed.
-            tracing::warn!(%error, "could not read earlier Cururu reviews; the review limit is not applied");
-            return Ok(None);
+            tracing::warn!(%error, "could not read earlier Cururu reviews; holding review.max_reviews_per_pr");
+            return Ok(Some(Veto::ReviewHistoryUnavailable {
+                detail: error.to_string().chars().take(300).collect(),
+            }));
         }
     };
     let count = crate::review_usage::paid_reviews(&history);
     // Past GitHub's listed commits the count is only a floor: the limit may
     // already be reached, so the cap holds (fail closed).
-    Ok((count >= max || !history.complete).then_some(count))
+    Ok((count >= max || !history.complete).then_some(Veto::ReviewLimitReached { count, max }))
 }
 
 /// Ask for a human instead of reviewing: dismiss Cururu's earlier approval
@@ -38,14 +39,10 @@ pub async fn reached(
 pub async fn escalate(
     config: &AppConfig,
     source_control: &dyn ScmProvider,
-    count: usize,
+    veto: Veto,
 ) -> anyhow::Result<Option<Decision>> {
     let head = source_control.fetch_head_sha().await?;
     let language = &config.review.language;
-    let veto = Veto::ReviewLimitReached {
-        count,
-        max: config.review.max_reviews_per_pr,
-    };
     let mut decision = auto_approval::needs_human_without_review(config, &head, veto);
     if config.auto_approval.enabled
         && let Err(error) = source_control.dismiss_stale_auto_approvals(&head).await
@@ -111,6 +108,7 @@ mod tests {
     struct LimitScm {
         records: Vec<UsageRecord>,
         incomplete: bool,
+        history_fails: bool,
         notices: Mutex<Vec<String>>,
         dismissed: Mutex<Vec<String>>,
         checks: Mutex<Vec<String>>,
@@ -125,6 +123,7 @@ mod tests {
             Ok((String::new(), false))
         }
         async fn review_usage_history(&self) -> anyhow::Result<UsageHistory> {
+            anyhow::ensure!(!self.history_fails, "checks unavailable");
             Ok(UsageHistory {
                 records: self.records.clone(),
                 complete: !self.incomplete,
@@ -179,17 +178,33 @@ mod tests {
         config.review.max_reviews_per_pr = 3;
         assert_eq!(reached(&config, &scm).await.unwrap(), None);
         config.review.max_reviews_per_pr = 2;
-        assert_eq!(reached(&config, &scm).await.unwrap(), Some(2));
+        assert_eq!(
+            reached(&config, &scm).await.unwrap(),
+            Some(Veto::ReviewLimitReached { count: 2, max: 2 })
+        );
         // An incomplete history is only a floor: the limit holds.
         let partial = LimitScm {
             records: vec![record("1", false)],
             incomplete: true,
             ..LimitScm::default()
         };
-        assert_eq!(reached(&config, &partial).await.unwrap(), Some(1));
+        assert_eq!(
+            reached(&config, &partial).await.unwrap(),
+            Some(Veto::ReviewLimitReached { count: 1, max: 2 })
+        );
+        // An unreadable history also holds the limit.
+        let failing = LimitScm {
+            history_fails: true,
+            ..LimitScm::default()
+        };
+        assert!(matches!(
+            reached(&config, &failing).await.unwrap(),
+            Some(Veto::ReviewHistoryUnavailable { .. })
+        ));
 
         config.auto_approval.enabled = true;
-        let decision = escalate(&config, &scm, 2).await.unwrap().unwrap();
+        let veto = reached(&config, &scm).await.unwrap().unwrap();
+        let decision = escalate(&config, &scm, veto).await.unwrap().unwrap();
         assert!(!decision.approved);
         assert_eq!(
             decision.vetoes,
