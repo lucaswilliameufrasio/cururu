@@ -914,8 +914,7 @@ async fn main() -> anyhow::Result<()> {
                 match &decision {
                     Some(decision) => write_auto_approval_outputs_for(
                         &config,
-                        decision.status(),
-                        decision.verdict(),
+                        decision,
                         &auto_approval::reasons_json(decision, &config.review.language),
                     )?,
                     None => write_auto_approval_status(&config, "disabled", "[]")?,
@@ -1518,8 +1517,7 @@ fn write_auto_approval_outputs(
         |decision| {
             write_auto_approval_outputs_for(
                 config,
-                decision.status(),
-                decision.verdict(),
+                decision,
                 &auto_approval::reasons_json(decision, &result.language),
             )
         },
@@ -1532,18 +1530,34 @@ fn write_auto_approval_status(
     status: &str,
     reasons: &str,
 ) -> anyhow::Result<()> {
-    write_auto_approval_outputs_for(config, status, status, reasons)
+    write_auto_approval_lines(config, status, status, reasons, "[]")
+}
+
+fn write_auto_approval_outputs_for(
+    config: &AppConfig,
+    decision: &auto_approval::Decision,
+    reasons: &str,
+) -> anyhow::Result<()> {
+    let paths = serde_json::to_string(&auto_approval::human_review_paths(decision))?;
+    write_auto_approval_lines(
+        config,
+        decision.status(),
+        decision.verdict(),
+        reasons,
+        &paths,
+    )
 }
 
 /// Always write every output so consuming workflows can rely on them.
-fn write_auto_approval_outputs_for(
+fn write_auto_approval_lines(
     config: &AppConfig,
     status: &str,
     verdict: &str,
     reasons: &str,
+    paths: &str,
 ) -> anyhow::Result<()> {
     append_github_output(&format!(
-        "auto_approval={status}\nauto_approval_verdict={verdict}\nauto_approval_mode={}\nauto_approval_reasons={reasons}\npr_url={}/{}/pull/{}\n",
+        "auto_approval={status}\nauto_approval_verdict={verdict}\nauto_approval_mode={}\nauto_approval_reasons={reasons}\nhuman_review_paths={paths}\npr_url={}/{}/pull/{}\n",
         config.auto_approval.mode.as_str(),
         config.source_control.web_url.trim_end_matches('/'),
         config.source_control.repository,

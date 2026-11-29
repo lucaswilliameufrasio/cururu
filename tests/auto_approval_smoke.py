@@ -150,6 +150,7 @@ with tempfile.TemporaryDirectory() as directory:
     out = review("docs")
     assert out["auto_approval"] == "approved" and out["review_status"] == "completed", out
     assert out["auto_approval_verdict"] == "approved" and out["auto_approval_mode"] == "enforce", out
+    assert out["human_review_paths"] == "[]", out
     assert json.loads(out["auto_approval_reasons"]) == [] and out["pr_url"] == "https://github.example/test/repo/pull/1", out
     approval = approvals()[0][1]
     assert approval["commit_id"] == head and "Auto-aprovado" in approval["body"], approval
@@ -182,6 +183,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert out["auto_approval"] == "needs_human" and out["review_status"] == "pending_approval", out
     reasons = json.loads(out["auto_approval_reasons"])
     assert {r["code"] for r in reasons} >= {"blocked_path", "outside_allowed_paths"}, reasons
+    assert json.loads(out["human_review_paths"]) == ["src/payments/fees.rs"], out
     assert all(r["message"] for r in reasons)
     assert not approvals(), state["posts"]
     notices = [b["body"] for p, b in state["posts"] if p == "/repos/test/repo/issues/1/comments"]

@@ -734,6 +734,119 @@ pub fn describe(veto: &Veto, language: &str) -> String {
     }
 }
 
+/// Most files listed in the reading guide; the rest are counted.
+const MAX_FOCUS_PATHS: usize = 20;
+
+/// The changed files a human should read first, from the decision's
+/// reasons, in order of first mention. Empty when nothing names a file.
+pub fn human_review_paths(decision: &Decision) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for veto in &decision.vetoes {
+        let (Veto::BlockedPath { path, .. }
+        | Veto::RuleRequiresHuman { path, .. }
+        | Veto::UnparsedPath { path }
+        | Veto::Unreviewable { path }
+        | Veto::UnconfirmedCoverage { path }
+        | Veto::TruncatedDiff { path }
+        | Veto::OutsideAllowedPaths { path }
+        | Veto::NotReviewed { path }
+        | Veto::Finding { path, .. }) = veto
+        else {
+            continue;
+        };
+        if !paths.contains(path) {
+            paths.push(path.clone());
+        }
+    }
+    paths
+}
+
+/// Whether every file outside the reading guide is known to be reviewed
+/// without a blocking finding.
+fn rest_is_covered(decision: &Decision) -> bool {
+    !decision.vetoes.iter().any(|veto| {
+        matches!(
+            veto,
+            Veto::IncompleteCoverage { .. }
+                | Veto::DroppedFindings { .. }
+                | Veto::AnalysisNotPassed { .. }
+                | Veto::ReviewLimitReached { .. }
+        )
+    })
+}
+
+/// "Where to look" for a decision that needs a human on a PR with more
+/// files than the ones it names; empty otherwise.
+fn render_reading_guide(decision: &Decision, language: &str) -> String {
+    let paths = human_review_paths(decision);
+    // A rule names its first path; the others it matched are counted.
+    let mut more_by_path: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for veto in &decision.vetoes {
+        if let Veto::RuleRequiresHuman { path, count, .. } = veto {
+            *more_by_path.entry(path.as_str()).or_default() += count.saturating_sub(1);
+        }
+    }
+    let focus = paths.len() + more_by_path.values().sum::<usize>();
+    if paths.is_empty() || decision.changed_files <= focus {
+        return String::new();
+    }
+    let pt = portuguese(language);
+    let mut out = format!(
+        "\n#### {}\n\n",
+        if pt {
+            format!(
+                "Onde focar: {} de {} arquivos",
+                focus, decision.changed_files
+            )
+        } else {
+            format!(
+                "Where to look: {} of {} files",
+                focus, decision.changed_files
+            )
+        }
+    );
+    for path in paths.iter().take(MAX_FOCUS_PATHS) {
+        match more_by_path.get(path.as_str()) {
+            Some(more) if *more > 0 => {
+                let _ = writeln!(out, "- {} (+{more})", code(path));
+            }
+            _ => {
+                let _ = writeln!(out, "- {}", code(path));
+            }
+        }
+    }
+    if paths.len() > MAX_FOCUS_PATHS {
+        let more = paths.len() - MAX_FOCUS_PATHS;
+        let _ = writeln!(
+            out,
+            "- {}",
+            if pt {
+                format!("e mais {more}")
+            } else {
+                format!("and {more} more")
+            }
+        );
+    }
+    if rest_is_covered(decision) {
+        let rest = decision.changed_files - focus;
+        let _ = writeln!(
+            out,
+            "\n{}",
+            if pt {
+                format!(
+                    "Os outros {rest} arquivo(s) foram revisados pelo Cururu sem achado bloqueante. O Cururu pode errar: leia-os se o risco do PR pedir."
+                )
+            } else {
+                format!(
+                    "The other {rest} file(s) were reviewed by Cururu without a blocking finding. Cururu can miss things: read them if the PR's risk calls for it."
+                )
+            }
+        );
+    }
+    out
+}
+
 /// A decision that needs a human for `veto`, made without a review.
 pub fn needs_human_without_review(config: &AppConfig, head: &str, veto: Veto) -> Decision {
     Decision {
@@ -851,6 +964,7 @@ fn render_observed(decision: &Decision, language: &str) -> String {
         for veto in &decision.vetoes {
             let _ = writeln!(out, "- {}", describe(veto, language));
         }
+        out.push_str(&render_reading_guide(decision, language));
     }
     out
 }
@@ -908,6 +1022,7 @@ fn render_decision(decision: &Decision, language: &str) -> String {
         for veto in &decision.vetoes {
             let _ = writeln!(out, "- {}", describe(veto, language));
         }
+        out.push_str(&render_reading_guide(decision, language));
     }
     out
 }
@@ -1322,6 +1437,41 @@ mod tests {
         );
         config.review.policy.fail_on = cururu_core::FailOn::Low;
         assert_eq!(blocking_paths(&config, [&low]).unwrap(), ["docs/a.md"]);
+    }
+
+    #[test]
+    fn reading_guide_names_the_files_to_read_and_counts_the_rest() {
+        let config = AppConfig::from_local_env().unwrap();
+        let finding_at = |path: &str| Veto::Finding {
+            severity: "high".into(),
+            path: path.into(),
+            line: Some(3),
+            title: "t".into(),
+        };
+        let mut decision = needs_human_without_review(&config, "h", finding_at("src/a.rs"));
+        decision.vetoes.push(finding_at("src/a.rs"));
+        decision.vetoes.push(Veto::RuleRequiresHuman {
+            purpose: "Auth".into(),
+            path: "src/auth/x.rs".into(),
+            count: 3,
+        });
+        decision.changed_files = 60;
+        assert_eq!(human_review_paths(&decision), ["src/a.rs", "src/auth/x.rs"]);
+        let guide = render_reading_guide(&decision, "en");
+        assert!(guide.contains("Where to look: 4 of 60 files"), "{guide}");
+        assert!(guide.contains("`src/auth/x.rs` (+2)"), "{guide}");
+        assert!(
+            guide.contains("The other 56 file(s) were reviewed"),
+            "{guide}"
+        );
+        assert!(render_section(&decision, "pt-BR").contains("Onde focar: 4 de 60 arquivos"));
+
+        // Unknown coverage: no claim about the other files.
+        decision.vetoes.push(Veto::DroppedFindings { count: 1 });
+        assert!(!render_reading_guide(&decision, "en").contains("The other"));
+        // Every changed file is named already: no guide.
+        decision.changed_files = 4;
+        assert_eq!(render_reading_guide(&decision, "en"), "");
     }
 
     #[test]

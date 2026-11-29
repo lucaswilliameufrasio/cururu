@@ -34,6 +34,9 @@ All notable changes to this project will be documented in this file.
   earlier approval and asks for a human (`review_status=skipped_review_limit`,
   reason `review_limit_reached`). `/cururu review` still runs. Usage markers
   now flag runs that made no model call.
+- The "needs human review" notice and triage check now end with **Where to
+  look** on large PRs: the files a person should read first and how many others
+  were reviewed without a blocking finding. New output `human_review_paths`.
 
 ## [6.4.0] - 2026-11-26
 

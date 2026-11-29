@@ -77,6 +77,8 @@ outputs:
     description: "Auto-approval mode from the trusted configuration: enforce or observe"
   auto_approval_reasons:
     description: "JSON array of {code, message, ...} explaining why auto-approval did not apply (empty when approved)"
+  human_review_paths:
+    description: "JSON array of the changed paths a human should read first when auto-approval needs a human (protected paths, rules, findings, files not fully reviewed); empty otherwise"
   pr_url:
     description: "Web URL of the reviewed pull request"
   candidate_digest:

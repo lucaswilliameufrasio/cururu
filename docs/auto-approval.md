@@ -142,7 +142,11 @@ meets every rule.
   reports a successful `Cururu triage`
   check. It never merges and never bypasses branch protection.
 - **Needs a human:** Cururu posts one short notice, in the configured language,
-  listing the reasons and no code. The full review is published as usual:
+  listing the reasons and no code. On a PR with more files than the reasons
+  name, it ends with **Where to look**: the files a person should read first
+  (protected paths and rules, files with blocking findings, files not fully
+  reviewed) and how many others Cururu reviewed without a blocking finding,
+  when that is known. The same list is the `human_review_paths` output. The full review is published as usual:
   directly, or after the separate approval when `publication.require_approval`
   is on. The `Cururu triage` check is neutral.
 - **New commits:** Cururu dismisses its own earlier approval and decides again.
