@@ -146,9 +146,10 @@ meets every rule.
   name, it ends with **Where to look**: the files a person should read first
   (protected paths and rules, files with blocking findings, files not fully
   reviewed) and how many others Cururu reviewed without a blocking finding,
-  when that is known. The same list is the `human_review_paths` output. The full review is published as usual:
-  directly, or after the separate approval when `publication.require_approval`
-  is on. The `Cururu triage` check is neutral.
+  when that is known. The same list is the `human_review_paths` output. The
+  full review is published as usual: directly, or after the separate approval
+  when `publication.require_approval` is on. The `Cururu triage` check is
+  neutral.
 - **New commits:** Cururu dismisses its own earlier approval and decides again.
   When no file's patch on the PR diff changed since the last review (a push
   that only merged the base branch, or a rebase), that review is carried over
@@ -163,38 +164,132 @@ meets every rule.
   App with Pull requests (write). Whether an approval by Actions counts toward
   required reviewers depends on your branch protection.
 
-## Workflow outputs
+## Integrations: notifications and merge gates
 
-The Action exposes `auto_approval` (`approved`, `needs_human`, `disabled`,
-`not_evaluated`: what happened; in observe mode it is never `approved`),
-`auto_approval_verdict` (the same values, but what the policy decided, in
-either mode), `auto_approval_mode` (`enforce` or `observe`),
-`auto_approval_reasons` (JSON array with `code` and a localized `message`; in
-observe mode it also has `observe_mode`) and `pr_url`. Cururu does not talk to chat tools; wire the
-outputs to the channel you use. The workflow needs `checks: write` and
-`pull-requests: write`. Example job for an incoming webhook (Discord-style;
-adapt the payload for Slack, Telegram or others):
+Cururu does not talk to chat tools. It exposes its decision as Action outputs
+and, for the GitHub App, as the `Cururu triage` check; wire them to the channel
+you use.
+
+### Action outputs
+
+These outputs are a stable contract: values are only added, never renamed,
+within a major version. Every review run writes all of them.
+
+| Output | Values | Meaning |
+|---|---|---|
+| `auto_approval` | `approved`, `needs_human`, `disabled`, `not_evaluated` | What happened. Never `approved` in observe mode. `not_evaluated` when the diff was over the limit. |
+| `auto_approval_verdict` | same | What the policy decided, in enforce or observe mode. |
+| `auto_approval_mode` | `enforce`, `observe` | The mode read from the trusted configuration. |
+| `auto_approval_reasons` | JSON array | One `{code, message, ...}` per reason, `message` in the configured language. Codes: `blocked_path`, `rule_requires_human`, `outside_allowed_paths`, `not_reviewed`, `unreviewable`, `unparsed_path`, `unconfirmed_coverage`, `truncated_diff`, `dropped_findings`, `too_many_files`, `too_many_lines`, `incomplete_coverage`, `finding`, `analysis_not_passed`, `quality_gate_failed`, `approval_not_permitted`, `stale_approval_not_dismissed`, `review_limit_reached`, `observe_mode`. Empty when approved. |
+| `human_review_paths` | JSON array of paths | The files a person should read first; empty when approved. |
+| `pr_url` | URL | The pull request. |
+| `review_status` | `completed`, `pending_approval`, `not_approvable`, `skipped_diff_limit`, `skipped_review_limit`, `incomplete` | Whether a review was published, is waiting for publication approval, or did not run. |
+| `quality_gate`, `quality_gate_passed` | `disabled`/`passed`/`failed`/`not_run`, `true`/`false` | The `policy.fail_on` gate. |
+| `findings_count`, `critical_count` … `low_count`, `highest_severity` | numbers, severity | Published findings. |
+
+Expose the ones you use in the review job's `outputs:` (as
+`${{ steps.review.outputs.<name> }}`; `docs/examples/cururu-review.yml` already
+lists the auto-approval ones) and read them in another job. The workflow needs
+`checks: write` and `pull-requests: write`; the notification job needs no
+token permissions. Keep webhook URLs and bot tokens in secrets, pass outputs
+through `env:` (never `${{ }}` inside `run:`), and build JSON with `jq`:
+reasons contain text the model wrote.
+
+### Discord (or any incoming webhook)
 
 ```yaml
   notify:
     needs: review
     if: ${{ !cancelled() && needs.review.outputs.auto_approval == 'needs_human' }}
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Ask for a human review
         env:
           WEBHOOK_URL: ${{ secrets.REVIEW_WEBHOOK_URL }}
           PR_URL: ${{ needs.review.outputs.pr_url }}
           REASONS: ${{ needs.review.outputs.auto_approval_reasons }}
+          PATHS: ${{ needs.review.outputs.human_review_paths }}
         run: |
-          message="$(jq -r --arg url "$PR_URL" \
-            '"Human review needed: \($url)\n" + (map("- " + .message) | join("\n"))' <<<"$REASONS")"
-          jq -n --arg content "$message" '{content: $content}' \
+          message="$(jq -rn --arg url "$PR_URL" --argjson reasons "$REASONS" --argjson paths "$PATHS" '
+            "Human review needed: \($url)\n"
+            + ($reasons | map("- " + .message) | join("\n"))
+            + (if ($paths | length) > 0 then "\nStart with: " + ($paths[:10] | join(", ")) else "" end)')"
+          jq -n --arg content "${message:0:1900}" '{content: $content}' \
             | curl --fail --silent --show-error --connect-timeout 10 --max-time 30 \
               -H 'Content-Type: application/json' -d @- "$WEBHOOK_URL"
 ```
 
-Add `auto_approval`, `auto_approval_verdict`, `auto_approval_reasons` and `pr_url` to the review job's
-`outputs:` (as `${{ steps.review.outputs.<name> }}`) to use them in other jobs.
-The GitHub App reports the same decision through the `Cururu triage` check,
-which a repository workflow can react to with a `check_run` trigger.
+For Slack, send `{text: $content}` to a Slack incoming webhook instead.
+
+### Telegram
+
+Create a bot with @BotFather, add it to the group, and store the bot token and
+the chat id as secrets:
+
+```yaml
+  notify-telegram:
+    needs: review
+    if: ${{ !cancelled() && needs.review.outputs.auto_approval == 'needs_human' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Ask for a human review
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PR_URL: ${{ needs.review.outputs.pr_url }}
+          REASONS: ${{ needs.review.outputs.auto_approval_reasons }}
+          PATHS: ${{ needs.review.outputs.human_review_paths }}
+        run: |
+          message="$(jq -rn --arg url "$PR_URL" --argjson reasons "$REASONS" --argjson paths "$PATHS" '
+            "Human review needed: \($url)\n"
+            + ($reasons | map("- " + .message) | join("\n"))
+            + (if ($paths | length) > 0 then "\nStart with: " + ($paths[:10] | join(", ")) else "" end)')"
+          curl --fail --silent --show-error --connect-timeout 10 --max-time 30 \
+            --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+            --data-urlencode "text=${message:0:4000}" \
+            "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" > /dev/null
+```
+
+Variations:
+
+- In observe mode every PR is `needs_human`; to be told only what the policy
+  would have approved (for your comparison), use
+  `needs.review.outputs.auto_approval_verdict == 'approved'`.
+- With auto-approval disabled, `review_status == 'skipped_review_limit'` still
+  tells you that a PR reached `review.max_reviews_per_pr`.
+
+### GitHub App
+
+The App reports the same decision through the `Cururu triage` check (title
+`Auto-approved`, `Needs human review`, or `Observe mode: …`; the reasons and
+the reading guide are in its summary). A repository workflow can react to it:
+
+```yaml
+on:
+  check_run:
+    types: [completed]
+jobs:
+  notify:
+    if: github.event.check_run.name == 'Cururu triage' && github.event.check_run.conclusion == 'neutral'
+    # ... send github.event.check_run.output.summary and html_url as above
+```
+
+### Merge gates and auto-merge
+
+- Cururu's approval is a real GitHub approval. If a ruleset only requires one
+  approval, Cururu's can be enough on its own: read your policy and your branch
+  rules together.
+- With auto-merge enabled, a PR that Cururu approves can merge without anyone
+  doing anything. Decide per path whether that is acceptable, and use
+  `approve = false` rules (or `blocked_paths`) for the paths where it is not.
+- Make `Cururu triage` (or your own gate on its outputs) a required check only
+  after the observe period; until it is required, a PR can merge whatever it
+  says.
+- Text in a pull request can sway the model into not reporting a problem, and
+  fewer findings means approval. The model can only block, never approve, but
+  keep paths where you always want a person out of reach of the review result:
+  `approve = false` rules and `blocked_paths` cannot be lifted by any finding.
+- Keep your existing tests, analyzers and required reviewers; Cururu can miss
+  bugs and security problems.

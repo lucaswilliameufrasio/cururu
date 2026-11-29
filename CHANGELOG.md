@@ -37,6 +37,10 @@ All notable changes to this project will be documented in this file.
 - The "needs human review" notice and triage check now end with **Where to
   look** on large PRs: the files a person should read first and how many others
   were reviewed without a blocking finding. New output `human_review_paths`.
+- docs/auto-approval.md documents the Action outputs as a stable contract (all
+  reason codes), with notification examples for Discord, Slack and Telegram,
+  the App's `check_run` route, and how approvals interact with rulesets and
+  auto-merge.
 
 ## [6.4.0] - 2026-11-26
 

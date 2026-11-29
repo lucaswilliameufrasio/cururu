@@ -1475,6 +1475,87 @@ mod tests {
     }
 
     #[test]
+    fn every_reason_code_is_documented_as_an_output_value() {
+        let path = || String::from("p");
+        let every = [
+            Veto::BlockedPath {
+                path: path(),
+                pattern: path(),
+            },
+            Veto::RuleRequiresHuman {
+                purpose: path(),
+                path: path(),
+                count: 1,
+            },
+            Veto::UnparsedPath { path: path() },
+            Veto::Unreviewable { path: path() },
+            Veto::UnconfirmedCoverage { path: path() },
+            Veto::TruncatedDiff { path: path() },
+            Veto::DroppedFindings { count: 1 },
+            Veto::OutsideAllowedPaths { path: path() },
+            Veto::NotReviewed { path: path() },
+            Veto::TooManyFiles { count: 1, max: 1 },
+            Veto::TooManyLines { count: 1, max: 1 },
+            Veto::IncompleteCoverage {
+                reviewed: 1,
+                changed: 1,
+            },
+            Veto::Finding {
+                severity: path(),
+                path: path(),
+                line: None,
+                title: path(),
+            },
+            Veto::AnalysisNotPassed { status: path() },
+            Veto::ApprovalNotPermitted { detail: path() },
+            Veto::StaleApprovalNotDismissed { detail: path() },
+            Veto::QualityGateFailed { findings: 1 },
+            Veto::ReviewLimitReached { count: 1, max: 1 },
+        ];
+        // A new variant must be added above (the match fails to compile
+        // otherwise) and to the documented list.
+        for veto in &every {
+            match veto {
+                Veto::BlockedPath { .. }
+                | Veto::RuleRequiresHuman { .. }
+                | Veto::UnparsedPath { .. }
+                | Veto::Unreviewable { .. }
+                | Veto::UnconfirmedCoverage { .. }
+                | Veto::TruncatedDiff { .. }
+                | Veto::DroppedFindings { .. }
+                | Veto::OutsideAllowedPaths { .. }
+                | Veto::NotReviewed { .. }
+                | Veto::TooManyFiles { .. }
+                | Veto::TooManyLines { .. }
+                | Veto::IncompleteCoverage { .. }
+                | Veto::Finding { .. }
+                | Veto::AnalysisNotPassed { .. }
+                | Veto::ApprovalNotPermitted { .. }
+                | Veto::StaleApprovalNotDismissed { .. }
+                | Veto::QualityGateFailed { .. }
+                | Veto::ReviewLimitReached { .. } => {}
+            }
+        }
+        let docs = include_str!("../docs/auto-approval.md");
+        let mut codes: Vec<String> = every
+            .iter()
+            .map(|veto| {
+                serde_json::to_value(veto).unwrap()["code"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        codes.push("observe_mode".into());
+        for code in codes {
+            assert!(
+                docs.contains(&format!("`{code}`")),
+                "{code} is not documented"
+            );
+        }
+    }
+
+    #[test]
     fn sensitive_paths_including_rename_sources_require_humans() {
         let decision = evaluate(
             &policy(),
