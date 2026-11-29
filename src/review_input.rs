@@ -616,6 +616,10 @@ pub fn build_incremental_chunks(
     changed: &[ChangedFile],
     unchanged: &[ChangedFile],
 ) -> (Vec<DiffChunk>, Vec<String>) {
+    if changed.is_empty() {
+        // A carry-over: nothing is sent, so there is nothing to annotate.
+        return (Vec::new(), Vec::new());
+    }
     if unchanged.is_empty() {
         return build_chunks(config, changed);
     }
@@ -1784,6 +1788,11 @@ mod incremental_chunk_tests {
             chunks[0].text.contains("`compute_total`: src/report.rs:2"),
             "{}",
             chunks[0].text
+        );
+        let (chunks, cut) = build_incremental_chunks(&config, &[], &unchanged);
+        assert!(
+            chunks.is_empty() && cut.is_empty(),
+            "a carry-over builds no chunks"
         );
     }
 }

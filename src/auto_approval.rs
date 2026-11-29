@@ -869,7 +869,9 @@ fn render_reading_guide(decision: &Decision, language: &str) -> String {
         );
     }
     if rest_is_covered(decision) {
-        let rest = decision.changed_files - focus;
+        // The source and destination of a rename are two paths but one
+        // changed file, so `focus` can overcount: the rest only undercounts.
+        let rest = decision.changed_files.saturating_sub(focus);
         let _ = writeln!(
             out,
             "\n{}",
