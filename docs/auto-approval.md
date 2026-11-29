@@ -18,6 +18,19 @@ max_changed_lines = 400
 block_on = "low"                                  # findings at or above this block
 ```
 
+## Before you enable it: require CI
+
+Make your CI checks **required** on the default branch (branch protection or a
+ruleset) before switching to `mode = "enforce"`. When a push only merges the
+base branch (or rebases) and the PR's patches are unchanged, Cururu carries its
+earlier review over and approves again **without** a model call: nobody, not
+Cururu and not a person, reviews the PR together with the code that just
+arrived from the base. If that code renamed something the PR uses or changed a
+behavior it relies on, only your tests catch it, and only a required check
+keeps the PR from merging meanwhile. The same holds for files carried over by
+`rereview = "changed_files"`. Keep `Cururu triage` and CI both required, or
+comment `/cururu review --full` when a base update is risky.
+
 ## Per-path rules
 
 `allowed_paths`, `blocked_paths` and `block_on` apply to the whole PR. Rules
@@ -156,7 +169,9 @@ meets every rule.
   without a model call: the rules are evaluated again at the new head and the
   approval is renewed or the notice repeated. Only a review recorded for the
   same policy is carried over, and files that had a blocking finding are
-  always reviewed again. Comment `/cururu review --full` to review everything.
+  always reviewed again. The new base code is not reviewed with the PR, so
+  this relies on required CI (see *Before you enable it*). Comment
+  `/cururu review --full` to review everything.
 - **Approval refused by GitHub:** for example when GitHub Actions may not
   approve pull requests. The decision becomes "needs human review" and the
   notice explains the setting to change: *Settings → Actions → General → Allow
@@ -286,7 +301,8 @@ jobs:
   `approve = false` rules (or `blocked_paths`) for the paths where it is not.
 - Make `Cururu triage` (or your own gate on its outputs) a required check only
   after the observe period; until it is required, a PR can merge whatever it
-  says.
+  says. Your CI checks must be required before you enforce: a carried-over
+  approval after a base merge is checked against the new base only by CI.
 - Text in a pull request can sway the model into not reporting a problem, and
   fewer findings means approval. The model can only block, never approve, but
   keep paths where you always want a person out of reach of the review result:

@@ -13,7 +13,9 @@ All notable changes to this project will be documented in this file.
   a verified file state for this (it leaves out files with a blocking finding,
   which are reviewed again). The first review after upgrading is complete.
   `fail_on` with `incremental = "changed_files"` gets the same carry-over.
-  `/cururu review --full` still reviews everything.
+  `/cururu review --full` still reviews everything. The new base code is not
+  reviewed with the PR in that case: make CI checks required before relying
+  on auto-approval.
 - New `[auto_approval] mode = "observe"` evaluates the policy and reports what
   it would decide (triage check, notice, new `auto_approval_verdict` output)
   without approving. The default stays `"enforce"`, so existing policies keep

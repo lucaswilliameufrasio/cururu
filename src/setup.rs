@@ -48,6 +48,10 @@ Requirements for Cururu to approve PRs:
     Whether an Actions approval counts toward required reviewers depends on your branch
     protection; use the Cururu GitHub App if it must count.
   - GitHub App: grant Pull requests (write) and Checks (write).
+  - Make your CI checks required on the default branch (branch protection or a ruleset)
+    before enforcing. When a push only merges the base branch and the PR's patches are
+    unchanged, Cururu carries its earlier review over without a model call: only required
+    CI verifies the PR together with the new base code.
   - Cururu never merges. If approval is refused, it posts a \"needs human review\" notice
     explaining why, and the workflow output auto_approval is needs_human.
   - Workflow outputs for your own notifications: auto_approval (approved, needs_human,

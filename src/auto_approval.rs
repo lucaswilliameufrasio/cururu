@@ -900,11 +900,11 @@ pub fn render_section(decision: &Decision, language: &str) -> String {
             "\n{}",
             if portuguese(language) {
                 format!(
-                    "Nenhum patch de arquivo mudou desde o review verificado em {since} (por exemplo, só a branch base foi incorporada): o resultado dele foi reaproveitado sem chamar o modelo, e as regras foram avaliadas de novo neste commit."
+                    "Nenhum patch de arquivo mudou desde o review verificado em {since} (por exemplo, só a branch base foi incorporada): o resultado dele foi reaproveitado sem chamar o modelo, e as regras foram avaliadas de novo neste commit. O código novo que veio da base não foi revisado junto com o PR: só os checks de CI obrigatórios conferem essa combinação."
                 )
             } else {
                 format!(
-                    "No file's patch changed since the verified review at {since} (for example, only the base branch was merged): its result was carried over without a model call, and the rules were evaluated again at this commit."
+                    "No file's patch changed since the verified review at {since} (for example, only the base branch was merged): its result was carried over without a model call, and the rules were evaluated again at this commit. New code from the base was not reviewed together with the PR: only required CI checks verify that combination."
                 )
             }
         );
