@@ -122,6 +122,48 @@ impl std::fmt::Debug for EvaluatorConfig {
     }
 }
 
+/// Serializes tests that change process environment variables with the tests
+/// that read configuration from it, across modules.
+#[cfg(test)]
+pub mod test_env {
+    use std::cell::Cell;
+    use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+    static LOCK: LazyLock<RwLock<()>> = LazyLock::new(|| RwLock::new(()));
+
+    thread_local! {
+        static WRITING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Held while a test changes the environment.
+    pub struct WriteGuard(#[allow(dead_code)] RwLockWriteGuard<'static, ()>);
+
+    impl Drop for WriteGuard {
+        fn drop(&mut self) {
+            WRITING.with(|writing| writing.set(false));
+        }
+    }
+
+    pub fn write() -> WriteGuard {
+        let guard = LOCK
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        WRITING.with(|writing| writing.set(true));
+        WriteGuard(guard)
+    }
+
+    /// A read guard, or None on the thread that holds the write side.
+    pub fn read() -> Option<RwLockReadGuard<'static, ()>> {
+        if WRITING.with(Cell::get) {
+            return None;
+        }
+        Some(
+            LOCK.read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     /// Trusted repository base revision and hash of the loaded configuration.
@@ -159,6 +201,9 @@ impl AppConfig {
     }
 
     pub fn from_local_env() -> anyhow::Result<Self> {
+        // Tests that change the environment hold the write side.
+        #[cfg(test)]
+        let _env = test_env::read();
         let provider = match env::env_optional("CURURU_PROVIDER") {
             Some(name) => LlmProvider::from_name(&name)
                 .context("unsupported CURURU_PROVIDER; refusing to select a different provider")?,

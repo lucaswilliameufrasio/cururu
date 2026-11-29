@@ -1,10 +1,7 @@
 use super::*;
 use globset::GlobSetBuilder;
-use std::sync::{LazyLock, Mutex};
 
 use super::env::{build_globs, env_optional, env_parse, env_required};
-
-static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 fn base_config() -> AppConfig {
     AppConfig {
@@ -416,7 +413,7 @@ fn provider_defaults() {
 
 #[test]
 fn invalid_provider_never_silently_selects_another_service() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var("CURURU_PROVIDER", Some("not-a-provider"), || {
         assert!(AppConfig::from_local_env().is_err());
     });
@@ -450,7 +447,7 @@ fn accepts_minimal_toml() {
 
 #[test]
 fn overrides_provider() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     let mut cfg = base_config();
     cfg.merge_toml_str("version = 1\n[provider]\nname = \"groq\"\nmodel = \"mixtral-8x7b\"\n")
         .unwrap();
@@ -461,7 +458,7 @@ fn overrides_provider() {
 
 #[test]
 fn provider_change_updates_default_model() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     let mut cfg = base_config();
     assert_eq!(cfg.llm.model, "openai/gpt-6-luna");
     cfg.merge_toml_str("version = 1\n[provider]\nname = \"groq\"\n")
@@ -521,7 +518,7 @@ fn analysis_config_is_loaded() {
 
 #[test]
 fn env_overrides_toml_generation_parameters() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var("LLM_TEMPERATURE", Some("0.7"), || {
         temp_env::with_var("LLM_MAX_OUTPUT_TOKENS", Some("2048"), || {
             let mut cfg = base_config();
@@ -539,7 +536,7 @@ fn env_overrides_toml_generation_parameters() {
 
 #[test]
 fn env_var_overrides_toml_provider() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var("CURURU_PROVIDER", Some("openrouter"), || {
         temp_env::with_var("GITHUB_TOKEN", Some("token"), || {
             temp_env::with_var("GITHUB_REPOSITORY", Some("owner/repo"), || {
@@ -558,7 +555,7 @@ fn env_var_overrides_toml_provider() {
 
 #[test]
 fn local_scm_config_uses_neutral_repository_and_credential_overrides() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var(
         "CURURU_REPOSITORY",
         Some("https://github.example/team/service.git"),
@@ -635,7 +632,7 @@ fn local_scm_config_uses_neutral_repository_and_credential_overrides() {
 
 #[test]
 fn loading_scm_context_does_not_require_llm_credentials_for_diff_only_commands() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var("CURURU_REPOSITORY", None::<&str>, || {
         temp_env::with_var("GITHUB_REPOSITORY", Some("owner/repo"), || {
             temp_env::with_var("CURURU_SCM_TOKEN", None::<&str>, || {
@@ -658,7 +655,7 @@ fn loading_scm_context_does_not_require_llm_credentials_for_diff_only_commands()
 
 #[test]
 fn env_var_overrides_toml_base_url() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var("LLM_BASE_URL", Some("https://custom.example.com"), || {
         temp_env::with_var("GITHUB_TOKEN", Some("token"), || {
             temp_env::with_var("GITHUB_REPOSITORY", Some("owner/repo"), || {
@@ -679,7 +676,7 @@ fn env_var_overrides_toml_base_url() {
 
 #[test]
 fn env_var_overrides_toml_model() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var("LLM_MODEL", Some("custom-model"), || {
         temp_env::with_var("GITHUB_TOKEN", Some("token"), || {
             temp_env::with_var("GITHUB_REPOSITORY", Some("owner/repo"), || {
@@ -864,7 +861,7 @@ fn env_parse_missing_uses_default() {
 
 #[test]
 fn provider_name_changes_default_url() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = super::test_env::write();
     temp_env::with_var("CURURU_PROVIDER", Some("groq"), || {
         temp_env::with_var("LLM_BASE_URL", None::<&str>, || {
             temp_env::with_var("LLM_API_KEY", Some("key"), || {
