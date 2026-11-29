@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Upgrade notes
+
+- With auto-approval on, a push that changes no file's patch on the PR diff
+  (merging the base branch, a rebase) no longer pays a complete review: the
+  last review recorded for the same policy is carried over without a model
+  call, and the rules are evaluated again at the new head. Summaries now record
+  a verified file state for this (it leaves out files with a blocking finding,
+  which are reviewed again). The first review after upgrading is complete.
+  `fail_on` with `incremental = "changed_files"` gets the same carry-over.
+  `/cururu review --full` still reviews everything.
+
 ## [6.4.0] - 2026-11-26
 
 ### Upgrade notes

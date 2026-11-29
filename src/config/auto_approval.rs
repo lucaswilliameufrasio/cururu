@@ -2,7 +2,7 @@ use super::Severity;
 
 /// Opt-in policy for approving a change request without a human reviewer.
 /// Every rule must pass; any doubt means a human review is required.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AutoApprovalConfig {
     pub enabled: bool,
     /// When non-empty, every changed path must match one of these globs.

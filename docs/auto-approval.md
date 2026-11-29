@@ -47,6 +47,12 @@ meets every rule.
   directly, or after the separate approval when `publication.require_approval`
   is on. The `Cururu triage` check is neutral.
 - **New commits:** Cururu dismisses its own earlier approval and decides again.
+  When no file's patch on the PR diff changed since the last review (a push
+  that only merged the base branch, or a rebase), that review is carried over
+  without a model call: the rules are evaluated again at the new head and the
+  approval is renewed or the notice repeated. Only a review recorded for the
+  same policy is carried over, and files that had a blocking finding are
+  always reviewed again. Comment `/cururu review --full` to review everything.
 - **Approval refused by GitHub:** for example when GitHub Actions may not
   approve pull requests. The decision becomes "needs human review" and the
   notice explains the setting to change: *Settings → Actions → General → Allow

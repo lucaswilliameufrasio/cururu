@@ -275,7 +275,11 @@ pub async fn run_review_with_evaluator(
     )
     .await?;
     let mut unconfirmed_paths: Vec<String> = Vec::new();
+    let mut dropped_paths: Vec<String> = Vec::new();
     for (item, chunk) in checked.iter().zip(chunks) {
+        if item.dropped_findings > 0 {
+            dropped_paths.extend(chunk.files.iter().cloned());
+        }
         if !item.coverage_confirmed {
             for path in &chunk.files {
                 if !unconfirmed_paths.contains(path) {
@@ -413,11 +417,26 @@ pub async fn run_review_with_evaluator(
         );
     }
 
-    let reviewed_files = config.review.policy.incremental.changed_files().then(|| {
-        let mut not_covered = prepared.truncated_paths.clone();
-        not_covered.extend(unconfirmed_paths.iter().cloned());
-        crate::incremental::next_state(head_sha, &current_patches, &not_covered)
-    });
+    let verified = crate::auto_approval::records_verified_state(config);
+    let reviewed_files =
+        (config.review.policy.incremental.changed_files() || verified).then(|| {
+            let mut not_covered = prepared.truncated_paths.clone();
+            not_covered.extend(unconfirmed_paths.iter().cloned());
+            if !verified {
+                return crate::incremental::next_state(head_sha, &current_patches, &not_covered);
+            }
+            // A verified state lists only files that could be approved as they
+            // are: the next run reviews the others again.
+            not_covered.extend(dropped_paths.iter().cloned());
+            not_covered.extend(crate::auto_approval::blocking_paths(
+                crate::auto_approval::blocking_threshold(config),
+                review.findings.iter().chain(&analysis_report.findings),
+            ));
+            let mut state =
+                crate::incremental::next_state(head_sha, &current_patches, &not_covered);
+            state.verified = Some(crate::auto_approval::policy_fingerprint(config));
+            state
+        });
     Ok(ReviewOutput {
         review,
         usage,
@@ -444,23 +463,25 @@ pub async fn run_review_with_evaluator(
     })
 }
 
-/// The files to review again under `policy.incremental = "changed_files"`,
-/// or None for a complete review: the mode is off, auto-approval or
-/// `fail_on` needs the whole diff reviewed, there is no recorded state, it
-/// cannot be read, or every file changed.
+/// The files to review again, or None for a complete review.
+///
+/// Under `policy.incremental = "changed_files"` only files whose patch
+/// changed since the last recorded review are sent. When the run decides an
+/// auto-approval or a quality gate, an earlier state is used only if it is
+/// verified against the current policy (it then lists only files reviewed
+/// without a blocking finding); otherwise the whole diff is reviewed. A
+/// verified state whose files all kept their patch (a push that only merged
+/// the base branch, a rebase) is carried over without any model call.
 async fn incremental_selection(
     config: &AppConfig,
     source_control: &dyn ScmProvider,
     current: &std::collections::BTreeMap<String, String>,
 ) -> Option<crate::incremental::Selection> {
     let policy = &config.review.policy;
-    if !policy.incremental.changed_files() {
-        return None;
-    }
-    if config.auto_approval.enabled || policy.fail_on != cururu_core::FailOn::Off {
-        info!(
-            "incremental review disabled for this run: auto-approval and fail_on need the whole diff reviewed"
-        );
+    let decides = config.auto_approval.enabled || policy.fail_on != cururu_core::FailOn::Off;
+    if config.full_review_requested
+        || !(policy.incremental.changed_files() || config.auto_approval.enabled)
+    {
         return None;
     }
     let previous = match source_control.latest_reviewed_files().await {
@@ -472,7 +493,27 @@ async fn incremental_selection(
         }
     };
     let selection = crate::incremental::select(&previous, current);
-    (!selection.unchanged.is_empty()).then_some(selection)
+    if !decides {
+        return (!selection.unchanged.is_empty()).then_some(selection);
+    }
+    let fingerprint = crate::auto_approval::policy_fingerprint(config);
+    if previous.verified.as_deref() != Some(fingerprint.as_str()) {
+        info!(
+            "incremental review disabled for this run: the last review was not verified against the current auto-approval or fail_on policy"
+        );
+        return None;
+    }
+    if selection.changed.is_empty() {
+        info!(
+            since = %selection.since_head,
+            "no file's patch changed since the last verified review; carrying it over without a model call"
+        );
+        return Some(selection);
+    }
+    info!(
+        "incremental review disabled for this run: auto-approval and fail_on need the whole diff reviewed when a patch changed"
+    );
+    None
 }
 
 async fn collect_review_evidence(
@@ -1125,6 +1166,108 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         let body = String::from_utf8_lossy(&requests[1].body);
         assert!(body.contains("diff --git a/a b/a") && body.contains("diff --git a/b b/b"));
+    }
+
+    #[tokio::test]
+    async fn auto_approval_carries_over_a_verified_review_when_no_patch_changed() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(|request: &wiremock::Request| {
+                // A blocking finding on `b` whenever `b` is sent.
+                let body = String::from_utf8_lossy(&request.body);
+                let findings = if body.contains("diff --git a/b b/b") {
+                    serde_json::json!([{"severity":"high","path":"b","line":1,"title":"bug","message":"m","suggestion":"s","confidence":0.9}])
+                } else {
+                    serde_json::json!([])
+                };
+                let files = usize::from(body.contains("diff --git a/a b/a")) + usize::from(body.contains("diff --git a/b b/b"));
+                let review = serde_json::json!({"model":"fixture","files_reviewed":files,"summary":"ok","findings":findings}).to_string();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":review},"finish_reason":"stop"}]}))
+            }).mount(&server).await;
+        let mut config = crate::config::AppConfig::from_local_env().unwrap();
+        config.llm.provider = crate::config::LlmProvider::OpenAI;
+        config.llm.base_url = server.uri();
+        config.llm.api_key = "fixture".into();
+        config.auto_approval.enabled = true;
+        let prepared = crate::review_input::prepare_pr(&config, &MultiChunkScm)
+            .await
+            .unwrap();
+        let current = crate::review_input::patch_hashes(&prepared.files);
+        let fingerprint = crate::auto_approval::policy_fingerprint(&config);
+        let verified = |patches: &std::collections::BTreeMap<String, String>| {
+            let mut state = crate::incremental::next_state("old-head", patches, &[]);
+            state.verified = Some(fingerprint.clone());
+            state
+        };
+        let calls = || async { server.received_requests().await.unwrap().len() };
+
+        // The first review records a verified state without `b`, which has
+        // a blocking finding, so `b` is reviewed again next time.
+        let output = super::run_review(&config, &IncrementalScm { recorded: None })
+            .await
+            .unwrap();
+        assert!(output.incremental.is_none());
+        let state = output.reviewed_files.clone().unwrap();
+        assert_eq!(state.verified.as_deref(), Some(fingerprint.as_str()));
+        assert_eq!(state.patches.keys().collect::<Vec<_>>(), ["a"]);
+        let first = calls().await;
+        assert!(first > 0);
+
+        // Same patches as a verified review (the base branch was merged):
+        // no model call, and nothing is left unreviewed.
+        let output = super::run_review(
+            &config,
+            &IncrementalScm {
+                recorded: Some(verified(&current)),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls().await, first, "no model call for unchanged patches");
+        assert_eq!(
+            output.incremental.as_ref().unwrap().changed,
+            Vec::<String>::new()
+        );
+        assert_eq!(output.review.files_reviewed, 2);
+        assert_eq!(output.reviewed_files.as_ref().unwrap().patches.len(), 2);
+        let mut output = output;
+        crate::auto_approval::attach(&config, &mut output).unwrap();
+        let decision = output.auto_approval.unwrap();
+        assert!(decision.approved, "{:?}", decision.vetoes);
+        assert_eq!(decision.carried_from.as_deref(), Some("old-head"));
+
+        // Not verified, verified under another policy, a changed patch or
+        // `/cururu review --full`: the whole diff is reviewed.
+        let mut unverified = verified(&current);
+        unverified.verified = None;
+        let mut other_policy = verified(&current);
+        other_policy.verified = Some("other".into());
+        let mut changed = verified(&current);
+        changed.patches.insert("a".into(), "0".repeat(32));
+        for (recorded, full_requested) in [
+            (unverified, false),
+            (other_policy, false),
+            (changed, false),
+            (verified(&current), true),
+        ] {
+            let before = calls().await;
+            let mut config = config.clone();
+            config.full_review_requested = full_requested;
+            let output = super::run_review(
+                &config,
+                &IncrementalScm {
+                    recorded: Some(recorded),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(output.incremental.is_none());
+            assert!(calls().await > before);
+        }
     }
 
     #[tokio::test]

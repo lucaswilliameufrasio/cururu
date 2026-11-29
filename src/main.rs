@@ -837,6 +837,7 @@ async fn main() -> anyhow::Result<()> {
         .is_some_and(|command| command.full)
     {
         config.review.policy.incremental = cururu_engine::review_policy::Incremental::Off;
+        config.full_review_requested = true;
     }
 
     match cli.command {

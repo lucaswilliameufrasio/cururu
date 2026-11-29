@@ -53,6 +53,7 @@ fn base_config() -> AppConfig {
             model: "jev-latest".into(),
             repository_allowed: false,
         },
+        full_review_requested: false,
     }
 }
 

@@ -137,6 +137,9 @@ pub struct AppConfig {
     pub publication: PublicationConfig,
     pub codebase: CodebaseConfig,
     pub evaluator: EvaluatorConfig,
+    /// Set by `/cururu review --full`: review the whole diff and carry
+    /// nothing over from an earlier review. Not read from configuration.
+    pub full_review_requested: bool,
 }
 
 impl AppConfig {
@@ -263,6 +266,7 @@ impl AppConfig {
                 model: env::env_optional("TYPESAFE_MODEL").unwrap_or_else(|| "jev-latest".into()),
                 repository_allowed: evaluator_repository_allowed,
             },
+            full_review_requested: false,
         })
     }
 

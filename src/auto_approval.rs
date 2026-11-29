@@ -84,6 +84,9 @@ pub struct Decision {
     pub changed_files: usize,
     pub changed_lines: usize,
     pub vetoes: Vec<Veto>,
+    /// Head of the earlier verified review whose files were carried over
+    /// because none of their patches changed.
+    pub carried_from: Option<String>,
 }
 
 impl Decision {
@@ -269,7 +272,75 @@ pub fn evaluate(
         changed_files,
         changed_lines,
         vetoes,
+        carried_from: output
+            .incremental
+            .as_ref()
+            .filter(|selection| selection.changed.is_empty())
+            .map(|selection| selection.since_head.clone()),
     })
+}
+
+/// Whether runs record a verified state (see
+/// [`crate::incremental::ReviewedFiles::verified`]): auto-approval is on, or
+/// a quality gate is combined with `incremental = "changed_files"`.
+pub fn records_verified_state(config: &AppConfig) -> bool {
+    config.auto_approval.enabled
+        || (config.review.policy.fail_on != cururu_core::FailOn::Off
+            && config.review.policy.incremental.changed_files())
+}
+
+/// The lowest severity that blocks: the stricter of `auto_approval.block_on`
+/// (when enabled) and `policy.fail_on`. None when nothing blocks.
+pub fn blocking_threshold(config: &AppConfig) -> Option<Severity> {
+    let gate = match config.review.policy.fail_on {
+        cururu_core::FailOn::Off => None,
+        cururu_core::FailOn::Critical => Some(Severity::Critical),
+        cururu_core::FailOn::High => Some(Severity::High),
+        cururu_core::FailOn::Medium => Some(Severity::Medium),
+        cururu_core::FailOn::Low => Some(Severity::Low),
+    };
+    let approval = config
+        .auto_approval
+        .enabled
+        .then_some(config.auto_approval.block_on);
+    // A higher rank is a lower severity, so the stricter threshold has it.
+    [gate, approval]
+        .into_iter()
+        .flatten()
+        .max_by_key(|s| s.rank())
+}
+
+/// Fingerprint of everything a verified state was checked against. A state
+/// recorded under another policy is not carried over.
+pub fn policy_fingerprint(config: &AppConfig) -> String {
+    use sha2::{Digest, Sha256};
+    let policy = serde_json::json!({
+        "auto_approval": config.auto_approval,
+        "threshold": blocking_threshold(config).map(Severity::as_str),
+        "analysis": config.analysis.enabled,
+    });
+    hex::encode(Sha256::digest(policy.to_string().as_bytes()))
+        .chars()
+        .take(16)
+        .collect()
+}
+
+/// Paths with a finding at or above `threshold` (an unknown severity
+/// counts): a verified state leaves them out, so they are reviewed again.
+pub fn blocking_paths<'a>(
+    threshold: Option<Severity>,
+    findings: impl IntoIterator<Item = &'a cururu_core::ReviewFinding>,
+) -> Vec<String> {
+    let Some(threshold) = threshold else {
+        return Vec::new();
+    };
+    let mut paths: Vec<String> = Vec::new();
+    for finding in findings {
+        if blocks(&finding.severity, threshold) && !paths.contains(&finding.path) {
+            paths.push(finding.path.clone());
+        }
+    }
+    paths
 }
 
 /// Attach the decision to a review when the policy is enabled.
@@ -502,6 +573,27 @@ pub fn describe(veto: &Veto, language: &str) -> String {
 
 /// Markdown section explaining the decision, in the configured language.
 pub fn render_section(decision: &Decision, language: &str) -> String {
+    let mut out = render_decision(decision, language);
+    if let Some(since) = &decision.carried_from {
+        let since = code(since.get(..12).unwrap_or(since));
+        let _ = writeln!(
+            out,
+            "\n{}",
+            if portuguese(language) {
+                format!(
+                    "Nenhum patch de arquivo mudou desde o review verificado em {since} (por exemplo, só a branch base foi incorporada): o resultado dele foi reaproveitado sem chamar o modelo, e as regras foram avaliadas de novo neste commit."
+                )
+            } else {
+                format!(
+                    "No file's patch changed since the verified review at {since} (for example, only the base branch was merged): its result was carried over without a model call, and the rules were evaluated again at this commit."
+                )
+            }
+        );
+    }
+    out
+}
+
+fn render_decision(decision: &Decision, language: &str) -> String {
     let pt = portuguese(language);
     let mut out = String::new();
     if decision.approved {

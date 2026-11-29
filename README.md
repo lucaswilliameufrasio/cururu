@@ -544,9 +544,15 @@ A complete review still runs when:
 
 - there is no earlier summary with a recorded state (the first review, a
   candidate that was never approved, or a state too large to record);
-- auto-approval is enabled or `fail_on` is not `off`: both decide on the whole
-  diff at the current head, and an incremental review never approves or
-  turns a gate green on its own;
+- auto-approval is enabled or `fail_on` is not `off` and a file's patch
+  changed: both decide on the whole diff at the current head, and an
+  incremental review never approves or turns a gate green on its own. When
+  **no** file's patch changed since a review recorded for the same
+  auto-approval and `fail_on` policy (for example, a push that only merged the
+  base branch), that review is carried over without a model call and the
+  rules are evaluated again at the new head. This applies to auto-approval
+  with any `incremental` value, and to `fail_on` with `"changed_files"`;
+  files that had a blocking finding are never carried over;
 - someone comments `/cururu review --full`.
 
 The scenario `push-cost` in `tests/review_scenarios/` measures this: for a

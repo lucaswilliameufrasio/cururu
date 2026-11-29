@@ -2403,6 +2403,7 @@ mod tests {
         let state = |head: &str| crate::incremental::ReviewedFiles {
             head: head.into(),
             patches: [("a.rs".to_owned(), "1".repeat(32))].into(),
+            verified: None,
         };
         let summary = |id: u64, head: &str, login: &str, kind: &str| {
             let marker = crate::incremental::render_marker(&state(head)).unwrap();
