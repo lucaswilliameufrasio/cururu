@@ -39,6 +39,7 @@ fn base_config() -> AppConfig {
             prior_feedback_resolved: crate::config::PriorFeedbackResolved::default(),
             prior_feedback_max_resolved: crate::prior_feedback::DEFAULT_MAX_RESOLVED,
             prior_feedback_summary_bytes: crate::prior_feedback::DEFAULT_SUMMARY_BYTES,
+            max_reviews_per_pr: 0,
             policy: ReviewPolicy::default(),
         },
         context: ContextConfig::default(),
@@ -126,6 +127,10 @@ fn prior_feedback_limits_are_configurable_and_bounded() {
     .unwrap();
     assert_eq!(cfg.review.prior_feedback_max_resolved, 5);
     assert_eq!(cfg.review.prior_feedback_summary_bytes, 0);
+    assert_eq!(cfg.review.max_reviews_per_pr, 0, "no limit by default");
+    cfg.merge_toml_str("version = 1\n[review]\nmax_reviews_per_pr = 8\n")
+        .unwrap();
+    assert_eq!(cfg.review.max_reviews_per_pr, 8);
     for raw in [
         "version = 1\n[review]\nprior_feedback_max_resolved = 21\n",
         "version = 1\n[review]\nprior_feedback_summary_bytes = 64001\n",

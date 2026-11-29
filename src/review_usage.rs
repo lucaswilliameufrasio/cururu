@@ -24,6 +24,10 @@ pub struct UsageRecord {
     pub reasoning: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
+    /// The run carried an earlier review over without calling the model.
+    /// Records written before this field existed count as paid.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_model_call: bool,
 }
 
 impl UsageRecord {
@@ -40,6 +44,7 @@ impl UsageRecord {
             cost: usage
                 .and_then(|usage| usage.cost)
                 .filter(|cost| cost.is_finite() && *cost >= 0.0),
+            no_model_call: false,
         }
     }
 
@@ -114,6 +119,17 @@ pub fn pr_total(history: &UsageHistory, current: &UsageRecord) -> PrUsage {
         }
     }
     total
+}
+
+/// Recorded runs that called the model, each run counted once.
+pub fn paid_reviews(history: &UsageHistory) -> usize {
+    history
+        .records
+        .iter()
+        .filter(|record| !record.no_model_call)
+        .map(|record| record.run.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
 }
 
 /// A unique identifier for one review run.

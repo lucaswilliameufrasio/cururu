@@ -82,6 +82,12 @@ pub enum Veto {
     QualityGateFailed {
         findings: usize,
     },
+    /// `review.max_reviews_per_pr` paid reviews ran; pushes are no longer
+    /// reviewed automatically.
+    ReviewLimitReached {
+        count: usize,
+        max: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -539,6 +545,17 @@ pub fn describe(veto: &Veto, language: &str) -> String {
                 )
             }
         }
+        Veto::ReviewLimitReached { count, max } => {
+            if pt {
+                format!(
+                    "o PR já teve {count} review(s) do Cururu que chamaram o modelo (limite `review.max_reviews_per_pr` = {max}), então novos pushes não são revisados automaticamente; comente `/cururu review` para revisar de novo"
+                )
+            } else {
+                format!(
+                    "the PR already had {count} Cururu review(s) that called the model (limit `review.max_reviews_per_pr` = {max}), so new pushes are not reviewed automatically; comment `/cururu review` to review again"
+                )
+            }
+        }
         Veto::UnconfirmedCoverage { path } => {
             if pt {
                 format!(
@@ -715,6 +732,31 @@ pub fn describe(veto: &Veto, language: &str) -> String {
             }
         }
     }
+}
+
+/// A decision that needs a human for `veto`, made without a review.
+pub fn needs_human_without_review(config: &AppConfig, head: &str, veto: Veto) -> Decision {
+    Decision {
+        approved: false,
+        would_approve: false,
+        observe: config.auto_approval.mode == crate::config::AutoApprovalMode::Observe,
+        head_sha: head.into(),
+        changed_files: 0,
+        changed_lines: 0,
+        vetoes: vec![veto],
+        carried_from: None,
+        rereviewed_files: 0,
+        carried_files: 0,
+    }
+}
+
+/// Report a decision made without a review in the triage check.
+pub async fn report_without_review(
+    source_control: &dyn crate::scm::ScmProvider,
+    decision: &Decision,
+    language: &str,
+) {
+    report_check(source_control, decision, language).await;
 }
 
 /// Markdown section explaining the decision, in the configured language.

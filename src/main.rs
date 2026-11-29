@@ -28,6 +28,7 @@ mod repository;
 mod retry;
 mod review;
 mod review_input;
+mod review_limit;
 mod review_usage;
 mod scm;
 mod setup;
@@ -901,6 +902,28 @@ async fn main() -> anyhow::Result<()> {
                     println!("Cururu: review already exists for the current revision");
                     return Ok(());
                 }
+            }
+            if issue_comment_command.is_none()
+                && let Some(count) = review_limit::reached(&config, source_control.as_ref()).await?
+            {
+                let decision =
+                    review_limit::escalate(&config, source_control.as_ref(), count).await?;
+                append_github_output(
+                    "review_status=skipped_review_limit\nquality_gate=not_run\nquality_gate_passed=false\n",
+                )?;
+                match &decision {
+                    Some(decision) => write_auto_approval_outputs_for(
+                        &config,
+                        decision.status(),
+                        decision.verdict(),
+                        &auto_approval::reasons_json(decision, &config.review.language),
+                    )?,
+                    None => write_auto_approval_status(&config, "disabled", "[]")?,
+                }
+                println!(
+                    "Cururu: review not performed: the PR reached review.max_reviews_per_pr ({count} paid reviews); a human was asked to review"
+                );
+                return Ok(());
             }
             let mut result = match review::run_review(&config, source_control.as_ref()).await {
                 Ok(result) => result,

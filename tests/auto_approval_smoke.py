@@ -27,9 +27,11 @@ max_changed_lines = 50
 """
 
 
-def reset(path, findings=None, enabled="true", approval_status=200, reviews=None, finish="stop", required="true", mode=None):
+def reset(path, findings=None, enabled="true", approval_status=200, reviews=None, finish="stop", required="true", mode=None,
+          extra="", paid_runs=0):
     state.clear()
     state.update(path=path, findings=findings or [], enabled=enabled, approval_status=approval_status, finish=finish, required=required, mode=mode,
+                 extra=extra, paid_runs=paid_runs, model_calls=0,
                  reviews=reviews or [], posts=[], patches=[], puts=[], checks=[])
 
 
@@ -58,7 +60,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             section = "" if state["enabled"] is None else AUTO_APPROVAL.format(enabled=state["enabled"])
             if state["mode"]:
                 section += f'mode = "{state["mode"]}"\n'
-            self.reply(200, POLICY + APPROVAL.format(required=state["required"]) + section)
+            self.reply(200, POLICY + state["extra"] + APPROVAL.format(required=state["required"]) + section)
         elif self.path == "/user":
             self.reply(200, {"login": "fixture[bot]"})
         elif self.path.startswith("/repos/test/repo/pulls/1/reviews?"):
@@ -68,7 +70,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path.startswith(("/repos/test/repo/pulls/1/comments?", "/repos/test/repo/issues/1/comments?")):
             self.reply(200, [])
         elif "/check-runs?" in self.path:
-            self.reply(200, {"check_runs": []})
+            # Earlier paid reviews, recorded as usage markers on their checks.
+            runs = [{"id": 100 + index, "output": {"summary": "<!-- cururu:usage:v1 " + json.dumps(
+                {"run": f"r{index}", "head": head, "known": False, "prompt": 0, "completion": 0, "total": 0,
+                 "cached": 0, "reasoning": 0}) + " -->"}} for index in range(state["paid_runs"])]
+            self.reply(200, {"check_runs": runs})
         else:
             self.reply(404, {})
 
@@ -83,6 +89,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}})
             return
         if self.path == "/chat/completions":
+            state["model_calls"] += 1
             review = {"model": "fixture", "files_reviewed": 1, "summary": "Reviewed the change.", "findings": state["findings"]}
             content = json.dumps(review)[:20] if state["finish"] == "length" else json.dumps(review)
             self.reply(200, {"choices": [{"message": {"content": content}, "finish_reason": state["finish"]}]})
@@ -240,6 +247,23 @@ with tempfile.TemporaryDirectory() as directory:
     review_checks = [c for c in state["checks"] if c["name"] == "Cururu review"]
     assert [c["conclusion"] for c in review_checks] == ["success"], review_checks
     assert "cururu:usage:v1" in review_checks[0]["output"]["summary"], review_checks
+
+    # The review limit: past review.max_reviews_per_pr paid reviews, a push
+    # is not reviewed; an earlier Cururu approval is withdrawn and a human is asked.
+    old = "<!-- cururu:auto-approval:approved head=" + "b" * 40 + " -->"
+    reset("docs/guide.md", extra="[review]\nmax_reviews_per_pr = 2\n", paid_runs=2,
+          reviews=[{"id": 3, "state": "APPROVED", "body": old, "user": {"login": "fixture[bot]", "type": "Bot"}}])
+    out = review("limit")
+    assert out["review_status"] == "skipped_review_limit" and out["auto_approval"] == "needs_human", out
+    assert [r["code"] for r in json.loads(out["auto_approval_reasons"])] == ["review_limit_reached"], out
+    assert state["model_calls"] == 0 and not approvals(), state
+    assert state["puts"] and state["puts"][0][0] == "/repos/test/repo/pulls/1/reviews/3/dismissals", state["puts"]
+    notices = [b["body"] for p, b in state["posts"] if p == "/repos/test/repo/issues/1/comments"]
+    assert notices and "/cururu review" in notices[0] and "max_reviews_per_pr" in notices[0], notices
+    # Below the limit the review runs as usual.
+    reset("docs/guide.md", extra="[review]\nmax_reviews_per_pr = 2\n", paid_runs=1)
+    out = review("below-limit")
+    assert out["auto_approval"] == "approved" and state["model_calls"] == 1, out
 
     # Disabled by default: no approval, no notice, regular flow.
     reset("docs/guide.md", enabled=None)

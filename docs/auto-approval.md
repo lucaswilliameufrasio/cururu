@@ -109,6 +109,14 @@ reviews, when every file changed, and on `/cururu review --full`.
 On a PR with 60 files where the author fixes 3 of them, a re-review sends those
 3 files instead of the whole diff (several chunks).
 
+To cap a PR that keeps going around a fix-and-review loop, set
+`[review] max_reviews_per_pr`: after that many automatic reviews that called
+the model, a push is not reviewed. Cururu withdraws its own earlier approval,
+posts the "needs human review" notice with reason `review_limit_reached`, and
+reports it in the outputs (`review_status=skipped_review_limit`,
+`auto_approval=needs_human`), so your notification step can ask a person.
+`/cururu review` still runs a review.
+
 ## How it decides
 
 Every rule must pass on the **whole pull request at the reviewed head**:

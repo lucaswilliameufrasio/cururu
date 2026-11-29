@@ -101,7 +101,16 @@ impl ReviewOutput {
     }
 
     pub fn usage_record(&self) -> crate::review_usage::UsageRecord {
-        crate::review_usage::UsageRecord::new(&self.run_id, &self.head_sha, self.usage.as_ref())
+        let mut record = crate::review_usage::UsageRecord::new(
+            &self.run_id,
+            &self.head_sha,
+            self.usage.as_ref(),
+        );
+        record.no_model_call = self
+            .incremental
+            .as_ref()
+            .is_some_and(|selection| selection.changed.is_empty());
+        record
     }
 
     /// Add the PR's accumulated usage. History failures are logged and shown

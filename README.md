@@ -567,6 +567,9 @@ per push was about 26 KB with `incremental` off or `true`, and about 10 KB
 
 Other ways to bound the cost:
 
+- `[review] max_reviews_per_pr` caps the automatic paid reviews per PR and
+  then asks a human instead (a PR stuck in a fix-and-review loop stops
+  spending);
 - review on demand (`/cururu review`) or only on `ready_for_review` instead of
   on every `synchronize` event;
 - keep `max_diff_bytes` and `chunk_bytes` at the sizes your PRs need
@@ -589,6 +592,7 @@ Other ways to bound the cost:
 | `prior_feedback_resolved` | Resolved review threads sent as prior feedback: `with_human_reply` (default), `with_reviewer_reply` or `none` |
 | `prior_feedback_max_resolved` | At most this many resolved threads are sent in full compact form, within the 20 thread slots left by open threads (default and maximum `20`; `0` summarizes every decision); see [Prior review feedback](#prior-review-feedback) |
 | `prior_feedback_summary_bytes` | Bytes for one-line summaries of the other resolved threads (default `16000`, at most `64000`; `0` drops them as before 6.4) |
+| `max_reviews_per_pr` | Automatic reviews that call the model per PR (default `0`, no limit). Past it, a push is not reviewed: Cururu withdraws its own earlier approval, posts a "needs human review" notice, and the Action reports `review_status=skipped_review_limit`. `/cururu review` still runs; carried-over runs that made no model call do not count |
 
 `suggestion_detail = "detailed"` asks Cururu to explain the context, why a fix
 addresses the finding, and a concrete safe action. It should acknowledge when the

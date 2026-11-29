@@ -252,6 +252,7 @@ impl AppConfig {
                 prior_feedback_resolved: PriorFeedbackResolved::default(),
                 prior_feedback_max_resolved: crate::prior_feedback::DEFAULT_MAX_RESOLVED,
                 prior_feedback_summary_bytes: crate::prior_feedback::DEFAULT_SUMMARY_BYTES,
+                max_reviews_per_pr: 0,
                 policy,
             },
             context: ContextConfig::default(),
@@ -481,6 +482,9 @@ impl AppConfig {
                     crate::prior_feedback::LIMIT_SUMMARY_BYTES
                 );
                 self.review.prior_feedback_summary_bytes = bytes;
+            }
+            if let Some(max) = tr.max_reviews_per_pr {
+                self.review.max_reviews_per_pr = max;
             }
 
             if env::env_optional("CURURU_PROFILE").is_none()

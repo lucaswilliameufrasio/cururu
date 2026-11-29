@@ -29,6 +29,11 @@ All notable changes to this project will be documented in this file.
   with the rule's `purpose` in the reasons) or `block_on` (strictest matching
   rule wins). Rules from a shared base are kept and the repository's are
   added. New reason code `rule_requires_human`.
+- New `[review] max_reviews_per_pr` (default `0`, no limit): past that many
+  automatic paid reviews on a PR, a push is not reviewed; Cururu withdraws its
+  earlier approval and asks for a human (`review_status=skipped_review_limit`,
+  reason `review_limit_reached`). `/cururu review` still runs. Usage markers
+  now flag runs that made no model call.
 
 ## [6.4.0] - 2026-11-26
 
