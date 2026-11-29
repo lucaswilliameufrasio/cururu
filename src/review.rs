@@ -205,14 +205,21 @@ pub async fn run_review_with_evaluator(
     let current_patches = crate::review_input::patch_hashes(files);
     let selection = incremental_selection(config, source_control, &current_patches).await;
     let incremental_chunks;
+    let mut truncated_paths = prepared.truncated_paths.clone();
     let chunks: &[cururu_core::DiffChunk] = match &selection {
         Some(selection) => {
-            let changed: Vec<diff::ChangedFile> = files
+            let (changed, unchanged): (Vec<diff::ChangedFile>, Vec<diff::ChangedFile>) = files
                 .iter()
-                .filter(|file| selection.changed.contains(&file.path))
                 .cloned()
-                .collect();
-            incremental_chunks = crate::review_input::build_chunks(config, &changed).0;
+                .partition(|file| selection.changed.contains(&file.path));
+            let (built, cut) =
+                crate::review_input::build_incremental_chunks(config, &changed, &unchanged);
+            incremental_chunks = built;
+            for path in cut {
+                if !truncated_paths.contains(&path) {
+                    truncated_paths.push(path);
+                }
+            }
             info!(
                 changed = selection.changed.len(),
                 unchanged = selection.unchanged.len(),
@@ -420,7 +427,7 @@ pub async fn run_review_with_evaluator(
     let verified = crate::auto_approval::records_verified_state(config);
     let reviewed_files =
         (config.review.policy.incremental.changed_files() || verified).then(|| {
-            let mut not_covered = prepared.truncated_paths.clone();
+            let mut not_covered = truncated_paths.clone();
             not_covered.extend(unconfirmed_paths.iter().cloned());
             if !verified {
                 return crate::incremental::next_state(head_sha, &current_patches, &not_covered);
@@ -435,6 +442,11 @@ pub async fn run_review_with_evaluator(
             let mut state =
                 crate::incremental::next_state(head_sha, &current_patches, &not_covered);
             state.verified = Some(crate::auto_approval::policy_fingerprint(config));
+            // Count verification re-reviews since the last complete review; a
+            // carried-over run with nothing sent does not count.
+            state.incremental_runs = selection.as_ref().map_or(0, |selection| {
+                selection.previous_runs + u32::from(!selection.changed.is_empty())
+            });
             state
         });
     Ok(ReviewOutput {
@@ -453,7 +465,7 @@ pub async fn run_review_with_evaluator(
         pr_usage: None,
         ignored_paths: prepared.ignored_paths.clone(),
         unreviewable_paths: prepared.unreviewable_paths.clone(),
-        truncated_paths: prepared.truncated_paths.clone(),
+        truncated_paths,
         unconfirmed_paths,
         dropped_findings,
         auto_approval: None,
@@ -510,8 +522,21 @@ async fn incremental_selection(
         );
         return Some(selection);
     }
+    let approval = &config.auto_approval;
+    if approval.enabled
+        && approval.rereview == crate::config::Rereview::ChangedFiles
+        && !selection.unchanged.is_empty()
+        && selection.previous_runs + 1 < approval.full_review_every
+    {
+        info!(
+            changed = selection.changed.len(),
+            unchanged = selection.unchanged.len(),
+            "verification re-review: only files whose patch changed since the last verified review are sent"
+        );
+        return Some(selection);
+    }
     info!(
-        "incremental review disabled for this run: auto-approval and fail_on need the whole diff reviewed when a patch changed"
+        "complete review for this run: a patch changed, and auto-approval rereview is full, fail_on needs the whole diff, or a periodic complete review is due"
     );
     None
 }
@@ -1268,6 +1293,81 @@ mod tests {
             assert!(output.incremental.is_none());
             assert!(calls().await > before);
         }
+    }
+
+    #[tokio::test]
+    async fn verification_rereview_sends_only_changed_files_and_still_approves() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(|request: &wiremock::Request| {
+                let body = String::from_utf8_lossy(&request.body);
+                let files = usize::from(body.contains("diff --git a/a b/a")) + usize::from(body.contains("diff --git a/b b/b"));
+                let review = serde_json::json!({"model":"fixture","files_reviewed":files,"summary":"ok","findings":[]}).to_string();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":review},"finish_reason":"stop"}]}))
+            }).mount(&server).await;
+        let mut config = crate::config::AppConfig::from_local_env().unwrap();
+        config.llm.provider = crate::config::LlmProvider::OpenAI;
+        config.llm.base_url = server.uri();
+        config.llm.api_key = "fixture".into();
+        config.auto_approval.enabled = true;
+        config.auto_approval.allowed_paths = Vec::new();
+        config.auto_approval.rereview = crate::config::Rereview::ChangedFiles;
+        config.auto_approval.full_review_every = 3;
+        let prepared = crate::review_input::prepare_pr(&config, &MultiChunkScm)
+            .await
+            .unwrap();
+        let current = crate::review_input::patch_hashes(&prepared.files);
+        // `b` changed since the verified review recorded `runs` re-reviews ago.
+        let recorded = |runs: u32| {
+            let mut state = crate::incremental::next_state("old-head", &current, &[]);
+            state.patches.insert("b".into(), "0".repeat(32));
+            state.verified = Some(crate::auto_approval::policy_fingerprint(&config));
+            state.incremental_runs = runs;
+            state
+        };
+
+        let mut output = super::run_review(
+            &config,
+            &IncrementalScm {
+                recorded: Some(recorded(1)),
+            },
+        )
+        .await
+        .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(body.contains("diff --git a/b b/b") && !body.contains("diff --git a/a b/a"));
+        assert_eq!(output.reviewed_files.as_ref().unwrap().incremental_runs, 2);
+        crate::auto_approval::attach(&config, &mut output).unwrap();
+        let decision = output.auto_approval.as_ref().unwrap();
+        assert!(decision.approved, "{:?}", decision.vetoes);
+        assert_eq!((decision.rereviewed_files, decision.carried_files), (1, 1));
+        let section = crate::auto_approval::render_section(decision, "en");
+        assert!(
+            section.contains("Verification re-review: 1 file(s)"),
+            "{section}"
+        );
+
+        // The periodic complete review is due: both files are sent and the
+        // counter starts again.
+        let output = super::run_review(
+            &config,
+            &IncrementalScm {
+                recorded: Some(recorded(2)),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(output.incremental.is_none());
+        let requests = server.received_requests().await.unwrap();
+        let body = String::from_utf8_lossy(&requests[1].body);
+        assert!(body.contains("diff --git a/a b/a") && body.contains("diff --git a/b b/b"));
+        assert_eq!(output.reviewed_files.unwrap().incremental_runs, 0);
     }
 
     #[tokio::test]

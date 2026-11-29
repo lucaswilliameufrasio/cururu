@@ -378,8 +378,9 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
     let approval = &config.auto_approval;
     if approval.enabled {
         println!(
-            "  Auto-approval: enabled in {} mode — {} allowed and {} blocked path patterns, at most {} files and {} lines, findings at or above {} block (setup: `cururu setup auto-approval`)",
+            "  Auto-approval: enabled in {} mode, re-reviewing {} on new pushes — {} allowed and {} blocked path patterns, at most {} files and {} lines, findings at or above {} block (setup: `cururu setup auto-approval`)",
             approval.mode.as_str(),
+            approval.rereview.as_str(),
             approval.allowed_paths.len(),
             approval.blocked_paths.len(),
             approval.max_changed_files,

@@ -36,6 +36,40 @@ have approved that a reviewer had to change, and tighten the rules for those
 before you switch to `mode = "enforce"`. Switching modes does not discard the
 reviews already recorded.
 
+## Cost across pushes
+
+Auto-approval decides on the whole PR at the current head, so by default every
+push whose patches changed pays a complete review. Two things lower that:
+
+- **Pushes that change no patch** (merging the base branch, a rebase) carry the
+  last verified review over without a model call; see *New commits* below.
+  This is always on.
+- **Verification re-reviews** (opt-in): after the author fixes what Cururu
+  asked for, only the files whose patch changed are sent again.
+
+```toml
+[auto_approval]
+rereview = "changed_files"   # default "full"
+full_review_every = 5        # every 5th review is complete (default 5)
+```
+
+A verification re-review can approve only on top of a **verified** review: one
+recorded under the same policy, whose state lists only the files it covered
+without a blocking finding (at or above `block_on`, or `policy.fail_on` when it
+is stricter), analyzer finding, dropped finding or cut patch. Every file
+outside that list (new, changed, or flagged before) is sent again; every rule
+is still evaluated on the whole PR. Each sent file carries a note with the
+places where the names it defines appear in the files that were not sent, so a
+change that breaks a caller elsewhere can still be reported. The model does
+not see the unchanged files themselves, so keep CI and analyzers required in
+branch protection: a semantic break in an unchanged file that no test catches
+can go unnoticed until the next complete review. A complete review still runs
+on the first review, when the policy changed, every `full_review_every`
+reviews, when every file changed, and on `/cururu review --full`.
+
+On a PR with 60 files where the author fixes 3 of them, a re-review sends those
+3 files instead of the whole diff (several chunks).
+
 ## How it decides
 
 Every rule must pass on the **whole pull request at the reviewed head**:

@@ -556,6 +556,10 @@ A complete review still runs when:
   files that had a blocking finding are never carried over;
 - someone comments `/cururu review --full`.
 
+With auto-approval, `[auto_approval] rereview = "changed_files"` lets a push
+re-review only the changed files and still approve, on top of a verified
+review; see [auto-approval](docs/auto-approval.md#cost-across-pushes).
+
 The scenario `push-cost` in `tests/review_scenarios/` measures this: for a
 12-file PR with two follow-up pushes that each add one file, the model input
 per push was about 26 KB with `incremental` off or `true`, and about 10 KB

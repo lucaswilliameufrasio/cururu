@@ -137,6 +137,8 @@ pub struct AutoApprovalToml {
     pub max_changed_files: Option<usize>,
     pub max_changed_lines: Option<usize>,
     pub block_on: Option<String>,
+    pub rereview: Option<String>,
+    pub full_review_every: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]

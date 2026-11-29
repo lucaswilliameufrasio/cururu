@@ -89,9 +89,13 @@ pub struct Decision {
     pub changed_files: usize,
     pub changed_lines: usize,
     pub vetoes: Vec<Veto>,
-    /// Head of the earlier verified review whose files were carried over
-    /// because none of their patches changed.
+    /// Head of the earlier verified review whose unchanged files were
+    /// carried over instead of being sent again.
     pub carried_from: Option<String>,
+    /// Files sent again in a verification re-review (0 when nothing changed).
+    pub rereviewed_files: usize,
+    /// Files carried over from the verified review.
+    pub carried_files: usize,
 }
 
 impl Decision {
@@ -195,16 +199,9 @@ fn blocks(severity: &str, threshold: Severity) -> bool {
     Severity::from_name(severity).is_none_or(|severity| severity.rank() <= threshold.rank())
 }
 
-/// Evaluate the policy for a completed review of the current head.
-pub fn evaluate(
-    policy: &AutoApprovalConfig,
-    analysis_enabled: bool,
-    output: &ReviewOutput,
-) -> anyhow::Result<Decision> {
-    let allowed = matcher(&policy.allowed_paths)?;
-    let blocked = matcher(&policy.blocked_paths)?;
+/// Vetoes for parts of the change the review did not fully cover.
+fn coverage_vetoes(output: &ReviewOutput) -> Vec<Veto> {
     let mut vetoes = Vec::new();
-
     for path in &output.ignored_paths {
         vetoes.push(Veto::NotReviewed { path: path.clone() });
     }
@@ -222,6 +219,18 @@ pub fn evaluate(
             count: output.dropped_findings,
         });
     }
+    vetoes
+}
+
+/// Evaluate the policy for a completed review of the current head.
+pub fn evaluate(
+    policy: &AutoApprovalConfig,
+    analysis_enabled: bool,
+    output: &ReviewOutput,
+) -> anyhow::Result<Decision> {
+    let allowed = matcher(&policy.allowed_paths)?;
+    let blocked = matcher(&policy.blocked_paths)?;
+    let mut vetoes = coverage_vetoes(output);
     let mut changed_lines = 0usize;
     for file in &output.changed_files {
         changed_lines = changed_lines.saturating_add(changed_line_count(file));
@@ -285,6 +294,17 @@ pub fn evaluate(
             });
         }
     }
+    let (carried_from, rereviewed_files, carried_files) =
+        output
+            .incremental
+            .as_ref()
+            .map_or((None, 0, 0), |selection| {
+                (
+                    Some(selection.since_head.clone()),
+                    selection.changed.len(),
+                    selection.unchanged.len(),
+                )
+            });
     if analysis_enabled && output.analysis.status != "passed" {
         vetoes.push(Veto::AnalysisNotPassed {
             status: output.analysis.status.clone(),
@@ -298,11 +318,9 @@ pub fn evaluate(
         changed_files,
         changed_lines,
         vetoes,
-        carried_from: output
-            .incremental
-            .as_ref()
-            .filter(|selection| selection.changed.is_empty())
-            .map(|selection| selection.since_head.clone()),
+        carried_from,
+        rereviewed_files,
+        carried_files,
     })
 }
 
@@ -603,7 +621,25 @@ pub fn describe(veto: &Veto, language: &str) -> String {
 /// Markdown section explaining the decision, in the configured language.
 pub fn render_section(decision: &Decision, language: &str) -> String {
     let mut out = render_decision(decision, language);
-    if let Some(since) = &decision.carried_from {
+    if let Some(since) = &decision.carried_from
+        && decision.rereviewed_files > 0
+    {
+        let since = code(since.get(..12).unwrap_or(since));
+        let (sent, kept) = (decision.rereviewed_files, decision.carried_files);
+        let _ = writeln!(
+            out,
+            "\n{}",
+            if portuguese(language) {
+                format!(
+                    "Review de verificação: {sent} arquivo(s) com patch alterado foram revisados de novo; {kept} arquivo(s) com o mesmo patch do review verificado em {since} foram reaproveitados (eles não tinham achado bloqueante). As regras foram avaliadas sobre o PR inteiro neste commit. Comente `/cururu review --full` para um review completo."
+                )
+            } else {
+                format!(
+                    "Verification re-review: {sent} file(s) whose patch changed were reviewed again; {kept} file(s) with the same patch as in the verified review at {since} were carried over (they had no blocking finding). The rules were evaluated on the whole PR at this commit. Comment `/cururu review --full` for a complete review."
+                )
+            }
+        );
+    } else if let Some(since) = &decision.carried_from {
         let since = code(since.get(..12).unwrap_or(since));
         let _ = writeln!(
             out,
@@ -1043,6 +1079,8 @@ mod tests {
             max_changed_files: 3,
             max_changed_lines: 10,
             block_on: Severity::Low,
+            rereview: crate::config::Rereview::Full,
+            full_review_every: 5,
         }
     }
 

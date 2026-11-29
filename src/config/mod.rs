@@ -15,7 +15,7 @@ mod summary;
 mod tests;
 
 pub use analysis::AnalysisConfig;
-pub use auto_approval::{AutoApprovalConfig, AutoApprovalMode};
+pub use auto_approval::{AutoApprovalConfig, AutoApprovalMode, Rereview};
 pub use codebase::CodebaseConfig;
 pub use context::ContextConfig;
 pub use github::GitHubConfig;
@@ -681,6 +681,15 @@ impl AppConfig {
         if let Some(v) = approval.max_changed_lines {
             anyhow::ensure!(v > 0, "auto_approval.max_changed_lines must be positive");
             target.max_changed_lines = v;
+        }
+        if let Some(v) = approval.rereview {
+            target.rereview = Rereview::from_name(&v).with_context(|| {
+                format!("invalid auto_approval.rereview: {v}; expected full or changed_files")
+            })?;
+        }
+        if let Some(v) = approval.full_review_every {
+            anyhow::ensure!(v > 0, "auto_approval.full_review_every must be positive");
+            target.full_review_every = v;
         }
         if let Some(v) = approval.block_on {
             target.block_on = Severity::from_name(&v).with_context(|| {

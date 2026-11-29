@@ -18,6 +18,40 @@ pub struct AutoApprovalConfig {
     pub max_changed_lines: usize,
     /// Findings at or above this severity block approval.
     pub block_on: Severity,
+    /// What a new push re-reviews before deciding again.
+    pub rereview: Rereview,
+    /// With `rereview = "changed_files"`, every Nth review is complete.
+    pub full_review_every: u32,
+}
+
+/// What a push re-reviews when auto-approval decides again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rereview {
+    /// The whole PR diff whenever a file's patch changed.
+    #[default]
+    Full,
+    /// Only files whose patch changed since a verified review; the others
+    /// are carried over. A complete review still runs every
+    /// `full_review_every` reviews.
+    ChangedFiles,
+}
+
+impl Rereview {
+    pub fn from_name(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "full" => Some(Self::Full),
+            "changed_files" => Some(Self::ChangedFiles),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::ChangedFiles => "changed_files",
+        }
+    }
 }
 
 impl Default for AutoApprovalConfig {
@@ -30,6 +64,8 @@ impl Default for AutoApprovalConfig {
             max_changed_files: 20,
             max_changed_lines: 400,
             block_on: Severity::Low,
+            rereview: Rereview::Full,
+            full_review_every: 5,
         }
     }
 }

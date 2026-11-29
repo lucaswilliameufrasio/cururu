@@ -19,6 +19,12 @@ All notable changes to this project will be documented in this file.
   without approving. The default stays `"enforce"`, so existing policies keep
   approving; `cururu setup auto-approval` now writes new policies in observe
   mode. New outputs: `auto_approval_verdict`, `auto_approval_mode`.
+- New `[auto_approval] rereview = "changed_files"` (opt-in, default `"full"`):
+  after a verified review, a push re-reviews only the files whose patch
+  changed, each with notes on where its names are used in the files not sent,
+  and can still approve; every `full_review_every` reviews (default 5) is
+  complete. Incremental reviews (`incremental = "changed_files"`) now carry the
+  same notes.
 
 ## [6.4.0] - 2026-11-26
 
