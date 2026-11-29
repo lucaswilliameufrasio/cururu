@@ -130,7 +130,10 @@ reports it in the outputs (`review_status=skipped_review_limit`,
 `auto_approval=needs_human`), so your notification step can ask a person. When
 the earlier reviews cannot be counted (the checks API fails, or the PR has more
 commits than GitHub lists), the limit holds too, with reason
-`review_history_unavailable` or a count marked as a floor.
+`review_history_unavailable`. The cap is checked before each run, so two
+automatic runs that start at the same time on one PR can both pass it; the
+Action's per-PR `concurrency` group prevents that, and with the App the excess
+is bounded by simultaneous deliveries.
 `/cururu review` still runs a review.
 
 ## How it decides

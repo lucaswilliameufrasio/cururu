@@ -432,10 +432,15 @@ const fn gate_threshold(config: &AppConfig) -> Option<Severity> {
 /// recorded under another policy is not carried over.
 pub fn policy_fingerprint(config: &AppConfig) -> String {
     use sha2::{Digest, Sha256};
+    // Everything that decides which findings a carried file had: the
+    // findings policy (not how pushes are re-reviewed) and the analyzers.
+    let mut findings_policy = config.review.policy.clone();
+    findings_policy.incremental = cururu_engine::review_policy::Incremental::Off;
     let policy = serde_json::json!({
         "auto_approval": config.auto_approval.enabled.then_some(&config.auto_approval),
         "gate": gate_threshold(config).map(Severity::as_str),
-        "analysis": config.analysis.enabled,
+        "findings_policy": format!("{findings_policy:?}"),
+        "analysis": format!("{:?}", config.analysis),
     });
     hex::encode(Sha256::digest(policy.to_string().as_bytes()))
         .chars()
@@ -558,11 +563,11 @@ pub fn describe(veto: &Veto, language: &str) -> String {
         Veto::ReviewLimitReached { count, max } => {
             if pt {
                 format!(
-                    "o PR já teve pelo menos {count} review(s) do Cururu que chamaram o modelo (limite `review.max_reviews_per_pr` = {max}), então novos pushes não são revisados automaticamente; comente `/cururu review` para revisar de novo"
+                    "o PR já teve {count} review(s) do Cururu que chamaram o modelo (limite `review.max_reviews_per_pr` = {max}), então novos pushes não são revisados automaticamente; comente `/cururu review` para revisar de novo"
                 )
             } else {
                 format!(
-                    "the PR already had at least {count} Cururu review(s) that called the model (limit `review.max_reviews_per_pr` = {max}), so new pushes are not reviewed automatically; comment `/cururu review` to review again"
+                    "the PR already had {count} Cururu review(s) that called the model (limit `review.max_reviews_per_pr` = {max}), so new pushes are not reviewed automatically; comment `/cururu review` to review again"
                 )
             }
         }
@@ -1458,6 +1463,25 @@ mod tests {
             !decision.approved,
             "medium still blocks under the docs rule"
         );
+    }
+
+    #[test]
+    fn the_fingerprint_follows_the_findings_policy_and_analyzers() {
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.auto_approval.enabled = true;
+        let base = policy_fingerprint(&config);
+        config.review.policy.incremental = cururu_engine::review_policy::Incremental::ChangedFiles;
+        assert_eq!(
+            policy_fingerprint(&config),
+            base,
+            "how pushes are re-reviewed"
+        );
+        let mut stricter = config.clone();
+        stricter.review.policy.minimum_confidence += 0.1;
+        assert_ne!(policy_fingerprint(&stricter), base);
+        let mut analyzers = config;
+        analyzers.analysis.max_findings += 1;
+        assert_ne!(policy_fingerprint(&analyzers), base);
     }
 
     #[test]

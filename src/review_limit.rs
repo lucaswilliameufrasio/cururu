@@ -28,9 +28,16 @@ pub async fn reached(
         }
     };
     let count = crate::review_usage::paid_reviews(&history);
+    if count >= max {
+        return Ok(Some(Veto::ReviewLimitReached { count, max }));
+    }
     // Past GitHub's listed commits the count is only a floor: the limit may
     // already be reached, so the cap holds (fail closed).
-    Ok((count >= max || !history.complete).then_some(Veto::ReviewLimitReached { count, max }))
+    Ok((!history.complete).then(|| Veto::ReviewHistoryUnavailable {
+        detail: format!(
+            "the PR has more commits than GitHub lists; at least {count} earlier review(s) were counted"
+        ),
+    }))
 }
 
 /// Ask for a human instead of reviewing: dismiss Cururu's earlier approval
@@ -188,10 +195,10 @@ mod tests {
             incomplete: true,
             ..LimitScm::default()
         };
-        assert_eq!(
+        assert!(matches!(
             reached(&config, &partial).await.unwrap(),
-            Some(Veto::ReviewLimitReached { count: 1, max: 2 })
-        );
+            Some(Veto::ReviewHistoryUnavailable { detail }) if detail.contains("at least 1")
+        ));
         // An unreadable history also holds the limit.
         let failing = LimitScm {
             history_fails: true,
