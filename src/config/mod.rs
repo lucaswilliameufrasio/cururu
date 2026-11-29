@@ -15,7 +15,7 @@ mod summary;
 mod tests;
 
 pub use analysis::AnalysisConfig;
-pub use auto_approval::{AutoApprovalConfig, AutoApprovalMode, Rereview};
+pub use auto_approval::{AutoApprovalConfig, AutoApprovalMode, AutoApprovalRule, Rereview};
 pub use codebase::CodebaseConfig;
 pub use context::ContextConfig;
 pub use github::GitHubConfig;
@@ -698,8 +698,46 @@ impl AppConfig {
                 )
             })?;
         }
+        if let Some(rules) = approval.rules {
+            target.rules = rules
+                .into_iter()
+                .enumerate()
+                .map(|(index, rule)| auto_approval_rule(index, rule))
+                .collect::<anyhow::Result<_>>()?;
+        }
         Ok(())
     }
+}
+
+fn auto_approval_rule(
+    index: usize,
+    rule: cururu_engine::config::AutoApprovalRuleToml,
+) -> anyhow::Result<AutoApprovalRule> {
+    let field = format!("auto_approval.rules[{index}]");
+    anyhow::ensure!(!rule.paths.is_empty(), "{field}.paths must not be empty");
+    for pattern in &rule.paths {
+        globset::Glob::new(pattern)
+            .with_context(|| format!("invalid {field}.paths pattern: {pattern}"))?;
+    }
+    let block_on = rule
+        .block_on
+        .map(|value| {
+            Severity::from_name(&value).with_context(|| {
+                format!("invalid {field}.block_on: {value}; expected critical, high, medium or low")
+            })
+        })
+        .transpose()?;
+    let approve = rule.approve.unwrap_or(true);
+    anyhow::ensure!(
+        !approve || block_on.is_some(),
+        "{field} changes nothing: set approve = false or block_on"
+    );
+    Ok(AutoApprovalRule {
+        purpose: rule.purpose.unwrap_or_default(),
+        paths: rule.paths,
+        approve,
+        block_on,
+    })
 }
 
 fn evaluator_repository_is_allowed(

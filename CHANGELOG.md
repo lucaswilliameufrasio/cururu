@@ -25,6 +25,10 @@ All notable changes to this project will be documented in this file.
   and can still approve; every `full_review_every` reviews (default 5) is
   complete. Incremental reviews (`incremental = "changed_files"`) now carry the
   same notes.
+- New `[[auto_approval.rules]]`: per-path `approve = false` (always a human,
+  with the rule's `purpose` in the reasons) or `block_on` (strictest matching
+  rule wins). Rules from a shared base are kept and the repository's are
+  added. New reason code `rule_requires_human`.
 
 ## [6.4.0] - 2026-11-26
 

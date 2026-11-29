@@ -139,6 +139,17 @@ pub struct AutoApprovalToml {
     pub block_on: Option<String>,
     pub rereview: Option<String>,
     pub full_review_every: Option<u32>,
+    pub rules: Option<Vec<AutoApprovalRuleToml>>,
+}
+
+/// One `[[auto_approval.rules]]` entry: what changes in `paths` need.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoApprovalRuleToml {
+    pub purpose: Option<String>,
+    pub paths: Vec<String>,
+    pub approve: Option<bool>,
+    pub block_on: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,6 +219,7 @@ fn merge_values(base: toml::Value, local: toml::Value, path: &str) -> toml::Valu
                     | "context.additional"
                     | "context.auto.include"
                     | "context.auto.exclude"
+                    | "auto_approval.rules"
             ) =>
         {
             for value in local {

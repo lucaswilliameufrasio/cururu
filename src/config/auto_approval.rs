@@ -22,6 +22,21 @@ pub struct AutoApprovalConfig {
     pub rereview: Rereview,
     /// With `rereview = "changed_files"`, every Nth review is complete.
     pub full_review_every: u32,
+    /// Per-path rules; when several match, the strictest wins.
+    pub rules: Vec<AutoApprovalRule>,
+}
+
+/// What changes to some paths need, on top of the global policy.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AutoApprovalRule {
+    /// Shown in the reasons, so reviewers know why the rule exists.
+    pub purpose: String,
+    pub paths: Vec<String>,
+    /// False: a change to any of these paths always needs a human.
+    pub approve: bool,
+    /// Findings in these paths at or above this severity block, instead of
+    /// the global `block_on`.
+    pub block_on: Option<Severity>,
 }
 
 /// What a push re-reviews when auto-approval decides again.
@@ -66,6 +81,7 @@ impl Default for AutoApprovalConfig {
             block_on: Severity::Low,
             rereview: Rereview::Full,
             full_review_every: 5,
+            rules: Vec::new(),
         }
     }
 }

@@ -18,6 +18,45 @@ max_changed_lines = 400
 block_on = "low"                                  # findings at or above this block
 ```
 
+## Per-path rules
+
+`allowed_paths`, `blocked_paths` and `block_on` apply to the whole PR. Rules
+say what changes to some paths need, so a large PR that only touches low-risk
+code can still be approved while one sensitive file always needs a person:
+
+```toml
+[auto_approval]
+enabled = true
+allowed_paths = []            # any path, subject to the rules below
+max_changed_files = 120       # large PRs are in scope
+max_changed_lines = 4000
+block_on = "low"
+
+[[auto_approval.rules]]
+purpose = "Auth, billing and CI take a person"
+paths = ["src/auth/**", "src/billing/**", ".github/**"]
+approve = false               # never approved by Cururu
+
+[[auto_approval.rules]]
+purpose = "Docs: only medium or worse blocks"
+paths = ["docs/**"]
+block_on = "medium"
+```
+
+- `approve = false`: a change to any matching path (including the source of a
+  rename or deletion) needs a human. The reason names the rule's `purpose`, the
+  first path and how many more matched, once per rule.
+- `block_on`: findings in matching paths block at or above this severity
+  instead of the global `block_on`. When several rules match a path, the
+  strictest wins. `policy.fail_on` still applies everywhere.
+- A rule must set `approve = false` or `block_on`; unknown keys are rejected.
+- Rules from a shared base (`[config] base`) are kept, and a repository's own
+  rules are added to them: a repository cannot drop an organization's rule
+  (it can still disable auto-approval).
+
+For PRs this large also raise `review.max_diff_bytes` (a diff over it is not
+reviewed and never approved) and consider `rereview = "changed_files"` below.
+
 ## Start in observe mode
 
 ```toml

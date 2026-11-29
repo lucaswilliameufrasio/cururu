@@ -34,6 +34,11 @@ max_changed_files = 20
 max_changed_lines = 400
 # Findings at or above this severity block approval: critical, high, medium or low.
 block_on = "low"
+# Per-path rules (the strictest matching rule wins), for example:
+# [[auto_approval.rules]]
+# purpose = "Auth and billing take a person"
+# paths = ["src/auth/**", "src/billing/**"]
+# approve = false
 "#;
 
 const REQUIREMENTS: &str = "\
@@ -323,6 +328,25 @@ const fn on_off(value: bool) -> &'static str {
 }
 
 /// Print which Cururu features the local configuration enables.
+fn print_auto_approval(config: &AppConfig) {
+    let approval = &config.auto_approval;
+    if approval.enabled {
+        println!(
+            "  Auto-approval: enabled in {} mode, re-reviewing {} on new pushes — {} per-path rules, {} allowed and {} blocked path patterns, at most {} files and {} lines, findings at or above {} block (setup: `cururu setup auto-approval`)",
+            approval.mode.as_str(),
+            approval.rereview.as_str(),
+            approval.rules.len(),
+            approval.allowed_paths.len(),
+            approval.blocked_paths.len(),
+            approval.max_changed_files,
+            approval.max_changed_lines,
+            approval.block_on.as_str()
+        );
+    } else {
+        println!("  Auto-approval: disabled (enable with `cururu setup auto-approval`)");
+    }
+}
+
 pub fn status(path: &Path) -> anyhow::Result<()> {
     let mut config = AppConfig::from_local_env()?;
     let raw = match std::fs::read_to_string(path) {
@@ -375,21 +399,7 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
             "  Hosted publication: reviews are published as soon as they complete (opt in to a separate approval per review with `[publication] require_approval = true`)"
         );
     }
-    let approval = &config.auto_approval;
-    if approval.enabled {
-        println!(
-            "  Auto-approval: enabled in {} mode, re-reviewing {} on new pushes — {} allowed and {} blocked path patterns, at most {} files and {} lines, findings at or above {} block (setup: `cururu setup auto-approval`)",
-            approval.mode.as_str(),
-            approval.rereview.as_str(),
-            approval.allowed_paths.len(),
-            approval.blocked_paths.len(),
-            approval.max_changed_files,
-            approval.max_changed_lines,
-            approval.block_on.as_str()
-        );
-    } else {
-        println!("  Auto-approval: disabled (enable with `cururu setup auto-approval`)");
-    }
+    print_auto_approval(&config);
     println!("  Analyzer evidence: {}", on_off(config.analysis.enabled));
     println!(
         "  Automatic context: {}",

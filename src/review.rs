@@ -425,6 +425,14 @@ pub async fn run_review_with_evaluator(
     }
 
     let verified = crate::auto_approval::records_verified_state(config);
+    let blocking = if verified {
+        crate::auto_approval::blocking_paths(
+            config,
+            review.findings.iter().chain(&analysis_report.findings),
+        )?
+    } else {
+        Vec::new()
+    };
     let reviewed_files =
         (config.review.policy.incremental.changed_files() || verified).then(|| {
             let mut not_covered = truncated_paths.clone();
@@ -435,10 +443,7 @@ pub async fn run_review_with_evaluator(
             // A verified state lists only files that could be approved as they
             // are: the next run reviews the others again.
             not_covered.extend(dropped_paths.iter().cloned());
-            not_covered.extend(crate::auto_approval::blocking_paths(
-                crate::auto_approval::blocking_threshold(config),
-                review.findings.iter().chain(&analysis_report.findings),
-            ));
+            not_covered.extend(blocking.iter().cloned());
             let mut state =
                 crate::incremental::next_state(head_sha, &current_patches, &not_covered);
             state.verified = Some(crate::auto_approval::policy_fingerprint(config));

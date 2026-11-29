@@ -919,6 +919,42 @@ fn auto_approval_is_opt_in_and_validated() {
 }
 
 #[test]
+fn auto_approval_rules_are_validated_and_accumulate_from_a_shared_base() {
+    let mut cfg = base_config();
+    cfg.merge_toml_str(
+        "version = 1\n[auto_approval]\nenabled = true\n[[auto_approval.rules]]\npurpose = \"Auth\"\npaths = [\"src/auth/**\"]\napprove = false\n[[auto_approval.rules]]\npaths = [\"docs/**\"]\nblock_on = \"medium\"\n",
+    )
+    .unwrap();
+    let rules = &cfg.auto_approval.rules;
+    assert_eq!(rules.len(), 2);
+    assert!(!rules[0].approve && rules[0].purpose == "Auth");
+    assert_eq!(rules[1].block_on, Some(crate::config::Severity::Medium));
+    for invalid in [
+        "version = 1\n[[auto_approval.rules]]\npaths = []\napprove = false\n",
+        "version = 1\n[[auto_approval.rules]]\npaths = [\"[\"]\napprove = false\n",
+        "version = 1\n[[auto_approval.rules]]\npaths = [\"x\"]\nblock_on = \"severe\"\n",
+        "version = 1\n[[auto_approval.rules]]\npaths = [\"x\"]\n",
+        "version = 1\n[[auto_approval.rules]]\npaths = [\"x\"]\napprove = false\nseats = 2\n",
+    ] {
+        assert!(base_config().merge_toml_str(invalid).is_err(), "{invalid}");
+    }
+    // An organization's rules stay when a repository adds its own.
+    let base = "version = 1\n[[auto_approval.rules]]\npaths = [\"src/auth/**\"]\napprove = false\n";
+    let local =
+        "version = 1\n[[auto_approval.rules]]\npaths = [\"docs/**\"]\nblock_on = \"high\"\n";
+    let mut cfg = base_config();
+    cfg.merge_toml_str(&AppConfig::compose_toml(base, local).unwrap())
+        .unwrap();
+    let paths: Vec<_> = cfg
+        .auto_approval
+        .rules
+        .iter()
+        .map(|rule| rule.paths[0].as_str())
+        .collect();
+    assert_eq!(paths, ["src/auth/**", "docs/**"]);
+}
+
+#[test]
 fn publication_approval_is_opt_in() {
     let mut cfg = base_config();
     assert!(!cfg.publication.require_approval);

@@ -24,6 +24,13 @@ pub enum Veto {
         path: String,
         pattern: String,
     },
+    /// A `[[auto_approval.rules]]` entry with `approve = false` matched.
+    RuleRequiresHuman {
+        purpose: String,
+        path: String,
+        /// Changed paths matching the rule, `path` included.
+        count: usize,
+    },
     UnparsedPath {
         path: String,
     },
@@ -136,6 +143,33 @@ impl Decision {
     }
 }
 
+/// Per-path rules with their compiled globs.
+struct Rules<'a> {
+    rules: Vec<(GlobSet, &'a crate::config::AutoApprovalRule)>,
+}
+
+impl<'a> Rules<'a> {
+    fn new(policy: &'a AutoApprovalConfig) -> anyhow::Result<Self> {
+        let rules = policy
+            .rules
+            .iter()
+            .map(|rule| Ok((matcher(&rule.paths)?, rule)))
+            .collect::<anyhow::Result<_>>()?;
+        Ok(Self { rules })
+    }
+
+    /// The severity at or above which a finding in `path` blocks: the
+    /// strictest `block_on` of the rules matching it, or `default`.
+    fn block_on(&self, path: &str, default: Severity) -> Severity {
+        self.rules
+            .iter()
+            .filter(|(set, _)| set.is_match(path))
+            .filter_map(|(_, rule)| rule.block_on)
+            .max_by_key(|severity| severity.rank())
+            .unwrap_or(default)
+    }
+}
+
 fn matcher(patterns: &[String]) -> anyhow::Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
@@ -222,15 +256,18 @@ fn coverage_vetoes(output: &ReviewOutput) -> Vec<Veto> {
     vetoes
 }
 
-/// Evaluate the policy for a completed review of the current head.
-pub fn evaluate(
+/// Vetoes from the paths each file touches (rules, blocked and allowed
+/// paths); returns the number of changed lines.
+fn path_vetoes(
     policy: &AutoApprovalConfig,
-    analysis_enabled: bool,
+    rules: &Rules<'_>,
     output: &ReviewOutput,
-) -> anyhow::Result<Decision> {
+    vetoes: &mut Vec<Veto>,
+) -> anyhow::Result<usize> {
     let allowed = matcher(&policy.allowed_paths)?;
     let blocked = matcher(&policy.blocked_paths)?;
-    let mut vetoes = coverage_vetoes(output);
+    let mut human_rules: std::collections::BTreeMap<usize, (String, usize)> =
+        std::collections::BTreeMap::new();
     let mut changed_lines = 0usize;
     for file in &output.changed_files {
         changed_lines = changed_lines.saturating_add(changed_line_count(file));
@@ -242,6 +279,14 @@ pub fn evaluate(
             }
         };
         for path in paths {
+            for (index, (set, rule)) in rules.rules.iter().enumerate() {
+                if !rule.approve && set.is_match(&path) {
+                    let entry = human_rules
+                        .entry(index)
+                        .or_insert_with(|| (path.clone(), 0));
+                    entry.1 += 1;
+                }
+            }
             if let Some(index) = blocked.matches(&path).first() {
                 vetoes.push(Veto::BlockedPath {
                     path: path.clone(),
@@ -253,6 +298,25 @@ pub fn evaluate(
             }
         }
     }
+    for (index, (path, count)) in human_rules {
+        vetoes.push(Veto::RuleRequiresHuman {
+            purpose: rules.rules[index].1.purpose.clone(),
+            path,
+            count,
+        });
+    }
+    Ok(changed_lines)
+}
+
+/// Evaluate the policy for a completed review of the current head.
+pub fn evaluate(
+    policy: &AutoApprovalConfig,
+    analysis_enabled: bool,
+    output: &ReviewOutput,
+) -> anyhow::Result<Decision> {
+    let rules = Rules::new(policy)?;
+    let mut vetoes = coverage_vetoes(output);
+    let changed_lines = path_vetoes(policy, &rules, output, &mut vetoes)?;
     let changed_files =
         output.changed_files.len() + output.ignored_paths.len() + output.unreviewable_paths.len();
     if changed_files > policy.max_changed_files {
@@ -285,7 +349,12 @@ pub fn evaluate(
             matches!(veto, Veto::Finding { path, line, title, .. }
                 if *path == finding.path && *line == finding.line && *title == finding.title)
         });
-        if !duplicate && blocks(&finding.severity, policy.block_on) {
+        if !duplicate
+            && blocks(
+                &finding.severity,
+                rules.block_on(&finding.path, policy.block_on),
+            )
+        {
             vetoes.push(Veto::Finding {
                 severity: finding.severity.clone(),
                 path: finding.path.clone(),
@@ -333,25 +402,15 @@ pub fn records_verified_state(config: &AppConfig) -> bool {
             && config.review.policy.incremental.changed_files())
 }
 
-/// The lowest severity that blocks: the stricter of `auto_approval.block_on`
-/// (when enabled) and `policy.fail_on`. None when nothing blocks.
-pub fn blocking_threshold(config: &AppConfig) -> Option<Severity> {
-    let gate = match config.review.policy.fail_on {
+/// The quality gate's threshold, when one is configured.
+const fn gate_threshold(config: &AppConfig) -> Option<Severity> {
+    match config.review.policy.fail_on {
         cururu_core::FailOn::Off => None,
         cururu_core::FailOn::Critical => Some(Severity::Critical),
         cururu_core::FailOn::High => Some(Severity::High),
         cururu_core::FailOn::Medium => Some(Severity::Medium),
         cururu_core::FailOn::Low => Some(Severity::Low),
-    };
-    let approval = config
-        .auto_approval
-        .enabled
-        .then_some(config.auto_approval.block_on);
-    // A higher rank is a lower severity, so the stricter threshold has it.
-    [gate, approval]
-        .into_iter()
-        .flatten()
-        .max_by_key(|s| s.rank())
+    }
 }
 
 /// Fingerprint of everything a verified state was checked against. A state
@@ -359,8 +418,8 @@ pub fn blocking_threshold(config: &AppConfig) -> Option<Severity> {
 pub fn policy_fingerprint(config: &AppConfig) -> String {
     use sha2::{Digest, Sha256};
     let policy = serde_json::json!({
-        "auto_approval": config.auto_approval,
-        "threshold": blocking_threshold(config).map(Severity::as_str),
+        "auto_approval": config.auto_approval.enabled.then_some(&config.auto_approval),
+        "gate": gate_threshold(config).map(Severity::as_str),
         "analysis": config.analysis.enabled,
     });
     hex::encode(Sha256::digest(policy.to_string().as_bytes()))
@@ -369,22 +428,29 @@ pub fn policy_fingerprint(config: &AppConfig) -> String {
         .collect()
 }
 
-/// Paths with a finding at or above `threshold` (an unknown severity
-/// counts): a verified state leaves them out, so they are reviewed again.
+/// Paths with a finding that blocks auto-approval (per path, with the
+/// rules) or fails the quality gate; an unknown severity counts. A verified
+/// state leaves them out, so they are reviewed again.
 pub fn blocking_paths<'a>(
-    threshold: Option<Severity>,
+    config: &AppConfig,
     findings: impl IntoIterator<Item = &'a cururu_core::ReviewFinding>,
-) -> Vec<String> {
-    let Some(threshold) = threshold else {
-        return Vec::new();
-    };
+) -> anyhow::Result<Vec<String>> {
+    let approval = &config.auto_approval;
+    let rules = Rules::new(approval)?;
+    let gate = gate_threshold(config);
     let mut paths: Vec<String> = Vec::new();
     for finding in findings {
-        if blocks(&finding.severity, threshold) && !paths.contains(&finding.path) {
+        let approval_blocks = approval.enabled
+            && blocks(
+                &finding.severity,
+                rules.block_on(&finding.path, approval.block_on),
+            );
+        let gate_blocks = gate.is_some_and(|gate| blocks(&finding.severity, gate));
+        if (approval_blocks || gate_blocks) && !paths.contains(&finding.path) {
             paths.push(finding.path.clone());
         }
     }
-    paths
+    Ok(paths)
 }
 
 /// Attach the decision to a review when the policy is enabled.
@@ -437,6 +503,39 @@ pub fn describe(veto: &Veto, language: &str) -> String {
                     "{} matches the protected path {}",
                     code(path),
                     code(pattern)
+                )
+            }
+        }
+        Veto::RuleRequiresHuman {
+            purpose,
+            path,
+            count,
+        } => {
+            let purpose = if purpose.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", code(&purpose.replace('\n', " ")))
+            };
+            let others = count.saturating_sub(1);
+            if pt {
+                let more = if others > 0 {
+                    format!(" e mais {others} arquivo(s)")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}{more} exige(m) review humano pela regra de auto-aprovação{purpose}",
+                    code(path)
+                )
+            } else {
+                let more = if others > 0 {
+                    format!(" and {others} more file(s)")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}{more} always need(s) a human reviewer under the auto-approval rule{purpose}",
+                    code(path)
                 )
             }
         }
@@ -1081,6 +1180,7 @@ mod tests {
             block_on: Severity::Low,
             rereview: crate::config::Rereview::Full,
             full_review_every: 5,
+            rules: Vec::new(),
         }
     }
 
@@ -1095,6 +1195,91 @@ mod tests {
         assert!(decision.approved, "{decision:?}");
         assert_eq!(decision.status(), "approved");
         assert_eq!((decision.changed_files, decision.changed_lines), (1, 2));
+    }
+
+    #[test]
+    fn per_path_rules_require_humans_and_set_thresholds_strictest_first() {
+        let rule = |purpose: &str, paths: &[&str], approve: bool, block_on: Option<Severity>| {
+            crate::config::AutoApprovalRule {
+                purpose: purpose.into(),
+                paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+                approve,
+                block_on,
+            }
+        };
+        let mut policy = policy();
+        policy.allowed_paths = Vec::new();
+        policy.max_changed_files = 100;
+        policy.max_changed_lines = 1000;
+        policy.rules = vec![
+            rule("Auth needs a person", &["src/auth/**"], false, None),
+            // Docs: only medium or worse blocks; a stricter rule wins.
+            rule("", &["docs/**"], true, Some(Severity::Medium)),
+            rule("", &["docs/security/**"], true, Some(Severity::Low)),
+        ];
+        let mut many: Vec<_> = (0..3)
+            .map(|index| {
+                file(
+                    &format!("src/auth/m{index}.rs"),
+                    &format!("src/auth/m{index}.rs"),
+                    1,
+                )
+            })
+            .collect();
+        many.push(file("docs/a.md", "docs/a.md", 1));
+        let decision = evaluate(&policy, false, &output(many, vec![finding("low")])).unwrap();
+        // One reason per rule, however many files match it; the low finding
+        // in docs does not block.
+        assert_eq!(
+            decision.vetoes,
+            [Veto::RuleRequiresHuman {
+                purpose: "Auth needs a person".into(),
+                path: "src/auth/m0.rs".into(),
+                count: 3,
+            }]
+        );
+        assert!(describe(&decision.vetoes[0], "en").contains("and 2 more file(s)"));
+
+        let docs = || vec![file("docs/security/a.md", "docs/security/a.md", 1)];
+        let mut low = finding("low");
+        low.path = "docs/security/a.md".into();
+        let decision = evaluate(&policy, false, &output(docs(), vec![low])).unwrap();
+        assert!(
+            !decision.approved,
+            "the stricter docs/security rule blocks low"
+        );
+        let decision = evaluate(
+            &policy,
+            false,
+            &output(
+                vec![file("docs/a.md", "docs/a.md", 1)],
+                vec![finding("medium")],
+            ),
+        )
+        .unwrap();
+        assert!(
+            !decision.approved,
+            "medium still blocks under the docs rule"
+        );
+    }
+
+    #[test]
+    fn verified_state_leaves_out_files_blocking_approval_or_the_gate() {
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.auto_approval = policy();
+        config.auto_approval.rules = vec![crate::config::AutoApprovalRule {
+            purpose: String::new(),
+            paths: vec!["docs/**".into()],
+            approve: true,
+            block_on: Some(Severity::Medium),
+        }];
+        let low = finding("low");
+        assert_eq!(
+            blocking_paths(&config, [&low]).unwrap(),
+            Vec::<String>::new()
+        );
+        config.review.policy.fail_on = cururu_core::FailOn::Low;
+        assert_eq!(blocking_paths(&config, [&low]).unwrap(), ["docs/a.md"]);
     }
 
     #[test]
