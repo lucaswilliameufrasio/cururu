@@ -805,6 +805,8 @@ fn build_globs_multiple() {
 
 #[test]
 fn env_required_ok() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_ENV_REQUIRED", Some("value"), || {
         assert_eq!(env_required("TEST_ENV_REQUIRED").unwrap(), "value");
     });
@@ -812,6 +814,8 @@ fn env_required_ok() {
 
 #[test]
 fn env_required_missing() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_ENV_UNSET", None::<&str>, || {
         assert!(env_required("TEST_ENV_UNSET").is_err());
     });
@@ -819,6 +823,8 @@ fn env_required_missing() {
 
 #[test]
 fn env_required_empty() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_ENV_EMPTY", Some(""), || {
         assert!(env_required("TEST_ENV_EMPTY").is_err());
     });
@@ -826,6 +832,8 @@ fn env_required_empty() {
 
 #[test]
 fn env_optional_returns_none_for_empty() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_OPT_EMPTY", Some(""), || {
         assert_eq!(env_optional("TEST_OPT_EMPTY"), None);
     });
@@ -833,6 +841,8 @@ fn env_optional_returns_none_for_empty() {
 
 #[test]
 fn env_optional_returns_value() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_OPT_VAL", Some("hello"), || {
         assert_eq!(env_optional("TEST_OPT_VAL"), Some("hello".into()));
     });
@@ -840,6 +850,8 @@ fn env_optional_returns_value() {
 
 #[test]
 fn env_parse_invalid_returns_error() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_PARSE", Some("not-a-number"), || {
         assert!(env_parse::<u32>("TEST_PARSE", 0).is_err());
     });
@@ -847,6 +859,8 @@ fn env_parse_invalid_returns_error() {
 
 #[test]
 fn env_parse_valid() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_PARSE_VALID", Some("42"), || {
         assert_eq!(env_parse::<u32>("TEST_PARSE_VALID", 0).unwrap(), 42);
     });
@@ -854,6 +868,8 @@ fn env_parse_valid() {
 
 #[test]
 fn env_parse_missing_uses_default() {
+    // temp_env has its own lock: take ours first, like every env writer.
+    let _guard = super::test_env::write();
     temp_env::with_var("TEST_PARSE_MISSING", None::<&str>, || {
         assert_eq!(env_parse::<u32>("TEST_PARSE_MISSING", 99).unwrap(), 99);
     });
@@ -969,4 +985,20 @@ fn publication_approval_is_opt_in() {
             .is_err(),
         "a misspelled key must not silently leave publication unprotected"
     );
+}
+
+/// `temp_env` takes its own lock; a test that uses it without first taking the
+/// environment write guard can deadlock with one that holds the guard.
+#[test]
+fn every_temp_env_test_takes_the_environment_write_guard() {
+    let source = include_str!("tests.rs");
+    for test in source.split("\n#[test]\n").skip(1) {
+        let name = test.lines().next().unwrap_or_default();
+        let uses = test.contains(concat!("temp_env", "::"));
+        let guarded = test.contains(concat!("test_env", "::write()"));
+        assert!(
+            !uses || guarded,
+            "{name} uses temp_env without test_env::write()"
+        );
+    }
 }
