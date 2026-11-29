@@ -553,7 +553,11 @@ A complete review still runs when:
   base branch), that review is carried over without a model call and the
   rules are evaluated again at the new head. This applies to auto-approval
   with any `incremental` value, and to `fail_on` with `"changed_files"`;
-  files that had a blocking finding are never carried over;
+  files that had a blocking finding are never carried over. With
+  `[auto_approval] rereview = "changed_files"`, a push whose patches changed
+  also sends only those files, and the `fail_on` gate is decided on them plus
+  the carried files, which by construction had no finding at or above the
+  gate's threshold;
 - someone comments `/cururu review --full`.
 
 With auto-approval, `[auto_approval] rereview = "changed_files"` lets a push
