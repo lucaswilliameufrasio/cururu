@@ -291,5 +291,10 @@ jobs:
   fewer findings means approval. The model can only block, never approve, but
   keep paths where you always want a person out of reach of the review result:
   `approve = false` rules and `blocked_paths` cannot be lifted by any finding.
+- Carry-over and verification re-reviews trust the file state Cururu records
+  in its own summary comments. With the GitHub App that identity is the App;
+  with the Action it is the workflow token's (`github-actions[bot]`), so treat
+  anyone who can run workflows with write permissions in the repository as
+  able to approve as that identity, which is true without this feature too.
 - Keep your existing tests, analyzers and required reviewers; Cururu can miss
   bugs and security problems.
