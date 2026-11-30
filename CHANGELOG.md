@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [6.5.0] - 2026-11-30
 
 ### Upgrade notes
 
@@ -34,8 +34,10 @@ All notable changes to this project will be documented in this file.
 - New `[review] max_reviews_per_pr` (default `0`, no limit): past that many
   automatic paid reviews on a PR, a push is not reviewed; Cururu withdraws its
   earlier approval and asks for a human (`review_status=skipped_review_limit`,
-  reason `review_limit_reached`). `/cururu review` still runs. Usage markers
-  now flag runs that made no model call.
+  reason `review_limit_reached`). When the earlier reviews cannot be counted,
+  the push is not reviewed either (reason `review_history_unavailable`).
+  `/cururu review` still runs. Usage markers now flag runs that made no model
+  call.
 - The "needs human review" notice and triage check now end with **Where to
   look** on large PRs: the files a person should read first and how many others
   were reviewed without a blocking finding. New output `human_review_paths`.
@@ -43,6 +45,43 @@ All notable changes to this project will be documented in this file.
   reason codes), with notification examples for Discord, Slack and Telegram,
   the App's `check_run` route, and how approvals interact with rulesets and
   auto-merge.
+
+### Bug Fixes
+
+- *(auto-approval)* Hold the review cap on partial history and count guide files once
+- *(auto-approval)* Address Cururu review of the large-PR changes
+- *(auto-approval)* Fingerprint the findings policy and name an unknown review count
+- *(auto-approval)* Keep re-review settings out of the fingerprint
+
+### Chores
+
+- Pin v6.4.0 OCI digest
+- *(workflows)* Adopt Cururu v6.4.0
+
+### Documentation
+
+- *(auto-approval)* Document outputs as an integration contract
+- *(auto-approval)* State whose recorded state carry-over trusts
+- *(auto-approval)* Require CI before relying on carried-over approvals
+- *(readme)* Explain how fail_on applies to a verification re-review
+
+### Features
+
+- *(auto-approval)* Carry over a verified review when no patch changed
+- *(auto-approval)* Add observe mode
+- *(auto-approval)* Re-review only changed files after a verified review
+- *(auto-approval)* Add per-path rules
+- *(review)* Cap automatic paid reviews per PR
+- *(auto-approval)* Tell humans where to look on large PRs
+
+### Performance
+
+- *(review)* Build no chunks for a carry-over and bound the guide count
+
+### Testing
+
+- *(config)* Serialize environment readers with env-changing tests
+- *(config)* Take the environment guard in every temp_env test
 
 ## [6.4.0] - 2026-11-26
 
