@@ -2,6 +2,45 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.5.0] - 2026-11-30
+
+### Bug Fixes
+
+- *(auto-approval)* Hold the review cap on partial history and count guide files once
+- *(auto-approval)* Address Cururu review of the large-PR changes
+- *(auto-approval)* Fingerprint the findings policy and name an unknown review count
+- *(auto-approval)* Keep re-review settings out of the fingerprint
+
+### Chores
+
+- Pin v6.4.0 OCI digest
+- *(workflows)* Adopt Cururu v6.4.0
+
+### Documentation
+
+- *(auto-approval)* Document outputs as an integration contract
+- *(auto-approval)* State whose recorded state carry-over trusts
+- *(auto-approval)* Require CI before relying on carried-over approvals
+- *(readme)* Explain how fail_on applies to a verification re-review
+
+### Features
+
+- *(auto-approval)* Carry over a verified review when no patch changed
+- *(auto-approval)* Add observe mode
+- *(auto-approval)* Re-review only changed files after a verified review
+- *(auto-approval)* Add per-path rules
+- *(review)* Cap automatic paid reviews per PR
+- *(auto-approval)* Tell humans where to look on large PRs
+
+### Performance
+
+- *(review)* Build no chunks for a carry-over and bound the guide count
+
+### Testing
+
+- *(config)* Serialize environment readers with env-changing tests
+- *(config)* Take the environment guard in every temp_env test
+
 ## [Unreleased]
 
 ### Upgrade notes
