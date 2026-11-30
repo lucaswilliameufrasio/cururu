@@ -4,6 +4,48 @@ All notable changes to this project will be documented in this file.
 
 ## [6.5.0] - 2026-11-30
 
+### Upgrade notes
+
+- With auto-approval on, a push that changes no file's patch on the PR diff
+  (merging the base branch, a rebase) no longer pays a complete review: the
+  last review recorded for the same policy is carried over without a model
+  call, and the rules are evaluated again at the new head. Summaries now record
+  a verified file state for this (it leaves out files with a blocking finding,
+  which are reviewed again). The first review after upgrading is complete.
+  `fail_on` with `incremental = "changed_files"` gets the same carry-over.
+  `/cururu review --full` still reviews everything. The new base code is not
+  reviewed with the PR in that case: make CI checks required before relying
+  on auto-approval.
+- New `[auto_approval] mode = "observe"` evaluates the policy and reports what
+  it would decide (triage check, notice, new `auto_approval_verdict` output)
+  without approving. The default stays `"enforce"`, so existing policies keep
+  approving; `cururu setup auto-approval` now writes new policies in observe
+  mode. New outputs: `auto_approval_verdict`, `auto_approval_mode`.
+- New `[auto_approval] rereview = "changed_files"` (opt-in, default `"full"`):
+  after a verified review, a push re-reviews only the files whose patch
+  changed, each with notes on where its names are used in the files not sent,
+  and can still approve; every `full_review_every` reviews (default 5) is
+  complete. Incremental reviews (`incremental = "changed_files"`) now carry the
+  same notes.
+- New `[[auto_approval.rules]]`: per-path `approve = false` (always a human,
+  with the rule's `purpose` in the reasons) or `block_on` (strictest matching
+  rule wins). Rules from a shared base are kept and the repository's are
+  added. New reason code `rule_requires_human`.
+- New `[review] max_reviews_per_pr` (default `0`, no limit): past that many
+  automatic paid reviews on a PR, a push is not reviewed; Cururu withdraws its
+  earlier approval and asks for a human (`review_status=skipped_review_limit`,
+  reason `review_limit_reached`). When the earlier reviews cannot be counted,
+  the push is not reviewed either (reason `review_history_unavailable`).
+  `/cururu review` still runs. Usage markers now flag runs that made no model
+  call.
+- The "needs human review" notice and triage check now end with **Where to
+  look** on large PRs: the files a person should read first and how many others
+  were reviewed without a blocking finding. New output `human_review_paths`.
+- docs/auto-approval.md documents the Action outputs as a stable contract (all
+  reason codes), with notification examples for Discord, Slack and Telegram,
+  the App's `check_run` route, and how approvals interact with rulesets and
+  auto-merge.
+
 ### Bug Fixes
 
 - *(auto-approval)* Hold the review cap on partial history and count guide files once
@@ -40,48 +82,6 @@ All notable changes to this project will be documented in this file.
 
 - *(config)* Serialize environment readers with env-changing tests
 - *(config)* Take the environment guard in every temp_env test
-
-## [Unreleased]
-
-### Upgrade notes
-
-- With auto-approval on, a push that changes no file's patch on the PR diff
-  (merging the base branch, a rebase) no longer pays a complete review: the
-  last review recorded for the same policy is carried over without a model
-  call, and the rules are evaluated again at the new head. Summaries now record
-  a verified file state for this (it leaves out files with a blocking finding,
-  which are reviewed again). The first review after upgrading is complete.
-  `fail_on` with `incremental = "changed_files"` gets the same carry-over.
-  `/cururu review --full` still reviews everything. The new base code is not
-  reviewed with the PR in that case: make CI checks required before relying
-  on auto-approval.
-- New `[auto_approval] mode = "observe"` evaluates the policy and reports what
-  it would decide (triage check, notice, new `auto_approval_verdict` output)
-  without approving. The default stays `"enforce"`, so existing policies keep
-  approving; `cururu setup auto-approval` now writes new policies in observe
-  mode. New outputs: `auto_approval_verdict`, `auto_approval_mode`.
-- New `[auto_approval] rereview = "changed_files"` (opt-in, default `"full"`):
-  after a verified review, a push re-reviews only the files whose patch
-  changed, each with notes on where its names are used in the files not sent,
-  and can still approve; every `full_review_every` reviews (default 5) is
-  complete. Incremental reviews (`incremental = "changed_files"`) now carry the
-  same notes.
-- New `[[auto_approval.rules]]`: per-path `approve = false` (always a human,
-  with the rule's `purpose` in the reasons) or `block_on` (strictest matching
-  rule wins). Rules from a shared base are kept and the repository's are
-  added. New reason code `rule_requires_human`.
-- New `[review] max_reviews_per_pr` (default `0`, no limit): past that many
-  automatic paid reviews on a PR, a push is not reviewed; Cururu withdraws its
-  earlier approval and asks for a human (`review_status=skipped_review_limit`,
-  reason `review_limit_reached`). `/cururu review` still runs. Usage markers
-  now flag runs that made no model call.
-- The "needs human review" notice and triage check now end with **Where to
-  look** on large PRs: the files a person should read first and how many others
-  were reviewed without a blocking finding. New output `human_review_paths`.
-- docs/auto-approval.md documents the Action outputs as a stable contract (all
-  reason codes), with notification examples for Discord, Slack and Telegram,
-  the App's `check_run` route, and how approvals interact with rulesets and
-  auto-merge.
 
 ## [6.4.0] - 2026-11-26
 
