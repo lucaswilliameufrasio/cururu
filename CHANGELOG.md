@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Upgrade notes
+
+- The notification examples in docs/auto-approval.md now trigger on
+  `auto_approval_verdict == 'needs_human'`. In observe mode `auto_approval` is
+  `needs_human` on every PR, so a job copied from the 6.5.0 docs (which tested
+  `auto_approval`) messages your channel for every PR while observing: switch
+  it to `auto_approval_verdict`.
+
 ## [6.5.0] - 2026-11-30
 
 ### Upgrade notes

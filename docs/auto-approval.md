@@ -88,6 +88,12 @@ have approved that a reviewer had to change, and tighten the rules for those
 before you switch to `mode = "enforce"`. Switching modes does not discard the
 reviews already recorded.
 
+Notifications: in observe mode the `auto_approval` output is `needs_human` on
+every PR, because nothing is approved. Base chat notifications on
+`auto_approval_verdict`, as the examples under *Integrations* do; a job that
+tests `auto_approval == 'needs_human'` messages your channel for every PR
+during the observation.
+
 ## Cost across pushes
 
 Auto-approval decides on the whole PR at the current head, so by default every
@@ -221,7 +227,7 @@ reasons contain text the model wrote.
 ```yaml
   notify:
     needs: review
-    if: ${{ !cancelled() && needs.review.outputs.auto_approval == 'needs_human' }}
+    if: ${{ !cancelled() && needs.review.outputs.auto_approval_verdict == 'needs_human' }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -251,7 +257,7 @@ the chat id as secrets:
 ```yaml
   notify-telegram:
     needs: review
-    if: ${{ !cancelled() && needs.review.outputs.auto_approval == 'needs_human' }}
+    if: ${{ !cancelled() && needs.review.outputs.auto_approval_verdict == 'needs_human' }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -275,9 +281,15 @@ the chat id as secrets:
 
 Variations:
 
-- In observe mode every PR is `needs_human`; to be told only what the policy
-  would have approved (for your comparison), use
-  `needs.review.outputs.auto_approval_verdict == 'approved'`.
+- The examples test `auto_approval_verdict`, not `auto_approval`. In observe
+  mode Cururu approves nothing, so `auto_approval` is `needs_human` on **every**
+  PR: a notification on `auto_approval == 'needs_human'` would message the
+  channel for all of them. `auto_approval_verdict` is what the policy decided,
+  so the same job asks only about the PRs it would have sent to a person, in
+  both modes (a refused approval is `needs_human` in both outputs).
+- To compare during observation, notify on
+  `auto_approval_verdict == 'approved'` instead (the PRs Cururu would have
+  approved), or leave notifications off until you switch to `enforce`.
 - With auto-approval disabled, `review_status == 'skipped_review_limit'` still
   tells you that a PR reached `review.max_reviews_per_pr`.
 
