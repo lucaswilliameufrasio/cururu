@@ -1637,6 +1637,12 @@ mod tests {
                 "{code} is not documented"
             );
         }
+        // In observe mode `auto_approval` is needs_human on every PR, so a
+        // notification example on it would message the channel for all PRs.
+        assert!(
+            !docs.contains("outputs.auto_approval == 'needs_human'"),
+            "notification examples must test auto_approval_verdict"
+        );
     }
 
     #[test]

@@ -56,7 +56,9 @@ Requirements for Cururu to approve PRs:
     explaining why, and the workflow output auto_approval is needs_human.
   - Workflow outputs for your own notifications: auto_approval (approved, needs_human,
     disabled, not_evaluated), auto_approval_verdict (what the policy decided, also in
-    observe mode), auto_approval_mode, auto_approval_reasons (JSON) and pr_url.";
+    observe mode), auto_approval_mode, auto_approval_reasons (JSON) and pr_url.
+    In observe mode auto_approval is needs_human on every PR: trigger chat notifications
+    on auto_approval_verdict, or every PR sends a message.";
 
 /// Estimated diff bytes per changed line and per file header; GitHub reports
 /// line counts, not diff sizes, so diff sizes are estimates.
