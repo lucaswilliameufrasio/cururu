@@ -136,7 +136,11 @@ reports it in the outputs (`review_status=skipped_review_limit`,
 `auto_approval=needs_human`), so your notification step can ask a person. When
 the earlier reviews cannot be counted (the checks API fails, or the PR has more
 commits than GitHub lists), the limit holds too, with reason
-`review_history_unavailable`. The cap is checked before each run, so two
+`review_history_unavailable`. This favors the budget over coverage: a
+transient GitHub API failure (an error or an exhausted rate limit) also turns
+that push into a "needs human review" notice instead of a review. Anyone can
+still comment `/cururu review` to force one, which never counts against the
+cap check. The cap is checked before each run, so two
 automatic runs that start at the same time on one PR can both pass it; the
 Action's per-PR `concurrency` group prevents that, and with the App the excess
 is bounded by simultaneous deliveries.
