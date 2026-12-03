@@ -798,8 +798,11 @@ check_run_names = ["clippy", "rust-clippy"]
 ```
 
 `check_run_names` is optional; when empty, annotations from all non-successful
-check runs on the head commit are used. This requires the workflow token to
-have `checks: read` permission:
+check runs on the head commit are used, except Cururu's own `Cururu review` and
+`Cururu triage` checks (another PR on the same commit updates them during a
+review). Notice-level annotations, such as a workflow's `::notice::` lines,
+become low findings on changed files but do not mark the check runs as failed.
+This requires the workflow token to have `checks: read` permission:
 
 ```yaml
 permissions:

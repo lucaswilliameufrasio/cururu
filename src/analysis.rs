@@ -75,7 +75,14 @@ pub async fn load_evidence(
             "analyzer evidence exceeds finding limit; increase analysis.max_findings or reduce evidence"
         );
         findings.extend(check_findings);
-        if !annotations.is_empty()
+        // A notice is informational (GitHub's lowest level, also used by
+        // workflow `::notice::` lines): it is evidence on a changed file, but
+        // does not make the check runs count as failed.
+        let reported = annotations
+            .iter()
+            .filter(|annotation| annotation.severity != "notice")
+            .count();
+        if reported > 0
             && tools.iter().all(|tool| tool.status != "failed")
             && tools.iter().all(|tool| tool.status != "not_run")
         {
@@ -83,7 +90,7 @@ pub async fn load_evidence(
                 name: "check-runs".into(),
                 status: "failed".into(),
                 exit_code: None,
-                message: Some(format!("{} annotation(s) reported", annotations.len())),
+                message: Some(format!("{reported} annotation(s) reported")),
             });
         }
     }
@@ -248,6 +255,57 @@ mod tests {
                 details: None,
             }])
         }
+    }
+
+    struct NoticeScm;
+
+    #[async_trait::async_trait]
+    impl ScmProvider for NoticeScm {
+        async fn fetch_head_sha(&self) -> anyhow::Result<String> {
+            Ok("head".into())
+        }
+
+        async fn fetch_diff_with_limit(&self, _: usize) -> anyhow::Result<(String, bool)> {
+            Ok((String::new(), false))
+        }
+
+        async fn list_finding_annotations(
+            &self,
+            _: &str,
+            _: &[String],
+        ) -> anyhow::Result<Vec<cururu_core::FindingAnnotation>> {
+            // A workflow `::notice::` line, as another review job on the
+            // same commit writes it.
+            Ok(vec![cururu_core::FindingAnnotation {
+                path: ".github".into(),
+                line: None,
+                severity: "notice".into(),
+                message: "Reviewing with some/model".into(),
+                title: None,
+                details: None,
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn notices_do_not_mark_check_runs_failed() {
+        let mut config = base_config();
+        config.check_runs = true;
+        let changed = vec![ChangedFile {
+            path: "src/main.rs".into(),
+            patch: String::new(),
+            right_lines: vec![7],
+        }];
+        let notices = load_evidence(&config, &changed, "head", &NoticeScm)
+            .await
+            .unwrap();
+        assert!(notices.tools.is_empty(), "{:?}", notices.tools);
+        assert!(notices.findings.is_empty());
+        let warnings = load_evidence(&config, &changed, "head", &AnnotationScm)
+            .await
+            .unwrap();
+        assert_eq!(warnings.tools.len(), 1);
+        assert_eq!(warnings.tools[0].status, "failed");
     }
 
     #[tokio::test]
