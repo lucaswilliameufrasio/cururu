@@ -32,6 +32,9 @@ pub struct ReviewedFiles {
     /// Verification re-reviews (only changed files sent) since the last
     /// complete review, for `auto_approval.full_review_every`.
     pub incremental_runs: u32,
+    /// The model the review used, recorded with `[review.model_routing]`: a
+    /// later review with another model reviews everything again.
+    pub model: Option<String>,
 }
 
 /// What an incremental review sends again.
@@ -67,6 +70,9 @@ pub fn render_marker(state: &ReviewedFiles) -> Option<String> {
     if state.incremental_runs > 0 {
         json["runs"] = serde_json::Value::from(state.incremental_runs);
     }
+    if let Some(model) = &state.model {
+        json["model"] = serde_json::Value::String(model.clone());
+    }
     let json = json.to_string();
     let mut marker = String::from(PREFIX);
     let _ = write!(marker, "{} -->", json.replace('-', "\\u002d"));
@@ -93,11 +99,16 @@ pub fn parse_marker(body: &str) -> Option<ReviewedFiles> {
         None => 0,
         Some(runs) => u32::try_from(runs.as_u64()?).ok()?,
     };
+    let model = match value.get("model") {
+        None => None,
+        Some(model) => Some(model.as_str()?.to_owned()),
+    };
     Some(ReviewedFiles {
         head,
         patches,
         verified,
         incremental_runs,
+        model,
     })
 }
 
@@ -136,6 +147,7 @@ pub fn next_state(
             .collect(),
         verified: None,
         incremental_runs: 0,
+        model: None,
     }
 }
 
@@ -168,6 +180,7 @@ mod tests {
         assert_eq!(parse_marker(&old).unwrap().verified, None);
         state.verified = Some("policy-1".into());
         state.incremental_runs = 3;
+        state.model = Some("vendor/model-1".into());
         let marker = render_marker(&state).unwrap();
         assert_eq!(parse_marker(&marker), Some(state));
         assert_eq!(

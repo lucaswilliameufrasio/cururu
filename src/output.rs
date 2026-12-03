@@ -360,6 +360,9 @@ fn render_not_reviewed(output: &ReviewOutput, out: &mut String) {
 
 fn render_header(output: &ReviewOutput, out: &mut String) {
     let _ = writeln!(out, "**Model:** `{}`  ", output.model);
+    if let Some(choice) = &output.model_choice {
+        let _ = writeln!(out, "**Model choice:** {}  ", escape_md(&choice.reason()));
+    }
     let _ = writeln!(
         out,
         "**Files reviewed:** `{}`  ",
@@ -714,6 +717,7 @@ mod tests {
             language: "en".into(),
             reviewed_files: None,
             incremental: None,
+            model_choice: None,
             evaluation: Some(crate::evaluation::EvaluationReport {
                 model: "jev-1.13.0".into(),
                 findings: vec![crate::evaluation::EvaluatedFinding {
@@ -787,6 +791,7 @@ mod tests {
             language: "en".into(),
             reviewed_files: None,
             incremental: None,
+            model_choice: None,
         };
         let body = render_summary_comment(&output);
         assert!(body.contains("Provider-reported cost (this review):** `$0.123456`"));
@@ -865,6 +870,7 @@ mod tests {
             language: "en".into(),
             reviewed_files: None,
             incremental: None,
+            model_choice: None,
         };
         let body = render_summary_comment(&output);
         assert!(body.contains("**Tokens (this review):** 100 prompt + 20 completion = 120 total"));

@@ -37,6 +37,7 @@ fn base_config() -> AppConfig {
             prior_feedback_max_resolved: crate::prior_feedback::DEFAULT_MAX_RESOLVED,
             prior_feedback_summary_bytes: crate::prior_feedback::DEFAULT_SUMMARY_BYTES,
             max_reviews_per_pr: 0,
+            model_routing: None,
             policy: ReviewPolicy::default(),
         },
         context: ContextConfig::default(),
@@ -52,6 +53,8 @@ fn base_config() -> AppConfig {
             repository_allowed: false,
         },
         full_review_requested: false,
+        configured_model: "fixture-model".into(),
+        model_override: None,
     }
 }
 

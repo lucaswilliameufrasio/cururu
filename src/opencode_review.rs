@@ -149,6 +149,7 @@ mod tests {
             prior_feedback: vec![],
             analyzer_evidence: vec![],
             policy: crate::config::ReviewPolicy::default(),
+            routing_input: crate::model_routing::RoutingInput::default(),
             files: vec![cururu_core::ChangedFile {
                 path: "a".into(),
                 patch: "patch".into(),
@@ -193,6 +194,7 @@ mod tests {
             prior_feedback: vec![],
             analyzer_evidence: vec![],
             policy: crate::config::ReviewPolicy::default(),
+            routing_input: crate::model_routing::RoutingInput::default(),
             files: vec![],
             chunks: vec![cururu_core::DiffChunk {
                 index: 0,

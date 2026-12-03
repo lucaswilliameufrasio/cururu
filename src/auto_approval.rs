@@ -195,7 +195,7 @@ fn matcher(patterns: &[String]) -> anyhow::Result<GlobSet> {
 /// Paths touched by one file patch, read from the per-path header lines
 /// (`rename from`, `--- a/`, …) so renames and deletions out of a protected
 /// area are caught. `Err` names a quoted path that cannot be checked safely.
-fn touched_paths(file: &crate::diff::ChangedFile) -> Result<Vec<String>, String> {
+pub fn touched_paths(file: &crate::diff::ChangedFile) -> Result<Vec<String>, String> {
     let mut paths = vec![file.path.clone()];
     for line in file.patch.lines().skip(1) {
         if line.starts_with("@@ ") {
@@ -227,7 +227,7 @@ fn touched_paths(file: &crate::diff::ChangedFile) -> Result<Vec<String>, String>
 
 /// Added and removed lines inside hunks; header lines such as `+++ b/x` are
 /// not counted, but an added line whose content starts with `++` is.
-fn changed_line_count(file: &crate::diff::ChangedFile) -> usize {
+pub fn changed_line_count(file: &crate::diff::ChangedFile) -> usize {
     let mut in_hunk = false;
     let mut count = 0;
     for line in file.patch.lines() {
@@ -1350,6 +1350,7 @@ mod tests {
             language: "en".into(),
             reviewed_files: None,
             incremental: None,
+            model_choice: None,
         }
     }
 

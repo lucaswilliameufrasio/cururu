@@ -68,6 +68,9 @@ pub struct ReviewConfig {
     /// Past it, pushes are not reviewed automatically and a human is asked
     /// instead; `/cururu review` still runs.
     pub max_reviews_per_pr: usize,
+    /// `[review.model_routing]`, when configured: the models a review may
+    /// use and the rules that pick one per PR.
+    pub model_routing: Option<crate::model_routing::ModelRouting>,
     pub policy: ReviewPolicy,
 }
 

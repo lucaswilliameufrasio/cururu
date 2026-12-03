@@ -201,6 +201,12 @@ pub struct AppConfig {
     /// Set by `/cururu review --full`: review the whole diff and carry
     /// nothing over from an earlier review. Not read from configuration.
     pub full_review_requested: bool,
+    /// The configured model without an explicit override: `[provider].model`
+    /// or the provider's default. The default of `[review.model_routing]`.
+    pub configured_model: String,
+    /// An explicit model override from `LLM_MODEL` (the Action's `llm_model`
+    /// input), which `[review.model_routing]` must allow and which wins.
+    pub model_override: Option<String>,
 }
 
 impl AppConfig {
@@ -230,8 +236,10 @@ impl AppConfig {
         };
         let base_url = env::env_optional("LLM_BASE_URL")
             .unwrap_or_else(|| provider.default_base_url().to_string());
-        let model =
-            env::env_optional("LLM_MODEL").unwrap_or_else(|| provider.default_model().to_string());
+        let model_override = env::env_optional("LLM_MODEL");
+        let model = model_override
+            .clone()
+            .unwrap_or_else(|| provider.default_model().to_string());
         let ignore_globs = std::env::var("CURURU_IGNORE").unwrap_or_else(|_| {
             "**/Cargo.lock,**/package-lock.json,**/pnpm-lock.yaml,**/yarn.lock,**/dist/**,**/build/**".to_string()
         });
@@ -317,6 +325,7 @@ impl AppConfig {
                 prior_feedback_max_resolved: crate::prior_feedback::DEFAULT_MAX_RESOLVED,
                 prior_feedback_summary_bytes: crate::prior_feedback::DEFAULT_SUMMARY_BYTES,
                 max_reviews_per_pr: 0,
+                model_routing: None,
                 policy,
             },
             context: ContextConfig::default(),
@@ -332,6 +341,8 @@ impl AppConfig {
                 repository_allowed: evaluator_repository_allowed,
             },
             full_review_requested: false,
+            configured_model: provider.default_model().to_string(),
+            model_override,
         })
     }
 
@@ -448,6 +459,7 @@ impl AppConfig {
                     "unsupported provider name; refusing to select a different provider",
                 )?;
                 self.llm.provider = p;
+                p.default_model().clone_into(&mut self.configured_model);
                 if env::env_optional("LLM_BASE_URL").is_none() {
                     self.llm.base_url = p.default_base_url().to_string();
                 }
@@ -460,10 +472,11 @@ impl AppConfig {
             {
                 self.llm.base_url = url;
             }
-            if env::env_optional("LLM_MODEL").is_none()
-                && let Some(model) = tp.model
-            {
-                self.llm.model = model;
+            if let Some(model) = tp.model {
+                self.configured_model.clone_from(&model);
+                if env::env_optional("LLM_MODEL").is_none() {
+                    self.llm.model = model;
+                }
             }
             if env::env_optional("LLM_TEMPERATURE").is_none()
                 && let Some(temperature) = tp.temperature
@@ -478,6 +491,12 @@ impl AppConfig {
         }
 
         if let Some(tr) = parsed.review {
+            if let Some(routing) = tr.model_routing {
+                self.review.model_routing = Some(
+                    crate::model_routing::ModelRouting::from_toml(routing)
+                        .context("invalid [review.model_routing]")?,
+                );
+            }
             if let Some(v) = tr.max_diff_bytes {
                 self.review.max_diff_bytes = v;
             }

@@ -84,6 +84,8 @@ pub struct ReviewOutput {
     pub reviewed_files: Option<crate::incremental::ReviewedFiles>,
     /// Set when only files changed since an earlier review were sent.
     pub incremental: Option<crate::incremental::Selection>,
+    /// The model `[review.model_routing]` chose and why, when configured.
+    pub model_choice: Option<crate::model_routing::ModelChoice>,
 }
 
 impl ReviewOutput {
@@ -128,6 +130,35 @@ impl ReviewOutput {
             &self.usage_record(),
         ));
     }
+}
+
+/// Whether `head` already has a Cururu review that a new run would repeat.
+/// With `[review.model_routing]` that review must also have used the model
+/// this run would choose; a review with another model is not reused, even
+/// on the same head.
+pub async fn head_already_reviewed(
+    config: &AppConfig,
+    source_control: &dyn ScmProvider,
+    head: &str,
+) -> anyhow::Result<bool> {
+    if !source_control.has_summary_for_revision(head).await? {
+        return Ok(false);
+    }
+    if config.review.model_routing.is_none() {
+        return Ok(true);
+    }
+    // A diff that cannot be prepared is left to the review itself, which
+    // reports why.
+    let Ok(prepared) = crate::review_input::prepare_pr(config, source_control).await else {
+        return Ok(false);
+    };
+    let Some(choice) = crate::model_routing::resolve(config, &prepared.routing_input)? else {
+        return Ok(true);
+    };
+    let previous = source_control.latest_reviewed_files().await.ok().flatten();
+    Ok(previous.is_some_and(|previous| {
+        previous.head == head && previous.model.as_deref() == Some(choice.model.as_str())
+    }))
 }
 
 pub fn ensure_evaluator_mode_allowed(config: &AppConfig) -> anyhow::Result<()> {
@@ -209,6 +240,16 @@ pub async fn run_review_with_evaluator(
     ensure_trusted_config_unchanged(config, source_control).await?;
     let prepared = crate::review_input::prepare_pr(config, source_control).await?;
     crate::review_input::ensure_reviewable(&prepared)?;
+    // `[review.model_routing]` picks the model from the whole PR diff, before
+    // any model call; a model outside `allowed_models` fails here.
+    let model_choice = crate::model_routing::resolve(config, &prepared.routing_input)?;
+    let routed_config = model_choice
+        .as_ref()
+        .and_then(|choice| crate::model_routing::apply(config, choice));
+    let config = routed_config.as_ref().unwrap_or(config);
+    if let Some(choice) = &model_choice {
+        info!(model = %choice.model, reason = %choice.reason(), "review model chosen");
+    }
     let head_sha = &prepared.revision;
     let files = &prepared.files;
     let current_patches = crate::review_input::patch_hashes(files);
@@ -442,12 +483,16 @@ pub async fn run_review_with_evaluator(
     } else {
         Vec::new()
     };
-    let reviewed_files =
-        (config.review.policy.incremental.changed_files() || verified).then(|| {
+    let routing = config.review.model_routing.is_some();
+    let reviewed_files = (config.review.policy.incremental.changed_files() || verified || routing)
+        .then(|| {
             let mut not_covered = truncated_paths.clone();
             not_covered.extend(unconfirmed_paths.iter().cloned());
             if !verified {
-                return crate::incremental::next_state(head_sha, &current_patches, &not_covered);
+                let mut state =
+                    crate::incremental::next_state(head_sha, &current_patches, &not_covered);
+                state.model = routing.then(|| config.llm.model.clone());
+                return state;
             }
             // A verified state lists only files that could be approved as they
             // are: the next run reviews the others again.
@@ -461,6 +506,7 @@ pub async fn run_review_with_evaluator(
             state.incremental_runs = selection.as_ref().map_or(0, |selection| {
                 selection.previous_runs + u32::from(!selection.changed.is_empty())
             });
+            state.model = routing.then(|| config.llm.model.clone());
             state
         });
     Ok(ReviewOutput {
@@ -486,6 +532,7 @@ pub async fn run_review_with_evaluator(
         language: config.review.language.clone(),
         reviewed_files,
         incremental: selection,
+        model_choice,
     })
 }
 
@@ -518,6 +565,18 @@ async fn incremental_selection(
             return None;
         }
     };
+    // An earlier review with another model is not reused, even on the same
+    // head: the new model reviews everything.
+    if config.review.model_routing.is_some()
+        && previous.model.as_deref() != Some(config.llm.model.as_str())
+    {
+        info!(
+            model = %config.llm.model,
+            previous = previous.model.as_deref().unwrap_or("unrecorded"),
+            "complete review for this run: the review model changed since the last review"
+        );
+        return None;
+    }
     let selection = crate::incremental::select(&previous, current);
     if !decides {
         return (!selection.unchanged.is_empty()).then_some(selection);

@@ -616,6 +616,57 @@ injection, secrets, error handling, concurrency, resource limits, external
 calls, compatibility, migrations, observability, and tests. It only reports a
 category when the changed code provides concrete evidence of a problem.
 
+### Model routing (opt-in)
+
+`[review.model_routing]` picks the model per PR, for example a cheaper model
+for small documentation changes. Without the section nothing changes.
+
+```toml
+[provider]
+name = "openrouter"
+model = "openai/gpt-6.1-terra"          # the default model
+
+[review.model_routing]
+allowed_models = [
+  "openai/gpt-6.1-terra",
+  "deepseek/deepseek-v4.1-flash-1017",
+]
+
+[[review.model_routing.rules]]
+id = "docs-pequenas"
+model = "deepseek/deepseek-v4.1-flash-1017"
+all_paths = ["docs/**/*.md", "README.md"]  # every changed path must match one
+max_changed_files = 5                      # optional, inclusive
+max_changed_lines = 150                    # optional; added plus removed lines
+```
+
+- **Allowed models.** With the section present, the default model
+  (`[provider].model`, or the provider's default), every rule's model and any
+  explicit override (`LLM_MODEL`, the Action's `llm_model` input) must be in
+  `allowed_models`. A model outside the list fails the review before any model
+  call. Only the model name changes: the provider, base URL and API key stay
+  the configured ones.
+- **Precedence.** An allowed explicit override wins. Otherwise rules are
+  evaluated in the order declared and the first whose conditions all hold
+  picks the model; with no match, the default model is used.
+- **What a rule reads.** The whole PR diff, before `review.ignore` and before
+  an incremental review selects files: an ignored lockfile still counts. Each
+  changed path must match one of `all_paths`; a rename or copy counts both its
+  source and destination. When a path cannot be read safely (a quoted path),
+  the complete list of changes is not confirmed and the default model is used.
+- **Trusted configuration.** Hosted reviews read the rules, like the rest of
+  the configuration, from the PR's base branch (and the shared base), never
+  from the PR's own changes.
+- **Advisory reviews only (pilot).** With auto-approval on (including observe
+  mode) or `fail_on` set, rules do not apply: the review uses the default
+  model or the explicit override.
+- **Summary.** The summary shows the effective model and why it was chosen
+  (for example "Model choice: rule `docs-pequenas`", the default model, or
+  the override). The model is also recorded in the summary's hidden state. When
+  the effective model differs from the one recorded by the last review, that
+  review is not reused: no incremental selection, no carry-over, and the same
+  head is reviewed again, completely, within the existing limits.
+
 ### Prior review feedback
 
 Each review reads the replies to earlier Cururu findings and the PR
@@ -823,7 +874,7 @@ through repository configuration.
 | `GITHUB_TOKEN` | yes | — | GitHub API token (automatic in Actions) |
 | `LLM_API_KEY` | yes | — | LLM provider API key |
 | `LLM_BASE_URL` | no | provider default | Override API base URL |
-| `LLM_MODEL` | no | provider default | Override model name |
+| `LLM_MODEL` | no | provider default | Override model name (with `[review.model_routing]`, it must be in `allowed_models` and wins over the rules) |
 | `LLM_TEMPERATURE` | no | `0.1` | Override response randomness |
 | `LLM_MAX_OUTPUT_TOKENS` | no | `8000` | Override maximum response tokens |
 | `CURURU_PROVIDER` | no | `openrouter` | Override provider name |

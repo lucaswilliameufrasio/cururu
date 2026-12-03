@@ -42,7 +42,7 @@ inputs:
     description: "LLM API base URL (overrides provider default)"
     required: false
   llm_model:
-    description: "Model name (overrides provider default)"
+    description: "Model name (overrides [provider].model; with [review.model_routing] it must be in allowed_models and wins over the rules)"
     required: false
   cururu_provider:
     description: "Provider name (openai, openrouter, groq)"

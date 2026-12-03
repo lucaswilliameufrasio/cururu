@@ -357,7 +357,7 @@ async fn skip_automatic_review(
     source_control: &dyn ScmProvider,
 ) -> anyhow::Result<bool> {
     let head_sha = source_control.fetch_head_sha().await?;
-    if source_control.has_summary_for_revision(&head_sha).await?
+    if crate::review::head_already_reviewed(config, source_control, &head_sha).await?
         || store
             .has_pending_candidate_for_head(
                 &config.source_control.repository,

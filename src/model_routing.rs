@@ -1,0 +1,775 @@
+//! Opt-in model selection per PR (`[review.model_routing]`).
+//!
+//! The trusted configuration lists the models a review may use and ordered
+//! rules that pick a cheaper (or stronger) model for some PRs. The choice
+//! only changes the model name: the provider, base URL and credential stay
+//! the configured ones. The decision reads the whole PR diff, before
+//! `review.ignore` and before an incremental review selects files, so a PR
+//! cannot reach a cheaper model by hiding files from the review.
+//!
+//! Precedence: an explicit override (`LLM_MODEL`, the Action's `llm_model`
+//! input) wins; then, for advisory reviews only, the first rule whose
+//! conditions all hold; otherwise the default model. A review that decides
+//! auto-approval or a `fail_on` gate never takes a rule's model in this
+//! pilot. Every model involved must be listed in `allowed_models`, checked
+//! before any model call.
+
+use anyhow::Context as _;
+use globset::{Glob, GlobSet, GlobSetBuilder};
+
+/// `[review.model_routing]` after validation.
+#[derive(Debug, Clone)]
+pub struct ModelRouting {
+    pub allowed_models: Vec<String>,
+    pub rules: Vec<ModelRule>,
+}
+
+/// One `[[review.model_routing.rules]]` entry.
+#[derive(Debug, Clone)]
+pub struct ModelRule {
+    pub id: String,
+    pub model: String,
+    matcher: GlobSet,
+    pub max_changed_files: Option<usize>,
+    pub max_changed_lines: Option<usize>,
+}
+
+/// Why the default model was used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultReason {
+    /// No rule had all of its conditions met.
+    NoRuleMatched,
+    /// A changed path could not be read safely (a quoted path), so the
+    /// complete list of changes is not confirmed.
+    ChangesUnconfirmed,
+    /// The review decides auto-approval or a `fail_on` gate: rules apply only
+    /// to advisory reviews.
+    DecidingReview,
+}
+
+/// Where the effective model came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChoiceSource {
+    Override,
+    Rule(String),
+    Default(DefaultReason),
+}
+
+/// The model a review uses and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub model: String,
+    pub source: ChoiceSource,
+}
+
+impl ModelChoice {
+    /// One line for the summary and the log.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match &self.source {
+            ChoiceSource::Override => "explicit override (`LLM_MODEL` / `llm_model`)".into(),
+            ChoiceSource::Rule(id) => format!("rule `{id}`"),
+            ChoiceSource::Default(DefaultReason::NoRuleMatched) => {
+                "default model (no rule matched)".into()
+            }
+            ChoiceSource::Default(DefaultReason::ChangesUnconfirmed) => {
+                "default model (the complete list of changes could not be confirmed)".into()
+            }
+            ChoiceSource::Default(DefaultReason::DecidingReview) => {
+                "default model (rules apply only to advisory reviews, not with auto-approval or fail_on)"
+                    .into()
+            }
+        }
+    }
+}
+
+/// One changed file of the whole PR diff, before any filter: every path it
+/// touches (both sides of a rename or copy) and its added plus removed lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingFile {
+    pub paths: Vec<String>,
+    pub changed_lines: usize,
+}
+
+/// What the decision reads from the PR. `None` in `files` means a path could
+/// not be read safely.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoutingInput {
+    pub files: Option<Vec<RoutingFile>>,
+}
+
+impl RoutingInput {
+    /// Built from the parsed PR diff before `review.ignore` is applied.
+    #[must_use]
+    pub fn from_files(files: &[crate::diff::ChangedFile]) -> Self {
+        let mut routing_files = Vec::with_capacity(files.len());
+        for file in files {
+            let Ok(paths) = crate::auto_approval::touched_paths(file) else {
+                return Self { files: None };
+            };
+            routing_files.push(RoutingFile {
+                paths,
+                changed_lines: crate::auto_approval::changed_line_count(file),
+            });
+        }
+        Self {
+            files: Some(routing_files),
+        }
+    }
+}
+
+impl ModelRouting {
+    /// Validate a parsed `[review.model_routing]` section.
+    pub fn from_toml(section: cururu_engine::config::ModelRoutingToml) -> anyhow::Result<Self> {
+        const FIELD: &str = "review.model_routing";
+        anyhow::ensure!(
+            !section.allowed_models.is_empty(),
+            "{FIELD}.allowed_models must list at least one model"
+        );
+        for (index, model) in section.allowed_models.iter().enumerate() {
+            anyhow::ensure!(
+                !model.trim().is_empty() && model.trim() == model,
+                "{FIELD}.allowed_models[{index}] must be a model id without surrounding spaces"
+            );
+            anyhow::ensure!(
+                !section.allowed_models[..index].contains(model),
+                "{FIELD}.allowed_models lists `{model}` twice"
+            );
+        }
+        let mut rules: Vec<ModelRule> = Vec::new();
+        for (index, rule) in section.rules.unwrap_or_default().into_iter().enumerate() {
+            let field = format!("{FIELD}.rules[{index}]");
+            anyhow::ensure!(!rule.id.trim().is_empty(), "{field}.id must not be empty");
+            anyhow::ensure!(
+                rules.iter().all(|known| known.id != rule.id),
+                "{field}.id `{}` is used by another rule",
+                rule.id
+            );
+            anyhow::ensure!(
+                section.allowed_models.contains(&rule.model),
+                "{field}.model `{}` is not in {FIELD}.allowed_models",
+                rule.model
+            );
+            anyhow::ensure!(
+                !rule.all_paths.is_empty(),
+                "{field}.all_paths must not be empty"
+            );
+            let mut builder = GlobSetBuilder::new();
+            for pattern in &rule.all_paths {
+                builder
+                    .add(Glob::new(pattern).with_context(|| {
+                        format!("invalid {field}.all_paths pattern: {pattern}")
+                    })?);
+            }
+            for (name, value) in [
+                ("max_changed_files", rule.max_changed_files),
+                ("max_changed_lines", rule.max_changed_lines),
+            ] {
+                anyhow::ensure!(value != Some(0), "{field}.{name} must be positive");
+            }
+            rules.push(ModelRule {
+                id: rule.id,
+                model: rule.model,
+                matcher: builder.build()?,
+                max_changed_files: rule.max_changed_files,
+                max_changed_lines: rule.max_changed_lines,
+            });
+        }
+        Ok(Self {
+            allowed_models: section.allowed_models,
+            rules,
+        })
+    }
+
+    fn ensure_allowed(&self, model: &str, what: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.allowed_models.iter().any(|allowed| allowed == model),
+            "{what} `{model}` is not in review.model_routing.allowed_models ({}); add it to the list or choose a listed model",
+            self.allowed_models.join(", ")
+        );
+        Ok(())
+    }
+
+    /// The model for this review. Fails, before any model call, when the
+    /// default model or an explicit override is not allowed.
+    pub fn choose(
+        &self,
+        default_model: &str,
+        override_model: Option<&str>,
+        input: &RoutingInput,
+        deciding: bool,
+    ) -> anyhow::Result<ModelChoice> {
+        self.ensure_allowed(default_model, "the default model ([provider].model)")?;
+        if let Some(model) = override_model {
+            self.ensure_allowed(model, "the explicit model override (LLM_MODEL / llm_model)")?;
+            return Ok(ModelChoice {
+                model: model.to_owned(),
+                source: ChoiceSource::Override,
+            });
+        }
+        let default = |reason| ModelChoice {
+            model: default_model.to_owned(),
+            source: ChoiceSource::Default(reason),
+        };
+        if deciding {
+            return Ok(default(DefaultReason::DecidingReview));
+        }
+        let Some(files) = &input.files else {
+            return Ok(default(DefaultReason::ChangesUnconfirmed));
+        };
+        let changed_lines = files.iter().fold(0usize, |total, file| {
+            total.saturating_add(file.changed_lines)
+        });
+        Ok(self
+            .rules
+            .iter()
+            .find(|rule| rule.matches(files, changed_lines))
+            .map_or_else(
+                || default(DefaultReason::NoRuleMatched),
+                |rule| ModelChoice {
+                    model: rule.model.clone(),
+                    source: ChoiceSource::Rule(rule.id.clone()),
+                },
+            ))
+    }
+}
+
+/// Whether the review decides an auto-approval or a quality gate.
+#[must_use]
+pub fn review_decides(config: &crate::config::AppConfig) -> bool {
+    config.auto_approval.enabled || config.review.policy.fail_on != cururu_core::FailOn::Off
+}
+
+/// The model choice for a PR review, or None without `[review.model_routing]`
+/// (the configured or overridden model is used as before).
+pub fn resolve(
+    config: &crate::config::AppConfig,
+    input: &RoutingInput,
+) -> anyhow::Result<Option<ModelChoice>> {
+    let Some(routing) = &config.review.model_routing else {
+        return Ok(None);
+    };
+    routing
+        .choose(
+            &config.configured_model,
+            config.model_override.as_deref(),
+            input,
+            review_decides(config),
+        )
+        .map(Some)
+}
+
+/// `config` with the chosen model, or None when it already uses it.
+#[must_use]
+pub fn apply(
+    config: &crate::config::AppConfig,
+    choice: &ModelChoice,
+) -> Option<crate::config::AppConfig> {
+    (config.llm.model != choice.model).then(|| {
+        let mut routed = config.clone();
+        routed.llm.model.clone_from(&choice.model);
+        routed
+    })
+}
+
+impl ModelRule {
+    fn matches(&self, files: &[RoutingFile], changed_lines: usize) -> bool {
+        // An empty PR has nothing that matches a rule's paths.
+        !files.is_empty()
+            && self.max_changed_files.is_none_or(|max| files.len() <= max)
+            && self
+                .max_changed_lines
+                .is_none_or(|max| changed_lines <= max)
+            && files
+                .iter()
+                .flat_map(|file| &file.paths)
+                .all(|path| self.matcher.is_match(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cururu_engine::config::{ModelRoutingToml, ModelRuleToml};
+
+    const TERRA: &str = "openai/gpt-6.1-terra";
+    const FLASH: &str = "deepseek/deepseek-v4.1-flash-1017";
+
+    fn routing() -> ModelRouting {
+        ModelRouting::from_toml(ModelRoutingToml {
+            allowed_models: vec![TERRA.into(), FLASH.into()],
+            rules: Some(vec![ModelRuleToml {
+                id: "docs-pequenas".into(),
+                model: FLASH.into(),
+                all_paths: vec!["docs/**/*.md".into(), "README.md".into()],
+                max_changed_files: Some(5),
+                max_changed_lines: Some(150),
+            }]),
+        })
+        .unwrap()
+    }
+
+    fn input(files: &[(&[&str], usize)]) -> RoutingInput {
+        RoutingInput {
+            files: Some(
+                files
+                    .iter()
+                    .map(|(paths, lines)| RoutingFile {
+                        paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+                        changed_lines: *lines,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn choose(input: &RoutingInput) -> ModelChoice {
+        routing().choose(TERRA, None, input, false).unwrap()
+    }
+
+    #[test]
+    fn small_docs_use_the_rule_model() {
+        let choice = choose(&input(&[
+            (&["docs/guide/setup.md"], 40),
+            (&["README.md"], 10),
+        ]));
+        assert_eq!(choice.model, FLASH);
+        assert_eq!(choice.source, ChoiceSource::Rule("docs-pequenas".into()));
+        assert_eq!(choice.reason(), "rule `docs-pequenas`");
+    }
+
+    #[test]
+    fn docs_with_code_use_the_default_model() {
+        let choice = choose(&input(&[(&["docs/guide.md"], 4), (&["src/main.rs"], 2)]));
+        assert_eq!(choice.model, TERRA);
+        assert_eq!(
+            choice.source,
+            ChoiceSource::Default(DefaultReason::NoRuleMatched)
+        );
+    }
+
+    #[test]
+    fn a_rename_counts_both_sides() {
+        let renamed = choose(&input(&[(&["docs/new.md", "src/old.rs"], 0)]));
+        assert_eq!(renamed.model, TERRA);
+        let moved = choose(&input(&[(&["docs/new.md", "docs/old.md"], 0)]));
+        assert_eq!(moved.model, FLASH);
+    }
+
+    #[test]
+    fn limits_are_inclusive_and_exceeding_them_uses_the_default() {
+        assert_eq!(choose(&input(&[(&["README.md"], 150)])).model, FLASH);
+        assert_eq!(choose(&input(&[(&["README.md"], 151)])).model, TERRA);
+        let six: Vec<(&[&str], usize)> = vec![(&["docs/a.md"], 1); 6];
+        assert_eq!(choose(&input(&six)).model, TERRA);
+    }
+
+    #[test]
+    fn unconfirmed_changes_empty_prs_and_deciding_reviews_use_the_default() {
+        let unconfirmed = choose(&RoutingInput { files: None });
+        assert_eq!(
+            unconfirmed.source,
+            ChoiceSource::Default(DefaultReason::ChangesUnconfirmed)
+        );
+        assert_eq!(choose(&input(&[])).model, TERRA);
+        let deciding = routing()
+            .choose(TERRA, None, &input(&[(&["README.md"], 1)]), true)
+            .unwrap();
+        assert_eq!(
+            deciding.source,
+            ChoiceSource::Default(DefaultReason::DecidingReview)
+        );
+    }
+
+    #[test]
+    fn an_allowed_override_wins_even_when_deciding() {
+        let choice = routing()
+            .choose(TERRA, Some(FLASH), &input(&[(&["src/main.rs"], 900)]), true)
+            .unwrap();
+        assert_eq!(choice.model, FLASH);
+        assert_eq!(choice.source, ChoiceSource::Override);
+    }
+
+    #[test]
+    fn models_outside_the_list_fail() {
+        let docs = input(&[(&["README.md"], 1)]);
+        let error = routing()
+            .choose(TERRA, Some("x/expensive"), &docs, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("x/expensive"), "{error}");
+        assert!(error.contains("allowed_models"), "{error}");
+        assert!(routing().choose("x/other", None, &docs, false).is_err());
+        let error = ModelRouting::from_toml(ModelRoutingToml {
+            allowed_models: vec![TERRA.into()],
+            rules: Some(vec![ModelRuleToml {
+                id: "r".into(),
+                model: FLASH.into(),
+                all_paths: vec!["**".into()],
+                max_changed_files: None,
+                max_changed_lines: None,
+            }]),
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("rules[0].model"), "{error}");
+    }
+
+    #[test]
+    fn invalid_sections_are_rejected() {
+        let rule = |id: &str, paths: Vec<String>, files: Option<usize>| ModelRuleToml {
+            id: id.into(),
+            model: TERRA.into(),
+            all_paths: paths,
+            max_changed_files: files,
+            max_changed_lines: None,
+        };
+        let section = |rules| ModelRoutingToml {
+            allowed_models: vec![TERRA.into()],
+            rules: Some(rules),
+        };
+        assert!(
+            ModelRouting::from_toml(ModelRoutingToml {
+                allowed_models: vec![],
+                rules: None,
+            })
+            .is_err()
+        );
+        assert!(ModelRouting::from_toml(section(vec![rule("", vec!["**".into()], None)])).is_err());
+        assert!(ModelRouting::from_toml(section(vec![rule("a", vec![], None)])).is_err());
+        assert!(ModelRouting::from_toml(section(vec![rule("a", vec!["[".into()], None)])).is_err());
+        assert!(
+            ModelRouting::from_toml(section(vec![rule("a", vec!["**".into()], Some(0))])).is_err()
+        );
+        assert!(
+            ModelRouting::from_toml(section(vec![
+                rule("a", vec!["**".into()], None),
+                rule("a", vec!["**".into()], None)
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn routing_input_reads_renames_and_counts_lines_before_any_filter() {
+        let patch = "diff --git a/docs/old.md b/docs/new.md\nsimilarity index 90%\nrename from docs/old.md\nrename to docs/new.md\n--- a/docs/old.md\n+++ b/docs/new.md\n@@ -1,2 +1,2 @@\n-old\n+new\n same\n";
+        let file = crate::diff::ChangedFile {
+            path: "docs/new.md".into(),
+            patch: patch.into(),
+            right_lines: vec![1],
+        };
+        let input = RoutingInput::from_files(&[file]);
+        let files = input.files.unwrap();
+        assert_eq!(files[0].paths, ["docs/new.md", "docs/old.md"]);
+        assert_eq!(files[0].changed_lines, 2);
+        let quoted = crate::diff::ChangedFile {
+            path: "docs/a b.md".into(),
+            patch: "diff --git \"a/docs/a b.md\" \"b/docs/a b.md\"\n--- \"a/docs/a b.md\"\n+++ \"b/docs/a b.md\"\n@@ -1 +1 @@\n-x\n+y\n".into(),
+            right_lines: vec![1],
+        };
+        assert_eq!(RoutingInput::from_files(&[quoted]).files, None);
+    }
+}
+
+/// The routing contract end to end through `run_review`, with a fake
+/// provider that records the model each request asked for.
+#[cfg(test)]
+mod review_tests {
+    use crate::{config::AppConfig, incremental::ReviewedFiles, scm::ScmProvider};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    const TERRA: &str = "openai/gpt-6.1-terra";
+    const FLASH: &str = "deepseek/deepseek-v4.1-flash-1017";
+    const CONFIG: &str = r#"
+version = 1
+
+[provider]
+name = "openrouter"
+model = "openai/gpt-6.1-terra"
+
+[review]
+ignore = ["**/Cargo.lock"]
+
+[review.model_routing]
+allowed_models = [
+  "openai/gpt-6.1-terra",
+  "deepseek/deepseek-v4.1-flash-1017",
+]
+
+[[review.model_routing.rules]]
+id = "docs-pequenas"
+model = "deepseek/deepseek-v4.1-flash-1017"
+all_paths = ["docs/**/*.md", "README.md"]
+max_changed_files = 5
+max_changed_lines = 150
+"#;
+
+    fn file_diff(path: &str, lines: usize) -> String {
+        let removed = "-old\n".repeat(lines / 2);
+        let added = "+new\n".repeat(lines - lines / 2);
+        format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,{} +1,{} @@\n{removed}{added}",
+            lines / 2,
+            lines - lines / 2
+        )
+    }
+
+    struct RoutingScm {
+        diff: String,
+        summary_head: Option<&'static str>,
+        recorded: Option<ReviewedFiles>,
+    }
+
+    impl RoutingScm {
+        fn new(files: &[(&str, usize)]) -> Self {
+            Self {
+                diff: files
+                    .iter()
+                    .map(|(path, lines)| file_diff(path, *lines))
+                    .collect(),
+                summary_head: None,
+                recorded: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ScmProvider for RoutingScm {
+        async fn fetch_head_sha(&self) -> anyhow::Result<String> {
+            Ok("head".into())
+        }
+        async fn fetch_diff_with_limit(&self, _: usize) -> anyhow::Result<(String, bool)> {
+            Ok((self.diff.clone(), false))
+        }
+        async fn has_summary_for_revision(&self, revision: &str) -> anyhow::Result<bool> {
+            Ok(self.summary_head == Some(revision))
+        }
+        async fn latest_reviewed_files(&self) -> anyhow::Result<Option<ReviewedFiles>> {
+            Ok(self.recorded.clone())
+        }
+    }
+
+    async fn fake_provider() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(|request: &wiremock::Request| {
+                // Report the files the chunk holds, so coverage is confirmed.
+                let files = String::from_utf8_lossy(&request.body).matches("diff --git ").count();
+                let review = serde_json::json!({"model":"fixture","files_reviewed":files,"summary":"ok","findings":[]}).to_string();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":review},"finish_reason":"stop"}]}))
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn config(server: &MockServer, raw: &str) -> AppConfig {
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.model_override = None;
+        config.merge_toml_str(raw).unwrap();
+        config.llm.base_url = server.uri();
+        config.llm.api_key = "fixture".into();
+        config
+    }
+
+    async fn requested_models(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| {
+                request.body_json::<serde_json::Value>().unwrap()["model"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_first_matching_rule_picks_the_model_for_an_advisory_review() {
+        let server = fake_provider().await;
+        let config = config(&server, CONFIG);
+        let small_docs = RoutingScm::new(&[("docs/guide/setup.md", 40), ("README.md", 10)]);
+        let output = crate::review::run_review(&config, &small_docs)
+            .await
+            .unwrap();
+        assert_eq!(requested_models(&server).await, [FLASH]);
+        assert_eq!(output.model, FLASH);
+        let choice = output.model_choice.as_ref().unwrap();
+        assert_eq!(choice.reason(), "rule `docs-pequenas`");
+        let summary = crate::output::render_summary_comment(&output);
+        assert!(
+            summary.contains(&format!("**Model:** `{FLASH}`")),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("**Model choice:** rule `docs-pequenas`"),
+            "{summary}"
+        );
+        // The model is recorded with the reviewed files.
+        assert_eq!(output.reviewed_files.unwrap().model.as_deref(), Some(FLASH));
+    }
+
+    #[tokio::test]
+    async fn docs_with_code_ignored_files_and_large_prs_use_the_default() {
+        let server = fake_provider().await;
+        let config = config(&server, CONFIG);
+        for scm in [
+            RoutingScm::new(&[("docs/guide.md", 4), ("src/main.rs", 2)]),
+            // `Cargo.lock` is ignored by the review, but the decision reads
+            // the whole PR diff before `review.ignore`.
+            RoutingScm::new(&[("README.md", 4), ("Cargo.lock", 2)]),
+            RoutingScm::new(&[("README.md", 152)]),
+        ] {
+            let output = crate::review::run_review(&config, &scm).await.unwrap();
+            assert_eq!(
+                output.model_choice.unwrap().reason(),
+                "default model (no rule matched)"
+            );
+        }
+        assert_eq!(requested_models(&server).await, [TERRA, TERRA, TERRA]);
+    }
+
+    #[tokio::test]
+    async fn deciding_reviews_keep_the_default_and_an_allowed_override_wins() {
+        let server = fake_provider().await;
+        let mut config = config(&server, CONFIG);
+        config.review.policy.fail_on = cururu_core::FailOn::High;
+        let docs = RoutingScm::new(&[("README.md", 4)]);
+        let output = crate::review::run_review(&config, &docs).await.unwrap();
+        assert!(output.model_choice.unwrap().reason().contains("advisory"));
+
+        config.review.policy.fail_on = cururu_core::FailOn::Off;
+        let code = RoutingScm::new(&[("src/main.rs", 4)]);
+        config.model_override = Some(FLASH.into());
+        config.llm.model = FLASH.into();
+        let output = crate::review::run_review(&config, &code).await.unwrap();
+        assert_eq!(
+            output.model_choice.unwrap().source,
+            super::ChoiceSource::Override
+        );
+        assert_eq!(requested_models(&server).await, [TERRA, FLASH]);
+    }
+
+    #[tokio::test]
+    async fn a_model_outside_the_list_fails_before_any_model_call() {
+        let server = fake_provider().await;
+        let mut config = config(&server, CONFIG);
+        config.model_override = Some("x/expensive".into());
+        config.llm.model = "x/expensive".into();
+        let docs = RoutingScm::new(&[("README.md", 4)]);
+        let Err(error) = crate::review::run_review(&config, &docs).await else {
+            panic!("a model outside allowed_models was used");
+        };
+        assert!(error.to_string().contains("allowed_models"), "{error}");
+
+        let mut config = config_with_default(&server, "x/unlisted");
+        config.model_override = None;
+        assert!(crate::review::run_review(&config, &docs).await.is_err());
+        assert_eq!(requested_models(&server).await, Vec::<String>::new());
+    }
+
+    fn config_with_default(server: &MockServer, model: &str) -> AppConfig {
+        config(
+            server,
+            &CONFIG.replace(
+                "model = \"openai/gpt-6.1-terra\"\n\n[review]",
+                &format!("model = \"{model}\"\n\n[review]"),
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_model_change_forces_a_complete_review_on_the_same_head() {
+        let server = fake_provider().await;
+        let mut config = config(&server, CONFIG);
+        config.review.policy.incremental = cururu_engine::review_policy::Incremental::ChangedFiles;
+        let mut scm = RoutingScm::new(&[("README.md", 4), ("docs/a.md", 4)]);
+        let prepared = crate::review_input::prepare_pr(&config, &scm)
+            .await
+            .unwrap();
+        let current = crate::review_input::patch_hashes(&prepared.files);
+        // The same head and patches were reviewed before, with Terra.
+        let mut recorded = crate::incremental::next_state("head", &current, &[]);
+        recorded.model = Some(TERRA.into());
+        scm.recorded = Some(recorded.clone());
+        scm.summary_head = Some("head");
+
+        assert!(
+            !crate::review::head_already_reviewed(&config, &scm, "head")
+                .await
+                .unwrap(),
+            "a review with another model must not be reused"
+        );
+        let output = crate::review::run_review(&config, &scm).await.unwrap();
+        assert!(output.incremental.is_none(), "the whole diff is reviewed");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(body.contains("diff --git a/README.md") && body.contains("diff --git a/docs/a.md"));
+        assert_eq!(requested_models(&server).await, [FLASH]);
+
+        // Recorded with the same model, the head is not reviewed again, and a
+        // new head with the same patches sends nothing.
+        recorded.model = Some(FLASH.into());
+        scm.recorded = Some(recorded.clone());
+        assert!(
+            crate::review::head_already_reviewed(&config, &scm, "head")
+                .await
+                .unwrap()
+        );
+        recorded.head = "older".into();
+        scm.recorded = Some(recorded);
+        let output = crate::review::run_review(&config, &scm).await.unwrap();
+        assert_eq!(output.incremental.unwrap().changed, Vec::<String>::new());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn without_the_section_nothing_changes() {
+        let server = fake_provider().await;
+        let raw =
+            "version = 1\n\n[provider]\nname = \"openrouter\"\nmodel = \"openai/gpt-6.1-terra\"\n";
+        let config = config(&server, raw);
+        assert!(config.review.model_routing.is_none());
+        let mut docs = RoutingScm::new(&[("README.md", 4)]);
+        let output = crate::review::run_review(&config, &docs).await.unwrap();
+        assert_eq!(requested_models(&server).await, [TERRA]);
+        assert!(output.model_choice.is_none());
+        assert!(output.reviewed_files.is_none());
+        let summary = crate::output::render_summary_comment(&output);
+        assert!(!summary.contains("Model choice"));
+        // The same-head check keeps its behavior: any summary on the head.
+        docs.summary_head = Some("head");
+        assert!(
+            crate::review::head_already_reviewed(&config, &docs, "head")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn configuration_parses_the_proposed_contract_and_tracks_the_default() {
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.model_override = None;
+        config.merge_toml_str(CONFIG).unwrap();
+        assert_eq!(config.configured_model, TERRA);
+        let routing = config.review.model_routing.unwrap();
+        assert_eq!(routing.allowed_models, [TERRA, FLASH]);
+        assert_eq!(routing.rules[0].id, "docs-pequenas");
+        assert_eq!(routing.rules[0].max_changed_lines, Some(150));
+        let unknown = CONFIG.replace("max_changed_lines = 150", "max_lines = 150");
+        assert!(
+            AppConfig::from_local_env()
+                .unwrap()
+                .merge_toml_str(&unknown)
+                .is_err()
+        );
+    }
+}
