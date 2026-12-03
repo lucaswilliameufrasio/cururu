@@ -2,13 +2,15 @@
 //!
 //! A bare "HTTP 402" reads like an incompatible model when the usual cause is
 //! an account without credit or a key that reached its spending limit. The
-//! message names the likely cause and the setting to change, and quotes a
-//! short, sanitized excerpt of the provider's own error message.
+//! message names the likely cause and the setting to change, and adds the
+//! provider's structured error code. The provider's free-text message is not
+//! repeated: it can name internal hosts or keys, and the error text reaches
+//! logs that others can read.
 
 /// Error bodies are short JSON; anything larger is cut, not parsed.
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
-/// The provider's message is quoted up to this many characters.
-const MAX_DETAIL_CHARS: usize = 240;
+/// A provider error identifier is kept up to this length.
+const MAX_CODE_CHARS: usize = 64;
 
 /// Reads a rejected response (a 4xx other than 429) and builds its error.
 pub async fn rejected_request_error(
@@ -51,10 +53,11 @@ pub fn rejected_request_message(
         message.push_str(": ");
         message.push_str(&hint);
     }
-    if let Some(detail) = provider_detail(body) {
-        message.push_str(" Provider message: \"");
-        message.push_str(&detail);
-        message.push('"');
+    let codes = provider_error_codes(body);
+    if !codes.is_empty() {
+        message.push_str(" Provider error: `");
+        message.push_str(&codes.join("` / `"));
+        message.push_str("`.");
     }
     message
 }
@@ -90,94 +93,49 @@ fn status_hint(status: u16, model: &str, max_output_tokens: u32) -> Option<Strin
     })
 }
 
-/// The provider's `error.message` (or top-level `message`), on one line,
-/// without control characters, bounded, and with URLs (which can name
-/// internal hosts or repositories) and anything that looks like a credential
-/// replaced.
-fn provider_detail(body: &[u8]) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let text = value
-        .pointer("/error/message")
-        .or_else(|| value.get("message"))
-        .or_else(|| value.get("error").filter(|error| error.is_string()))?
-        .as_str()?;
-    let cleaned = text
-        .split_whitespace()
-        .map(|word| {
-            if looks_like_url(word) {
-                "[url]"
-            } else if looks_like_credential(word) {
-                "[redacted]"
-            } else {
-                word
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let cleaned: String = cleaned
-        .chars()
-        .filter(|c| !c.is_control())
-        .map(|c| if c == '"' { '\'' } else { c })
-        .collect();
-    if cleaned.is_empty() {
-        return None;
+/// The provider's structured error identifiers (`error.type`, `error.code`,
+/// or their top-level forms), such as `invalid_request_error` or
+/// `context_length_exceeded`.
+///
+/// The provider's free-text message is never repeated: it can name internal
+/// hosts, addresses, repositories or keys in shapes no filter can list. Only
+/// values that pass [`is_error_identifier`] are kept, a closed shape that has
+/// no room for any of them.
+fn provider_error_codes(body: &[u8]) -> Vec<String> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let mut codes: Vec<String> = Vec::new();
+    for pointer in ["/error/type", "/error/code", "/type", "/code"] {
+        let Some(code) = value.pointer(pointer).and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if is_error_identifier(code) && !codes.iter().any(|known| known == code) {
+            codes.push(code.to_owned());
+        }
     }
-    if cleaned.chars().count() > MAX_DETAIL_CHARS {
-        let cut: String = cleaned.chars().take(MAX_DETAIL_CHARS).collect();
-        return Some(format!("{cut}…"));
-    }
-    Some(cleaned)
+    codes
 }
 
-/// A URL with a scheme, or a host name such as `llm.internal.example` or
-/// `internal.example/acme/repo` (dot-separated labels ending in a label of
-/// letters, so a model id like `gpt-6.1` is kept).
-fn looks_like_url(word: &str) -> bool {
-    if word.contains("://") || looks_like_ip_address(word) {
-        return true;
-    }
-    let word = word.trim_matches(|c: char| !c.is_alphanumeric());
-    let host = word.split(['/', ':', '?', '#']).next().unwrap_or_default();
-    let labels: Vec<&str> = host.split('.').collect();
-    labels.len() >= 2
-        && labels.iter().all(|label| {
-            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        })
-        && labels
-            .last()
-            .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+/// A lowercase identifier: a letter, then letters, digits or `_`, at most 64
+/// characters, and not shaped like a key.
+fn is_error_identifier(code: &str) -> bool {
+    let mut chars = code.chars();
+    code.len() <= MAX_CODE_CHARS
+        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !looks_like_credential(code)
 }
 
-/// An IPv4 or IPv6 literal, with or without a port or brackets, such as
-/// `10.0.0.1:8080`, `fd00::1` or `[fd00::1]:8080/v1`.
-fn looks_like_ip_address(word: &str) -> bool {
-    let word =
-        word.trim_matches(|c: char| !(c.is_ascii_hexdigit() || matches!(c, '[' | ']' | ':')));
-    let address = word.split(['/', '?', '#']).next().unwrap_or_default();
-    if !address.chars().any(|c| c.is_ascii_hexdigit()) {
-        return false;
-    }
-    address.parse::<std::net::IpAddr>().is_ok()
-        || address.parse::<std::net::SocketAddr>().is_ok()
-        || address
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok()
-}
-
-fn looks_like_credential(word: &str) -> bool {
-    let word = word.trim_matches(|c: char| !c.is_alphanumeric());
-    let lower = word.to_ascii_lowercase();
-    if ["sk-", "sk_", "pk-", "key-", "bearer"]
+fn looks_like_credential(code: &str) -> bool {
+    ["sk_", "pk_", "key_", "bearer"]
         .iter()
-        .any(|prefix| lower.starts_with(prefix) && word.len() > 8)
-    {
-        return true;
-    }
-    word.len() >= 24
-        && word.chars().any(|c| c.is_ascii_digit())
-        && word.chars().any(|c| c.is_ascii_alphabetic())
+        .any(|prefix| code.starts_with(prefix))
+        || code.split('_').any(|part| {
+            part.len() >= 16
+                && part.chars().any(|c| c.is_ascii_digit())
+                && part.chars().any(|c| c.is_ascii_alphabetic())
+        })
 }
 
 #[cfg(test)]
@@ -191,58 +149,84 @@ mod tests {
         assert!(message.starts_with("LLM API rejected request (HTTP 402): "));
         assert!(message.contains("no credit"));
         assert!(message.contains("`provider.max_output_tokens` (8000)"));
-        assert!(message.contains("Provider message: \"Insufficient credits."));
+        assert!(!message.contains("openrouter.ai"), "{message}");
+        assert!(!message.contains("Provider error"), "{message}");
     }
 
     #[test]
-    fn key_limit_error_names_the_spending_limit() {
-        let body = br#"{"error":{"message":"Key limit exceeded (total limit)","code":403}}"#;
-        let message = rejected_request_message("LLM API rejected request", 403, "x/y", 8000, body);
-        assert!(message.contains("spending limit"));
-        assert!(message.contains("Key limit exceeded"));
-    }
-
-    #[test]
-    fn unauthorized_never_echoes_a_key() {
-        let body = br#"{"error":{"message":"Incorrect API key provided: sk-proj-abcdefghijklmnop1234. You can find your API key at https://example.test."}}"#;
-        let message = rejected_request_message("LLM API rejected request", 401, "x/y", 8000, body);
-        assert!(message.contains("LLM_API_KEY"));
-        assert!(!message.contains("abcdefghijklmnop1234"));
-        assert!(message.contains("[redacted]"));
-    }
-
-    #[test]
-    fn urls_in_the_provider_message_are_removed() {
-        let body = br#"{"error":{"message":"Upstream https://llm.internal.example/v1 refused (see www.example.test/acme/private-repo)"}}"#;
-        let message = rejected_request_message("p", 403, "m", 1, body);
-        assert!(!message.contains("internal.example"), "{message}");
-        assert!(!message.contains("private-repo"), "{message}");
-        assert!(message.contains("Upstream [url] refused"), "{message}");
-        let body = br#"{"error":{"message":"Proxy llm.internal.example/v1 for internal.example/acme/repo rejected openai/gpt-6.1-terra (gpt-6.1, retry in 2.5s)."}}"#;
-        let message = rejected_request_message("p", 403, "m", 1, body);
-        assert!(!message.contains("internal.example"), "{message}");
-        assert!(!message.contains("acme"), "{message}");
-        assert!(message.contains("openai/gpt-6.1-terra"), "{message}");
+    fn structured_codes_are_reported_once() {
+        let body = br#"{"error":{"message":"This model's maximum context length is 128000 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#;
+        let message = rejected_request_message("p", 400, "m", 1, body);
         assert!(
-            message.contains("gpt-6.1,") && message.contains("2.5s"),
+            message
+                .ends_with(" Provider error: `invalid_request_error` / `context_length_exceeded`."),
             "{message}"
         );
-        let body = br#"{"error":{"message":"Backend 10.0.0.1:8080 and [fd00::1]:9000/v1 (fallback fd00::2, 192.168.1.20) timed out at 10:30:00."}}"#;
-        let message = rejected_request_message("p", 403, "m", 1, body);
-        for leaked in ["10.0.0.1", "fd00", "192.168"] {
-            assert!(!message.contains(leaked), "{message}");
-        }
-        assert!(message.contains("10:30:00"), "{message}");
+        assert!(!message.contains("128000"), "{message}");
+        let body = br#"{"type":"error","error":{"type":"invalid_request_error","message":"x"}}"#;
+        let message = rejected_request_message("p", 400, "m", 1, body);
+        assert!(
+            message.ends_with(" Provider error: `invalid_request_error` / `error`."),
+            "{message}"
+        );
     }
 
     #[test]
-    fn detail_is_one_bounded_line_and_optional() {
-        let long = format!(r#"{{"message":"line one\nline two {}"}}"#, "x ".repeat(400));
-        let message = rejected_request_message("p", 400, "m", 1, long.as_bytes());
-        assert!(!message.contains('\n'));
-        assert!(message.ends_with("…\""));
+    fn the_free_text_message_is_never_repeated() {
+        let body = br#"{"error":{"message":"Incorrect API key sk-proj-abcdefghijklmnop1234 for https://llm.internal.example/v1, proxy llm.internal.example/acme/repo, backend 10.0.0.1:8080 and [fd00::1]:9000","type":"authentication_error"}}"#;
+        let message = rejected_request_message("LLM API rejected request", 401, "x/y", 8000, body);
+        assert!(message.contains("LLM_API_KEY"));
+        assert!(
+            message.ends_with(" Provider error: `authentication_error`."),
+            "{message}"
+        );
+        for leaked in [
+            "abcdefghijklmnop1234",
+            "internal.example",
+            "acme",
+            "10.0.0.1",
+            "fd00",
+        ] {
+            assert!(!message.contains(leaked), "{message}");
+        }
+    }
+
+    #[test]
+    fn codes_outside_the_identifier_shape_are_dropped() {
+        for code in [
+            "llm.internal.example",
+            "10.0.0.1:8080",
+            "fd00::1",
+            "https://example.test",
+            "Invalid_Request",
+            "acme/repo",
+            "sk_live_abcdefghijklmnop1234",
+            "key_limit",
+            "token_a1b2c3d4e5f6g7h8i9j0",
+            "two words",
+            "",
+        ] {
+            assert!(!is_error_identifier(code), "{code}");
+        }
+        assert!(!is_error_identifier(&"a".repeat(65)));
+        for code in [
+            "invalid_request_error",
+            "rate_limit_exceeded",
+            "overloaded_error",
+            "insufficient_quota",
+        ] {
+            assert!(is_error_identifier(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn bodies_without_codes_add_nothing() {
         assert_eq!(
             rejected_request_message("p", 418, "m", 1, b"<html>teapot</html>"),
+            "p (HTTP 418)"
+        );
+        assert_eq!(
+            rejected_request_message("p", 418, "m", 1, br#"{"error":{"message":"x","code":418}}"#),
             "p (HTTP 418)"
         );
     }

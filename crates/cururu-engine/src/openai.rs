@@ -614,7 +614,7 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("no credit"), "{error}");
-        assert!(error.contains("Insufficient credits"), "{error}");
+        assert!(!error.contains("Insufficient credits"), "{error}");
     }
 
     #[tokio::test]
