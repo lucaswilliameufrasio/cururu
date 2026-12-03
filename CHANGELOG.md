@@ -8,7 +8,8 @@ All notable changes to this project will be documented in this file.
 
 - A rejected provider request no longer quotes the provider's error text, which
   can name internal hosts, in logs and check runs. The error keeps the cause
-  and setting hint and adds the provider's structured error code. For a local
+  and setting hint and adds the provider's error code when it is a documented
+  public one. For a local
   diagnosis, `dry-run` and `api-review` repeat the text with
   `CURURU_SHOW_PROVIDER_ERRORS=1` outside CI.
 

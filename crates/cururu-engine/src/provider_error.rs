@@ -12,8 +12,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Error bodies are short JSON; anything larger is cut, not parsed.
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
-/// A provider error identifier is kept up to this length.
-const MAX_CODE_CHARS: usize = 64;
+/// Error types and codes that OpenAI-compatible APIs and Anthropic document.
+/// They are public names; anything else in a `type` or `code` field (a
+/// custom endpoint's own value, which could name an internal system) is
+/// dropped.
+const KNOWN_ERROR_CODES: &[&str] = &[
+    "api_error",
+    "authentication_error",
+    "billing_error",
+    "billing_hard_limit_reached",
+    "context_length_exceeded",
+    "insufficient_quota",
+    "invalid_api_key",
+    "invalid_request_error",
+    "invalid_value",
+    "model_not_found",
+    "not_found_error",
+    "overloaded_error",
+    "permission_error",
+    "rate_limit_error",
+    "rate_limit_exceeded",
+    "request_too_large",
+    "server_error",
+    "string_above_max_length",
+    "unsupported_parameter",
+    "unsupported_value",
+];
 /// With [`show_provider_text`], the provider's text is kept up to this many
 /// characters.
 const MAX_TEXT_CHARS: usize = 1000;
@@ -114,8 +138,7 @@ fn status_hint(status: u16, model: &str, max_output_tokens: u32) -> Option<Strin
 ///
 /// The provider's free-text message is never repeated: it can name internal
 /// hosts, addresses, repositories or keys in shapes no filter can list. Only
-/// values that pass [`is_error_identifier`] are kept, a closed shape that has
-/// no room for any of them.
+/// values in [`KNOWN_ERROR_CODES`] are kept.
 fn provider_error_codes(body: &[u8]) -> Vec<String> {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return Vec::new();
@@ -125,7 +148,7 @@ fn provider_error_codes(body: &[u8]) -> Vec<String> {
         let Some(code) = value.pointer(pointer).and_then(serde_json::Value::as_str) else {
             continue;
         };
-        if is_error_identifier(code) && !codes.iter().any(|known| known == code) {
+        if KNOWN_ERROR_CODES.contains(&code) && !codes.iter().any(|known| known == code) {
             codes.push(code.to_owned());
         }
     }
@@ -173,16 +196,8 @@ fn provider_text_suffix(body: &[u8]) -> String {
     format!(" Provider message: \"{text}\"")
 }
 
-/// A lowercase identifier: a letter, then letters, digits or `_`, at most 64
-/// characters, and not shaped like a key.
-fn is_error_identifier(code: &str) -> bool {
-    let mut chars = code.chars();
-    code.len() <= MAX_CODE_CHARS
-        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        && !looks_like_credential(code)
-}
-
+/// A word (lowercase, `-` read as `_`) shaped like a key: a known key prefix,
+/// or a part of 16 or more characters mixing letters and digits.
 fn looks_like_credential(code: &str) -> bool {
     ["sk_", "pk_", "key_", "bearer"]
         .iter()
@@ -222,7 +237,7 @@ mod tests {
         let body = br#"{"type":"error","error":{"type":"invalid_request_error","message":"x"}}"#;
         let message = rejected_request_message("p", 400, "m", 1, body);
         assert!(
-            message.ends_with(" Provider error: `invalid_request_error` / `error`."),
+            message.ends_with(" Provider error: `invalid_request_error`."),
             "{message}"
         );
     }
@@ -248,31 +263,29 @@ mod tests {
     }
 
     #[test]
-    fn codes_outside_the_identifier_shape_are_dropped() {
+    fn only_known_codes_are_reported() {
         for code in [
+            "acme_internal_proxy",
             "llm.internal.example",
             "10.0.0.1:8080",
-            "fd00::1",
             "https://example.test",
-            "Invalid_Request",
-            "acme/repo",
             "sk_live_abcdefghijklmnop1234",
-            "key_limit",
-            "token_a1b2c3d4e5f6g7h8i9j0",
-            "two words",
+            "error",
             "",
         ] {
-            assert!(!is_error_identifier(code), "{code}");
+            let body = serde_json::json!({"error": {"type": code, "code": code}}).to_string();
+            assert_eq!(
+                rejected_request_message("p", 418, "m", 1, body.as_bytes()),
+                "p (HTTP 418)",
+                "{code}"
+            );
         }
-        assert!(!is_error_identifier(&"a".repeat(65)));
-        for code in [
-            "invalid_request_error",
-            "rate_limit_exceeded",
-            "overloaded_error",
-            "insufficient_quota",
-        ] {
-            assert!(is_error_identifier(code), "{code}");
-        }
+        assert!(
+            KNOWN_ERROR_CODES
+                .iter()
+                .all(|code| code.chars().all(|c| c.is_ascii_lowercase() || c == '_')),
+            "codes are plain identifiers"
+        );
     }
 
     #[test]
@@ -282,6 +295,11 @@ mod tests {
         assert_eq!(
             suffix,
             " Provider message: \"Model x/y does not support response_format. Key [redacted] 'bad'\""
+        );
+        let body = br#"{"message":"Key 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 was revoked"}"#;
+        assert_eq!(
+            provider_text_suffix(body),
+            " Provider message: \"Key [redacted] was revoked\""
         );
         let long = format!(r#"{{"message":"{}"}}"#, "word ".repeat(400));
         let suffix = provider_text_suffix(long.as_bytes());
