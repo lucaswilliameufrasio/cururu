@@ -33,6 +33,11 @@ impl AnthropicAgent {
         let mut review: cururu_core::ReviewResult = serde_json::from_str(text.trim())
             .map_err(|_| anyhow::anyhow!("Anthropic returned invalid review JSON"))?;
         review.model.clone_from(&self.config.model);
+        if let Some(message) = usage.as_ref().and_then(|usage| {
+            cururu_engine::provider::output_budget_warning(usage, max_output_tokens)
+        }) {
+            tracing::warn!(model = %self.config.model, "{message}");
+        }
         Ok(ChunkResult { review, usage })
     }
 

@@ -118,6 +118,12 @@ impl OpenAiCompatibleAgent {
         let mut review = parse_review_json(choice.message.content.trim(), finish_reason)?;
         review.model.clone_from(&self.settings.model);
         let usage = response.extract_metadata().usage;
+        if let Some(message) = usage
+            .as_ref()
+            .and_then(|usage| crate::provider::output_budget_warning(usage, max_output_tokens))
+        {
+            warn!(model = %self.settings.model, "{message}");
+        }
         Ok(ChunkResult { review, usage })
     }
 
