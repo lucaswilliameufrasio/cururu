@@ -112,11 +112,15 @@ impl AnthropicAgent {
             ))
             .into());
         }
-        anyhow::ensure!(
-            status.is_success(),
-            "Anthropic request rejected (HTTP {})",
-            status.as_u16()
-        );
+        if !status.is_success() {
+            return Err(cururu_engine::provider_error::rejected_request_error(
+                "Anthropic request rejected",
+                &self.config.model,
+                max_tokens,
+                response,
+            )
+            .await);
+        }
         anyhow::ensure!(
             response
                 .content_length()
