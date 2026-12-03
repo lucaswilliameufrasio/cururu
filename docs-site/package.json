@@ -11,6 +11,6 @@
     "preview": "astro preview"
   },
   "dependencies": {
-    "astro": "^7.4.8"
+    "astro": "^7.4.14"
   }
 }
