@@ -133,7 +133,7 @@ fn provider_detail(body: &[u8]) -> Option<String> {
 /// `internal.example/acme/repo` (dot-separated labels ending in a label of
 /// letters, so a model id like `gpt-6.1` is kept).
 fn looks_like_url(word: &str) -> bool {
-    if word.contains("://") {
+    if word.contains("://") || looks_like_ip_address(word) {
         return true;
     }
     let word = word.trim_matches(|c: char| !c.is_alphanumeric());
@@ -146,6 +146,24 @@ fn looks_like_url(word: &str) -> bool {
         && labels
             .last()
             .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+/// An IPv4 or IPv6 literal, with or without a port or brackets, such as
+/// `10.0.0.1:8080`, `fd00::1` or `[fd00::1]:8080/v1`.
+fn looks_like_ip_address(word: &str) -> bool {
+    let word =
+        word.trim_matches(|c: char| !(c.is_ascii_hexdigit() || matches!(c, '[' | ']' | ':')));
+    let address = word.split(['/', '?', '#']).next().unwrap_or_default();
+    if !address.chars().any(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    address.parse::<std::net::IpAddr>().is_ok()
+        || address.parse::<std::net::SocketAddr>().is_ok()
+        || address
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok()
 }
 
 fn looks_like_credential(word: &str) -> bool {
@@ -209,6 +227,12 @@ mod tests {
             message.contains("gpt-6.1,") && message.contains("2.5s"),
             "{message}"
         );
+        let body = br#"{"error":{"message":"Backend 10.0.0.1:8080 and [fd00::1]:9000/v1 (fallback fd00::2, 192.168.1.20) timed out at 10:30:00."}}"#;
+        let message = rejected_request_message("p", 403, "m", 1, body);
+        for leaked in ["10.0.0.1", "fd00", "192.168"] {
+            assert!(!message.contains(leaked), "{message}");
+        }
+        assert!(message.contains("10:30:00"), "{message}");
     }
 
     #[test]
