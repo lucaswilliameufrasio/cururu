@@ -81,7 +81,7 @@ jobs:
           submodules: recursive
       - name: Download and verify cargo-dist
         env:
-          CARGO_DIST_VERSION: v0.32.0
+          CARGO_DIST_VERSION: v0.34.0
           CARGO_DIST_ASSET: cargo-dist-x86_64-unknown-linux-gnu.tar.xz
         run: |
           archive="$RUNNER_TEMP/$CARGO_DIST_ASSET"
@@ -152,13 +152,13 @@ jobs:
           submodules: recursive
       - name: Install pinned Rust toolchain
         if: ${{ matrix.container }}
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master @ 2026-10-16
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master @ 2026-11-14
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       - name: Download and verify cargo-dist for Unix
         if: runner.os != 'Windows'
         env:
-          CARGO_DIST_VERSION: v0.32.0
+          CARGO_DIST_VERSION: v0.34.0
           CARGO_DIST_HOST: ${{ matrix.host }}
         shell: bash
         run: |
@@ -177,7 +177,7 @@ jobs:
       - name: Download and verify cargo-dist for Windows
         if: runner.os == 'Windows'
         env:
-          CARGO_DIST_VERSION: v0.32.0
+          CARGO_DIST_VERSION: v0.34.0
           CARGO_DIST_HOST: ${{ matrix.host }}
         shell: pwsh
         run: |
