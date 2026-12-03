@@ -4,13 +4,30 @@
 //! an account without credit or a key that reached its spending limit. The
 //! message names the likely cause and the setting to change, and adds the
 //! provider's structured error code. The provider's free-text message is not
-//! repeated: it can name internal hosts or keys, and the error text reaches
-//! logs that others can read.
+//! repeated by default: it can name internal hosts or keys, and the error
+//! text reaches logs and check runs that others can read. A local diagnosis
+//! can opt in with [`show_provider_text`].
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Error bodies are short JSON; anything larger is cut, not parsed.
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 /// A provider error identifier is kept up to this length.
 const MAX_CODE_CHARS: usize = 64;
+/// With [`show_provider_text`], the provider's text is kept up to this many
+/// characters.
+const MAX_TEXT_CHARS: usize = 1000;
+
+static SHOW_PROVIDER_TEXT: AtomicBool = AtomicBool::new(false);
+
+/// Also repeat the provider's own error text in rejected-request errors.
+///
+/// The text is kept on one line, bounded, with key-shaped words replaced.
+/// Only for runs whose errors stay on the user's terminal: the text can name
+/// internal hosts or repositories.
+pub fn show_provider_text(show: bool) {
+    SHOW_PROVIDER_TEXT.store(show, Ordering::Relaxed);
+}
 
 /// Reads a rejected response (a 4xx other than 429) and builds its error.
 pub async fn rejected_request_error(
@@ -30,13 +47,11 @@ pub async fn rejected_request_error(
             Ok(None) | Err(_) => break,
         }
     }
-    anyhow::anyhow!(rejected_request_message(
-        prefix,
-        status,
-        model,
-        max_output_tokens,
-        &body
-    ))
+    let mut message = rejected_request_message(prefix, status, model, max_output_tokens, &body);
+    if SHOW_PROVIDER_TEXT.load(Ordering::Relaxed) {
+        message.push_str(&provider_text_suffix(&body));
+    }
+    anyhow::anyhow!(message)
 }
 
 /// Builds the message for a rejected request from its status and body.
@@ -117,6 +132,47 @@ fn provider_error_codes(body: &[u8]) -> Vec<String> {
     codes
 }
 
+/// The provider's `error.message` (or top-level `message` or string `error`)
+/// for a local diagnosis: one line, bounded, with key-shaped words replaced.
+fn provider_text_suffix(body: &[u8]) -> String {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return String::new();
+    };
+    let Some(text) = value
+        .pointer("/error/message")
+        .or_else(|| value.get("message"))
+        .or_else(|| value.get("error"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return String::new();
+    };
+    let text = text
+        .split_whitespace()
+        .map(|word| {
+            let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
+            if looks_like_credential(&bare.to_ascii_lowercase().replace('-', "_")) {
+                "[redacted]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut text: String = text
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if c == '"' { '\'' } else { c })
+        .collect();
+    if text.is_empty() {
+        return String::new();
+    }
+    if text.chars().count() > MAX_TEXT_CHARS {
+        text = text.chars().take(MAX_TEXT_CHARS).collect();
+        text.push('…');
+    }
+    format!(" Provider message: \"{text}\"")
+}
+
 /// A lowercase identifier: a letter, then letters, digits or `_`, at most 64
 /// characters, and not shaped like a key.
 fn is_error_identifier(code: &str) -> bool {
@@ -130,7 +186,7 @@ fn is_error_identifier(code: &str) -> bool {
 fn looks_like_credential(code: &str) -> bool {
     ["sk_", "pk_", "key_", "bearer"]
         .iter()
-        .any(|prefix| code.starts_with(prefix))
+        .any(|prefix| code.starts_with(prefix) && code.len() > 8)
         || code.split('_').any(|part| {
             part.len() >= 16
                 && part.chars().any(|c| c.is_ascii_digit())
@@ -217,6 +273,21 @@ mod tests {
         ] {
             assert!(is_error_identifier(code), "{code}");
         }
+    }
+
+    #[test]
+    fn local_diagnosis_text_is_one_bounded_line_without_keys() {
+        let body = br#"{"error":{"message":"Model x/y does not support\nresponse_format. Key sk-proj-abcdefghijklmnop1234 \"bad\"","type":"invalid_request_error"}}"#;
+        let suffix = provider_text_suffix(body);
+        assert_eq!(
+            suffix,
+            " Provider message: \"Model x/y does not support response_format. Key [redacted] 'bad'\""
+        );
+        let long = format!(r#"{{"message":"{}"}}"#, "word ".repeat(400));
+        let suffix = provider_text_suffix(long.as_bytes());
+        assert!(suffix.ends_with("…\""), "{suffix}");
+        assert_eq!(provider_text_suffix(b"<html>teapot</html>"), "");
+        assert_eq!(provider_text_suffix(br#"{"error":{"code":500}}"#), "");
     }
 
     #[test]

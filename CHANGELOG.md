@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Upgrade notes
 
+- A rejected provider request no longer quotes the provider's error text, which
+  can name internal hosts, in logs and check runs. The error keeps the cause
+  and setting hint and adds the provider's structured error code. For a local
+  diagnosis, `dry-run` and `api-review` repeat the text with
+  `CURURU_SHOW_PROVIDER_ERRORS=1` outside CI.
+
 - New opt-in `[review.model_routing]` picks the review model per PR from
   `allowed_models` and ordered rules (`all_paths`, `max_changed_files`,
   `max_changed_lines`), for advisory reviews only. Without the section nothing
