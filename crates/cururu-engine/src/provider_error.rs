@@ -21,11 +21,13 @@ pub async fn rejected_request_error(
     let mut body = Vec::new();
     while body.len() < MAX_ERROR_BODY_BYTES {
         match response.chunk().await {
-            Ok(Some(part)) => body.extend_from_slice(&part),
+            Ok(Some(part)) => {
+                let room = MAX_ERROR_BODY_BYTES - body.len();
+                body.extend_from_slice(&part[..part.len().min(room)]);
+            }
             Ok(None) | Err(_) => break,
         }
     }
-    body.truncate(MAX_ERROR_BODY_BYTES);
     anyhow::anyhow!(rejected_request_message(
         prefix,
         status,
@@ -89,8 +91,9 @@ fn status_hint(status: u16, model: &str, max_output_tokens: u32) -> Option<Strin
 }
 
 /// The provider's `error.message` (or top-level `message`), on one line,
-/// without control characters, bounded, and with anything that looks like a
-/// credential replaced.
+/// without control characters, bounded, and with URLs (which can name
+/// internal hosts or repositories) and anything that looks like a credential
+/// replaced.
 fn provider_detail(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let text = value
@@ -101,7 +104,9 @@ fn provider_detail(body: &[u8]) -> Option<String> {
     let cleaned = text
         .split_whitespace()
         .map(|word| {
-            if looks_like_credential(word) {
+            if word.contains("://") || word.starts_with("www.") {
+                "[url]"
+            } else if looks_like_credential(word) {
                 "[redacted]"
             } else {
                 word
@@ -167,6 +172,15 @@ mod tests {
         assert!(message.contains("LLM_API_KEY"));
         assert!(!message.contains("abcdefghijklmnop1234"));
         assert!(message.contains("[redacted]"));
+    }
+
+    #[test]
+    fn urls_in_the_provider_message_are_removed() {
+        let body = br#"{"error":{"message":"Upstream https://llm.internal.example/v1 refused (see www.example.test/acme/private-repo)"}}"#;
+        let message = rejected_request_message("p", 403, "m", 1, body);
+        assert!(!message.contains("internal.example"), "{message}");
+        assert!(!message.contains("private-repo"), "{message}");
+        assert!(message.contains("Upstream [url] refused"), "{message}");
     }
 
     #[test]
