@@ -1,5 +1,9 @@
 use anyhow::Context;
-use std::{path::Path, process::Command};
+use std::{
+    io,
+    path::Path,
+    process::{Command, Output},
+};
 use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,15 +86,44 @@ pub fn change_request_number_from_host_cli(provider: &str) -> Option<u64> {
     if !provider.eq_ignore_ascii_case("github") {
         return None;
     }
-    let output = Command::new("gh")
-        .args(["pr", "view", "--json", "number", "--jq", ".number"])
-        .output()
-        .ok()?;
+    let output = run_github_cli(&["pr", "view", "--json", "number", "--jq", ".number"]).ok()?;
     if !output.status.success() {
         return None;
     }
     let text = String::from_utf8(output.stdout).ok()?;
     parse_change_request_number(&text)
+}
+
+pub fn run_github_cli(args: &[&str]) -> io::Result<Output> {
+    Command::new("gh").args(args).output()
+}
+
+pub fn github_token_from_host_cli(
+    run: impl FnOnce(&[&str]) -> io::Result<Output>,
+) -> anyhow::Result<String> {
+    let output = match run(&["auth", "token"]) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            anyhow::bail!("GitHub CLI not found; install gh and run `gh auth login`");
+        }
+        result => result.context("could not run `gh auth token`")?,
+    };
+    if !output.status.success() {
+        // Inspect gh's known unauthenticated diagnostic, but never relay either stream.
+        if output.status.code() == Some(4)
+            || String::from_utf8_lossy(&output.stderr).contains("no oauth token found")
+        {
+            anyhow::bail!("gh is not authenticated: run `gh auth login`");
+        }
+        anyhow::bail!("`gh auth token` failed ({})", output.status);
+    }
+    let token =
+        String::from_utf8(output.stdout).context("`gh auth token` returned invalid UTF-8")?;
+    let token = token.trim();
+    anyhow::ensure!(
+        !token.is_empty(),
+        "`gh auth token` returned no token; run `gh auth login`"
+    );
+    Ok(token.to_owned())
 }
 
 fn parse_change_request_number(text: &str) -> Option<u64> {

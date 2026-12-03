@@ -399,7 +399,31 @@ impl AppConfig {
     }
 
     pub fn from_env() -> anyhow::Result<Self> {
-        let mut config = Self::from_repository_env()?;
+        Self::from_repository_env()?.with_change_request_number()
+    }
+
+    /// Load PR configuration for callers that only read from source control.
+    pub fn from_read_only_pr_env() -> anyhow::Result<Self> {
+        Self::from_read_only_pr_env_with(crate::repository::run_github_cli)
+    }
+
+    fn from_read_only_pr_env_with(
+        run: impl FnOnce(&[&str]) -> std::io::Result<std::process::Output>,
+    ) -> anyhow::Result<Self> {
+        let mut config = Self::from_hosted_repository()?;
+        if config.source_control.token.is_empty()
+            && config
+                .source_control
+                .provider
+                .eq_ignore_ascii_case("github")
+        {
+            config.source_control.token = crate::repository::github_token_from_host_cli(run)?;
+        }
+        config.require_scm_token()?;
+        config.with_change_request_number()
+    }
+
+    fn with_change_request_number(mut self) -> anyhow::Result<Self> {
         let pr_number = env::env_optional("CURURU_CHANGE_REQUEST_NUMBER")
             .or_else(|| env::env_optional("PR_NUMBER"))
             .or_else(|| {
@@ -409,26 +433,37 @@ impl AppConfig {
             .and_then(|v| v.parse::<u64>().ok())
             .or_else(|| {
                 crate::repository::change_request_number_from_host_cli(
-                    &config.source_control.provider,
+                    &self.source_control.provider,
                 )
             })
             .context("set CURURU_CHANGE_REQUEST_NUMBER or PR_NUMBER, or use an authenticated host CLI in an active change-request checkout")?;
-        config.source_control.change_request_number = pr_number;
-        Ok(config)
+        self.source_control.change_request_number = pr_number;
+        Ok(self)
     }
 
     /// Configuration for a hosted repository without a change request, such
     /// as a codebase review: the repository and its token, no PR number.
     pub fn from_repository_env() -> anyhow::Result<Self> {
-        let mut config = Self::from_local_env()?;
+        let config = Self::from_hosted_repository()?;
+        config.require_scm_token()?;
+        Ok(config)
+    }
+
+    fn from_hosted_repository() -> anyhow::Result<Self> {
+        let config = Self::from_local_env()?;
         anyhow::ensure!(
             !config.source_control.repository.is_empty(),
             "repository not configured; set CURURU_REPOSITORY or add an origin remote to this Git checkout"
         );
-        config.source_control.token = env::env_optional("CURURU_SCM_TOKEN")
-            .or_else(|| env::env_optional("GITHUB_TOKEN"))
-            .context("set CURURU_SCM_TOKEN (or GITHUB_TOKEN) env var")?;
         Ok(config)
+    }
+
+    fn require_scm_token(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.source_control.token.is_empty(),
+            "set CURURU_SCM_TOKEN (or GITHUB_TOKEN) env var"
+        );
+        Ok(())
     }
 
     pub fn require_llm_api_key(&self) -> anyhow::Result<()> {

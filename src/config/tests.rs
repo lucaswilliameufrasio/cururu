@@ -657,6 +657,123 @@ fn loading_scm_context_does_not_require_llm_credentials_for_diff_only_commands()
 }
 
 #[test]
+fn read_only_pr_prefers_explicit_environment_tokens() {
+    let _guard = super::test_env::write();
+    for (scm_token, expected) in [
+        (Some("scm-fixture"), "scm-fixture"),
+        (Some(""), "github-fixture"),
+    ] {
+        temp_env::with_vars(
+            [
+                ("CURURU_SCM_PROVIDER", Some("github")),
+                ("CURURU_REPOSITORY", Some("owner/repo")),
+                ("CURURU_CHANGE_REQUEST_NUMBER", Some("42")),
+                ("CURURU_SCM_TOKEN", scm_token),
+                ("GITHUB_TOKEN", Some("github-fixture")),
+            ],
+            || {
+                let config = AppConfig::from_read_only_pr_env_with(|_| {
+                    panic!("an explicit token must bypass gh auth token")
+                })
+                .unwrap();
+                assert_eq!(config.source_control.token, expected);
+                assert_eq!(config.source_control.change_request_number, 42);
+            },
+        );
+    }
+}
+
+#[test]
+fn read_only_pr_uses_gh_when_explicit_tokens_are_absent() {
+    let _guard = super::test_env::write();
+    temp_env::with_vars(
+        [
+            ("CURURU_SCM_PROVIDER", Some("github")),
+            ("CURURU_REPOSITORY", Some("owner/repo")),
+            ("CURURU_CHANGE_REQUEST_NUMBER", Some("42")),
+            ("CURURU_SCM_TOKEN", None),
+            ("GITHUB_TOKEN", None),
+        ],
+        || {
+            let fixture = "simulated-stdout";
+            let config = AppConfig::from_read_only_pr_env_with(|args| {
+                assert_eq!(args, ["auth", "token"]);
+                Ok(gh_output(0, &format!("{fixture}\n"), ""))
+            })
+            .unwrap();
+            assert_eq!(config.source_control.token, fixture);
+            assert_eq!(config.source_control.change_request_number, 42);
+
+            let error = AppConfig::from_env().unwrap_err();
+            assert!(error.to_string().contains("set CURURU_SCM_TOKEN"));
+            let config = AppConfig::from_local_env().unwrap();
+            assert_eq!(config.source_control.token.len(), 0);
+        },
+    );
+}
+
+#[test]
+fn read_only_pr_explains_gh_failures_without_exposing_output() {
+    let _guard = super::test_env::write();
+    temp_env::with_vars(
+        [
+            ("CURURU_SCM_PROVIDER", Some("github")),
+            ("CURURU_REPOSITORY", Some("owner/repo")),
+            ("CURURU_CHANGE_REQUEST_NUMBER", Some("42")),
+            ("CURURU_SCM_TOKEN", None),
+            ("GITHUB_TOKEN", Some("")),
+        ],
+        || {
+            let missing =
+                AppConfig::from_read_only_pr_env_with(|_| Err(std::io::ErrorKind::NotFound.into()))
+                    .unwrap_err();
+            assert!(missing.to_string().contains("GitHub CLI not found"));
+
+            let fixture = "simulated-sensitive-output";
+            for (code, stderr, expected) in [
+                (
+                    1,
+                    "no oauth token found for github.com",
+                    "gh is not authenticated: run `gh auth login`",
+                ),
+                (4, fixture, "gh is not authenticated: run `gh auth login`"),
+                (2, fixture, "`gh auth token` failed"),
+                (0, "", "`gh auth token` returned no token"),
+            ] {
+                let stdout = if code == 0 { "\n" } else { fixture };
+                let error =
+                    AppConfig::from_read_only_pr_env_with(|_| Ok(gh_output(code, stdout, stderr)))
+                        .unwrap_err();
+                let message = format!("{error:#}");
+                assert!(message.contains(expected));
+                if code == 2 {
+                    assert!(message.contains(&gh_output(code, "", "").status.to_string()));
+                }
+                assert!(!message.contains(fixture));
+            }
+        },
+    );
+}
+
+fn gh_output(code: u8, stdout: &str, stderr: &str) -> std::process::Output {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    #[cfg(unix)]
+    let status = ExitStatus::from_raw(i32::from(code) << 8);
+    #[cfg(windows)]
+    let status = ExitStatus::from_raw(u32::from(code));
+    std::process::Output {
+        status,
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: stderr.as_bytes().to_vec(),
+    }
+}
+
+#[test]
 fn env_var_overrides_toml_base_url() {
     let _guard = super::test_env::write();
     temp_env::with_var("LLM_BASE_URL", Some("https://custom.example.com"), || {
