@@ -133,3 +133,67 @@ pub fn merge_usage(results: &[ChunkResult]) -> Option<ReviewUsage> {
     }
     Some(total)
 }
+
+/// Share of the output budget above which a complete answer is reported as
+/// close to being cut off.
+const OUTPUT_BUDGET_WARNING_PERCENT: u64 = 90;
+
+/// A warning when a complete answer used most of its output budget.
+///
+/// Reasoning models spend part of `max_tokens` on hidden reasoning, so a
+/// small diff can come close to the limit; a larger one is then cut off and
+/// retried once with twice the budget before the review fails.
+#[must_use]
+pub fn output_budget_warning(usage: &ReviewUsage, max_output_tokens: u32) -> Option<String> {
+    if max_output_tokens == 0
+        || u64::from(usage.completion_tokens) * 100
+            < u64::from(max_output_tokens) * OUTPUT_BUDGET_WARNING_PERCENT
+    {
+        return None;
+    }
+    let reasoning = if usage.reasoning_tokens > 0 {
+        format!(", {} of them hidden reasoning", usage.reasoning_tokens)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "the model used {} of its {max_output_tokens} output tokens{reasoning}; larger chunks \
+         may be cut off. Raise `provider.max_output_tokens` (reasoning models usually need \
+         16000 or more) or lower `review.chunk_bytes`.",
+        usage.completion_tokens
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ReviewUsage, output_budget_warning};
+
+    fn usage(completion_tokens: u32, reasoning_tokens: u32) -> ReviewUsage {
+        ReviewUsage {
+            prompt_tokens: 3000,
+            completion_tokens,
+            total_tokens: 3000 + completion_tokens,
+            cached_tokens: 0,
+            reasoning_tokens,
+            cost: None,
+        }
+    }
+
+    #[test]
+    fn warns_only_near_the_output_budget() {
+        assert_eq!(output_budget_warning(&usage(7199, 6000), 8000), None);
+        let warning = output_budget_warning(&usage(7867, 6021), 8000).unwrap();
+        assert!(
+            warning.contains("7867 of its 8000 output tokens"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("6021 of them hidden reasoning"),
+            "{warning}"
+        );
+        assert!(warning.contains("provider.max_output_tokens"), "{warning}");
+        let plain = output_budget_warning(&usage(7900, 0), 8000).unwrap();
+        assert!(!plain.contains("reasoning,"), "{plain}");
+        assert_eq!(output_budget_warning(&usage(10, 0), 0), None);
+    }
+}

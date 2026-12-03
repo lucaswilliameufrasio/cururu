@@ -7,6 +7,7 @@ pub mod auto_context;
 pub mod config;
 pub mod openai;
 pub mod provider;
+pub mod provider_error;
 pub mod review_context;
 pub mod review_policy;
 pub mod review_preferences;

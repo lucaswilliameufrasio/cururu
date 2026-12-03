@@ -387,7 +387,12 @@ per call; the default is `8000`. A review that ends with finish reason `length`
 or an unparseable response usually needs a higher value, typically for large PRs
 or many findings. Lower it (for example `4000`) to cap cost on repositories with
 small PRs. You only pay for tokens the model actually generates, so a higher
-limit raises the worst case, not every review.
+limit raises the worst case, not every review; some providers (OpenRouter)
+still need enough credit for the whole limit before the call, or they answer
+HTTP 402. Reasoning models (Gemini, Kimi, GLM and others) spend part of the
+limit on hidden reasoning: when a complete answer uses 90% or more of the
+limit, the log warns with the reasoning share, and such models usually need
+`16000` or more.
 `cururu setup limits` samples recent PRs and the token usage Cururu recorded on
 their checks, and suggests higher limits when they would help. A chunk whose
 response stops at the limit is requested once more with twice the limit (at
@@ -793,8 +798,11 @@ check_run_names = ["clippy", "rust-clippy"]
 ```
 
 `check_run_names` is optional; when empty, annotations from all non-successful
-check runs on the head commit are used. This requires the workflow token to
-have `checks: read` permission:
+check runs on the head commit are used, except Cururu's own `Cururu review` and
+`Cururu triage` checks (another PR on the same commit updates them during a
+review). Notice-level annotations, such as a workflow's `::notice::` lines,
+become low findings on changed files but do not mark the check runs as failed.
+This requires the workflow token to have `checks: read` permission:
 
 ```yaml
 permissions:

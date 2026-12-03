@@ -118,6 +118,12 @@ impl OpenAiCompatibleAgent {
         let mut review = parse_review_json(choice.message.content.trim(), finish_reason)?;
         review.model.clone_from(&self.settings.model);
         let usage = response.extract_metadata().usage;
+        if let Some(message) = usage
+            .as_ref()
+            .and_then(|usage| crate::provider::output_budget_warning(usage, max_output_tokens))
+        {
+            warn!(model = %self.settings.model, "{message}");
+        }
         Ok(ChunkResult { review, usage })
     }
 
@@ -167,11 +173,15 @@ impl OpenAiCompatibleAgent {
             ))
             .into());
         }
-        anyhow::ensure!(
-            status.is_success(),
-            "LLM API rejected request (HTTP {})",
-            status.as_u16()
-        );
+        if !status.is_success() {
+            return Err(crate::provider_error::rejected_request_error(
+                "LLM API rejected request",
+                &self.settings.model,
+                request.max_tokens,
+                response,
+            )
+            .await);
+        }
         let response = bounded_review_response(response).await.map_err(|error| {
             // An oversized response is deterministic; a truncated or
             // unreadable body is usually a provider hiccup.
@@ -579,6 +589,32 @@ mod tests {
         let error = agent.review_chunk(&chunk).await.unwrap_err().to_string();
         assert!(error.contains("exceeds size limit"));
         assert!(!error.contains("private"));
+    }
+
+    #[tokio::test]
+    async fn credit_rejection_is_explained_once_without_retry() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(402).set_body_json(serde_json::json!({
+                "error": {"message": "Insufficient credits", "code": 402}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let agent = OpenAiCompatibleAgent::new(settings(server.uri()), String::new()).unwrap();
+        let chunk = DiffChunk {
+            index: 0,
+            files: vec!["a".into()],
+            text: "diff".into(),
+        };
+        let error = agent.review_chunk(&chunk).await.unwrap_err().to_string();
+        assert!(
+            error.starts_with("LLM API rejected request (HTTP 402): "),
+            "{error}"
+        );
+        assert!(error.contains("no credit"), "{error}");
+        assert!(error.contains("Insufficient credits"), "{error}");
     }
 
     #[tokio::test]

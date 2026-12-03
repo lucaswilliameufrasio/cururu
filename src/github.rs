@@ -214,6 +214,14 @@ struct CheckRun {
     conclusion: Option<String>,
 }
 
+/// Cururu's own checks carry its review and triage, not analyzer evidence.
+/// Another PR on the same commit updates them while this review waits for the
+/// model, so reading them would fail the review as "evidence changed".
+fn is_cururu_check(name: &str) -> bool {
+    name == crate::hosted_publication::CHECK_RUN_NAME
+        || name == crate::auto_approval::TRIAGE_CHECK_NAME
+}
+
 impl GitHubClient {
     pub fn from_scm_config(config: &ScmConfig) -> anyhow::Result<Self> {
         anyhow::ensure!(
@@ -869,7 +877,7 @@ impl GitHubClient {
             if !names.is_empty() && !names.iter().any(|n| n == &run.name) {
                 continue;
             }
-            if run.conclusion.as_deref() == Some("success") {
+            if run.conclusion.as_deref() == Some("success") || is_cururu_check(&run.name) {
                 continue;
             }
             let mut complete = false;
@@ -2878,6 +2886,45 @@ mod tests {
                 .len(),
             101
         );
+    }
+
+    #[tokio::test]
+    async fn cururu_own_checks_are_not_read_as_analyzer_evidence() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/commits/head/check-runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "check_runs": [
+                    {"id": 1, "name": crate::hosted_publication::CHECK_RUN_NAME, "conclusion": "failure"},
+                    {"id": 2, "name": crate::auto_approval::TRIAGE_CHECK_NAME, "conclusion": "neutral"},
+                    {"id": 3, "name": "clippy", "conclusion": "failure"}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/check-runs/3/annotations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"path": "a", "start_line": 1, "annotation_level": "warning", "message": "lint"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Reading either Cururu check would hit an unmocked path and fail.
+        let client = GitHubClient::new(&GitHubConfig {
+            token: "fixture".into(),
+            repository: "owner/repo".into(),
+            owner: "owner".into(),
+            repo: "repo".into(),
+            pr_number: 1,
+            api_url: server.uri(),
+            server_url: "https://example.invalid".into(),
+        })
+        .unwrap();
+        let annotations = client.list_check_annotations("head", &[]).await.unwrap();
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].message, "lint");
     }
 
     #[tokio::test]
