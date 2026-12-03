@@ -6,6 +6,13 @@ All notable changes to this project will be documented in this file.
 
 ### Upgrade notes
 
+- New opt-in `[review.model_routing]` picks the review model per PR from
+  `allowed_models` and ordered rules (`all_paths`, `max_changed_files`,
+  `max_changed_lines`), for advisory reviews only. Without the section nothing
+  changes. With it, `LLM_MODEL` / `llm_model` must be one of `allowed_models`,
+  and summaries record the model in their hidden state, so the first review
+  after enabling it is complete. See "Model routing" in the README.
+
 - The notification examples in docs/auto-approval.md now trigger on
   `auto_approval_verdict == 'needs_human'`. In observe mode `auto_approval` is
   `needs_human` on every PR, so a job copied from the 6.5.0 docs (which tested

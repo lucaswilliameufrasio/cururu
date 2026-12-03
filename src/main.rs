@@ -20,6 +20,7 @@ mod incremental;
 mod local_git;
 mod mcp;
 mod mcp_install;
+mod model_routing;
 mod output;
 mod prior_feedback;
 mod provider;
@@ -898,7 +899,9 @@ async fn main() -> anyhow::Result<()> {
             }
             if config.review.policy.incremental.skips_reviewed_head() {
                 let head_sha = source_control.fetch_head_sha().await?;
-                if source_control.has_summary_for_revision(&head_sha).await? {
+                if review::head_already_reviewed(&config, source_control.as_ref(), &head_sha)
+                    .await?
+                {
                     println!("Cururu: review already exists for the current revision");
                     return Ok(());
                 }

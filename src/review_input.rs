@@ -38,6 +38,10 @@ pub struct PreparedReview {
     pub chunks: Vec<DiffChunk>,
     #[serde(skip)]
     pub policy: crate::config::ReviewPolicy,
+    /// Every changed file of the whole diff, before `review.ignore`, for
+    /// `[review.model_routing]`.
+    #[serde(skip)]
+    pub routing_input: crate::model_routing::RoutingInput,
 }
 
 #[derive(Deserialize)]
@@ -510,6 +514,7 @@ pub fn prepare(
         headers == parsed.len() && (raw.is_empty() || headers > 0),
         "diff contains unsupported or malformed file headers"
     );
+    let routing_input = crate::model_routing::RoutingInput::from_files(&parsed);
     let ignored_paths: Vec<String> = parsed
         .iter()
         .filter(|file| config.review.ignore.is_match(&file.path))
@@ -587,6 +592,7 @@ pub fn prepare(
         files,
         chunks,
         policy: config.review.policy.clone(),
+        routing_input,
     })
 }
 

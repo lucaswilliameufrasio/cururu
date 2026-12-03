@@ -348,6 +348,7 @@ mod tests {
                     text: patch.into(),
                 }],
                 policy: config.review.policy.clone(),
+                routing_input: crate::model_routing::RoutingInput::default(),
             };
             let validate_args = json!({"snapshot_sha256":"snapshot","review":review});
             assert_eq!(validate(Some(&validate_args), &prepared)["isError"], true);

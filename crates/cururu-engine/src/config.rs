@@ -68,6 +68,27 @@ pub struct ReviewToml {
     pub prior_feedback_summary_bytes: Option<usize>,
     pub max_reviews_per_pr: Option<usize>,
     pub profile: Option<String>,
+    pub model_routing: Option<ModelRoutingToml>,
+}
+
+/// `[review.model_routing]`: opt-in model selection per PR.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRoutingToml {
+    pub allowed_models: Vec<String>,
+    pub rules: Option<Vec<ModelRuleToml>>,
+}
+
+/// One `[[review.model_routing.rules]]` entry; the first whose conditions
+/// all hold picks the model.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRuleToml {
+    pub id: String,
+    pub model: String,
+    pub all_paths: Vec<String>,
+    pub max_changed_files: Option<usize>,
+    pub max_changed_lines: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
