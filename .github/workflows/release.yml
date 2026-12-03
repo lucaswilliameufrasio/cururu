@@ -81,7 +81,7 @@ jobs:
           submodules: recursive
       - name: Download and verify cargo-dist
         env:
-          CARGO_DIST_VERSION: v0.32.0
+          CARGO_DIST_VERSION: v0.34.0
           CARGO_DIST_ASSET: cargo-dist-x86_64-unknown-linux-gnu.tar.xz
         run: |
           archive="$RUNNER_TEMP/$CARGO_DIST_ASSET"
@@ -158,7 +158,7 @@ jobs:
       - name: Download and verify cargo-dist for Unix
         if: runner.os != 'Windows'
         env:
-          CARGO_DIST_VERSION: v0.32.0
+          CARGO_DIST_VERSION: v0.34.0
           CARGO_DIST_HOST: ${{ matrix.host }}
         shell: bash
         run: |
@@ -177,7 +177,7 @@ jobs:
       - name: Download and verify cargo-dist for Windows
         if: runner.os == 'Windows'
         env:
-          CARGO_DIST_VERSION: v0.32.0
+          CARGO_DIST_VERSION: v0.34.0
           CARGO_DIST_HOST: ${{ matrix.host }}
         shell: pwsh
         run: |
