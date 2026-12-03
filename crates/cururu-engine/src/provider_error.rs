@@ -104,7 +104,7 @@ fn provider_detail(body: &[u8]) -> Option<String> {
     let cleaned = text
         .split_whitespace()
         .map(|word| {
-            if word.contains("://") || word.starts_with("www.") {
+            if looks_like_url(word) {
                 "[url]"
             } else if looks_like_credential(word) {
                 "[redacted]"
@@ -127,6 +127,25 @@ fn provider_detail(body: &[u8]) -> Option<String> {
         return Some(format!("{cut}…"));
     }
     Some(cleaned)
+}
+
+/// A URL with a scheme, or a host name such as `llm.internal.example` or
+/// `internal.example/acme/repo` (dot-separated labels ending in a label of
+/// letters, so a model id like `gpt-6.1` is kept).
+fn looks_like_url(word: &str) -> bool {
+    if word.contains("://") {
+        return true;
+    }
+    let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+    let host = word.split(['/', ':', '?', '#']).next().unwrap_or_default();
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        && labels
+            .last()
+            .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
 fn looks_like_credential(word: &str) -> bool {
@@ -181,6 +200,15 @@ mod tests {
         assert!(!message.contains("internal.example"), "{message}");
         assert!(!message.contains("private-repo"), "{message}");
         assert!(message.contains("Upstream [url] refused"), "{message}");
+        let body = br#"{"error":{"message":"Proxy llm.internal.example/v1 for internal.example/acme/repo rejected openai/gpt-6.1-terra (gpt-6.1, retry in 2.5s)."}}"#;
+        let message = rejected_request_message("p", 403, "m", 1, body);
+        assert!(!message.contains("internal.example"), "{message}");
+        assert!(!message.contains("acme"), "{message}");
+        assert!(message.contains("openai/gpt-6.1-terra"), "{message}");
+        assert!(
+            message.contains("gpt-6.1,") && message.contains("2.5s"),
+            "{message}"
+        );
     }
 
     #[test]
