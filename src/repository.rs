@@ -2,7 +2,8 @@ use anyhow::Context;
 use std::{
     io,
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 use url::Url;
 
@@ -94,8 +95,34 @@ pub fn change_request_number_from_host_cli(provider: &str) -> Option<u64> {
     parse_change_request_number(&text)
 }
 
+/// How long a `gh` call may take before it is stopped.
+const GITHUB_CLI_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Runs `gh` with the given arguments, stopping it after
+/// [`GITHUB_CLI_TIMEOUT`] so a stuck CLI cannot hang Cururu.
 pub fn run_github_cli(args: &[&str]) -> io::Result<Output> {
-    Command::new("gh").args(args).output()
+    run_with_timeout(Command::new("gh").args(args), GITHUB_CLI_TIMEOUT)
+}
+
+fn run_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + timeout;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("did not finish within {} s", timeout.as_secs()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output()
 }
 
 pub fn github_token_from_host_cli(
@@ -104,6 +131,11 @@ pub fn github_token_from_host_cli(
     let output = match run(&["auth", "token"]) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             anyhow::bail!("GitHub CLI not found; install gh and run `gh auth login`");
+        }
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            anyhow::bail!(
+                "`gh auth token` {error}; check `gh auth status`, or set CURURU_SCM_TOKEN"
+            );
         }
         result => result.context("could not run `gh auth token`")?,
     };
@@ -219,6 +251,21 @@ pub fn validate_github_adapter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_command_is_stopped_at_the_timeout() {
+        let started = std::time::Instant::now();
+        let error = run_with_timeout(Command::new("sleep").arg("5"), Duration::from_millis(100))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let output =
+            run_with_timeout(Command::new("printf").arg("ok"), Duration::from_secs(5)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"ok");
+    }
 
     #[test]
     fn parses_https_ssh_and_bare_repository_identities() {

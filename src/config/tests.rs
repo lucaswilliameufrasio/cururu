@@ -728,6 +728,14 @@ fn read_only_pr_explains_gh_failures_without_exposing_output() {
                 AppConfig::from_read_only_pr_env_with(|_| Err(std::io::ErrorKind::NotFound.into()))
                     .unwrap_err();
             assert!(missing.to_string().contains("GitHub CLI not found"));
+            let stuck = AppConfig::from_read_only_pr_env_with(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "did not finish within 15 s",
+                ))
+            })
+            .unwrap_err();
+            assert!(stuck.to_string().contains("did not finish"), "{stuck}");
 
             let fixture = "simulated-sensitive-output";
             for (code, stderr, expected) in [
@@ -753,6 +761,37 @@ fn read_only_pr_explains_gh_failures_without_exposing_output() {
             }
         },
     );
+}
+
+#[test]
+fn read_only_pr_never_sends_the_github_com_token_to_another_host() {
+    let _guard = super::test_env::write();
+    for (name, value) in [
+        ("CURURU_SCM_API_URL", "https://ghe.example.test/api/v3"),
+        ("GITHUB_API_URL", "https://ghe.example.test/api/v3"),
+    ] {
+        temp_env::with_vars(
+            [
+                ("CURURU_SCM_PROVIDER", Some("github")),
+                ("CURURU_REPOSITORY", Some("owner/repo")),
+                ("CURURU_CHANGE_REQUEST_NUMBER", Some("42")),
+                ("CURURU_SCM_TOKEN", None),
+                ("GITHUB_TOKEN", None),
+                ("CURURU_SCM_API_URL", None),
+                ("GITHUB_API_URL", None),
+                (name, Some(value)),
+            ],
+            || {
+                let error = AppConfig::from_read_only_pr_env_with(|_| {
+                    panic!("gh must not be asked for a token for another host")
+                })
+                .unwrap_err();
+                let message = error.to_string();
+                assert!(message.contains("only applies to github.com"), "{message}");
+                assert!(message.contains("set CURURU_SCM_TOKEN"), "{message}");
+            },
+        );
+    }
 }
 
 fn gh_output(code: u8, stdout: &str, stderr: &str) -> std::process::Output {

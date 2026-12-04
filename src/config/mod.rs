@@ -417,6 +417,14 @@ impl AppConfig {
                 .provider
                 .eq_ignore_ascii_case("github")
         {
+            // gh without arguments returns the github.com token: never send
+            // it to another host (GitHub Enterprise or a configured API URL).
+            anyhow::ensure!(
+                config.source_control.api_url.trim_end_matches('/') == "https://api.github.com",
+                "set CURURU_SCM_TOKEN (or GITHUB_TOKEN): the GitHub CLI fallback only applies to \
+                 github.com, and this repository uses {}",
+                config.source_control.api_url
+            );
             config.source_control.token = crate::repository::github_token_from_host_cli(run)?;
         }
         config.require_scm_token()?;
