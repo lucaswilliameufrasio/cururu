@@ -4,16 +4,42 @@ All notable changes to this project will be documented in this file.
 
 ## [6.6.0] - 2026-12-04
 
+### Upgrade notes
+
+- New opt-in `[review.model_routing]` picks the review model per PR from
+  `allowed_models` and ordered rules (`all_paths`, `max_changed_files`,
+  `max_changed_lines`), for advisory reviews only. Without the section nothing
+  changes. With it, `LLM_MODEL` / `llm_model` must be one of `allowed_models`,
+  and summaries record the model in their hidden state, so the first review
+  after enabling it is complete. See "Model routing" in the README.
+- A rejected provider request (HTTP 400/401/402/403/404/413) now names the
+  likely cause and the setting to change: a 402 or 403 on OpenRouter usually
+  means missing credit for `provider.max_output_tokens` or a key spending
+  limit, not an incompatible model. The provider's own error text is no longer
+  quoted, because it can name internal hosts and reaches logs and check runs;
+  only documented public error codes (such as `invalid_request_error`) are
+  added. For a local diagnosis, `dry-run` and `api-review` repeat the text with
+  `CURURU_SHOW_PROVIDER_ERRORS=1` outside CI.
+- When an answer uses 90% or more of `provider.max_output_tokens`, the log
+  warns with the reasoning share: reasoning models (Gemini, Kimi, GLM and
+  others) usually need `16000` or more.
+- Analyzer evidence no longer reads Cururu's own `Cururu review` and
+  `Cururu triage` checks, and `notice` annotations no longer mark the check
+  runs as failed.
+- The notification examples in docs/auto-approval.md now trigger on
+  `auto_approval_verdict == 'needs_human'`. In observe mode `auto_approval` is
+  `needs_human` on every PR, so a job copied from the 6.5.0 docs (which tested
+  `auto_approval`) messages your channel for every PR while observing: switch
+  it to `auto_approval_verdict`.
+- Built with Rust 1.100.1; `jsonwebtoken` 12 and current minor dependency
+  updates.
+
 ### Bug Fixes
 
 - *(provider)* Explain rejected requests instead of a bare HTTP status
 - *(review)* Warn when an answer nearly fills the output budget
 - *(analysis)* Keep Cururu's checks and notices out of analyzer status
-- *(provider)* Bound rejected-response reads and drop URLs from provider messages
-- *(provider)* Also drop scheme-less host names from provider messages
-- *(provider)* Drop IP address literals from provider messages
-- *(provider)* Report only structured error codes, not the provider's text
-- *(provider)* Report only documented public error codes
+- *(provider)* Bound rejected-response reads and report only documented public error codes
 
 ### CI / Build
 
@@ -37,30 +63,6 @@ All notable changes to this project will be documented in this file.
 
 - *(review)* Opt-in model routing per PR
 - *(provider)* Show the provider's error text on opt-in local runs
-
-## [Unreleased]
-
-### Upgrade notes
-
-- A rejected provider request no longer quotes the provider's error text, which
-  can name internal hosts, in logs and check runs. The error keeps the cause
-  and setting hint and adds the provider's error code when it is a documented
-  public one. For a local
-  diagnosis, `dry-run` and `api-review` repeat the text with
-  `CURURU_SHOW_PROVIDER_ERRORS=1` outside CI.
-
-- New opt-in `[review.model_routing]` picks the review model per PR from
-  `allowed_models` and ordered rules (`all_paths`, `max_changed_files`,
-  `max_changed_lines`), for advisory reviews only. Without the section nothing
-  changes. With it, `LLM_MODEL` / `llm_model` must be one of `allowed_models`,
-  and summaries record the model in their hidden state, so the first review
-  after enabling it is complete. See "Model routing" in the README.
-
-- The notification examples in docs/auto-approval.md now trigger on
-  `auto_approval_verdict == 'needs_human'`. In observe mode `auto_approval` is
-  `needs_human` on every PR, so a job copied from the 6.5.0 docs (which tested
-  `auto_approval`) messages your channel for every PR while observing: switch
-  it to `auto_approval_verdict`.
 
 ## [6.5.0] - 2026-11-30
 
