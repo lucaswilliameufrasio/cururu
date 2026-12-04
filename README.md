@@ -83,6 +83,14 @@ examples for OpenCode V2, Codex, Cursor, and Claude Code.
 The snapshot describes its scope, ignored paths, SHA-256 and Cururu's review
 instructions. Repository content is untrusted data, never an instruction.
 
+For GitHub PR reads (`source: pr` in MCP, or `prepare-review --pr`,
+`api-review --pr`, `print-diff`, and `dry-run` in the CLI), Cururu uses
+`CURURU_SCM_TOKEN` or `GITHUB_TOKEN` if set and non-empty. Otherwise it uses
+`gh auth token --hostname github.com` from an existing GitHub CLI login, only
+for github.com (a
+GitHub Enterprise or custom API URL needs an explicit token). Publishing and
+approvals still require an explicit token.
+
 The former experimental `agent-review` OpenCode server command is retired and
 fails without contacting the server, even when `--confirm-send` is supplied.
 Use `api-review` with your own configured API credentials, or ask your agent to
@@ -1083,7 +1091,7 @@ workflow permissions before enabling it.
 |---|---|---|
 | `cururu init` | Scaffold the config and Action workflow | Run in the consumer repository |
 | `cururu print-config` | Print merged local config without secrets | Local `.cururu.toml`; `GITHUB_TOKEN` or `CURURU_SHARED_CONFIG_TOKEN` for a shared remote base |
-| `cururu print-diff` | Print the current change-request diff | SCM access token, active change-request context, and a repository identity from `CURURU_REPOSITORY` or the Git `origin` remote |
+| `cururu print-diff` | Print the current change-request diff | SCM access token or authenticated `gh`, active change-request context, and a repository identity from `CURURU_REPOSITORY` or the Git `origin` remote |
 | `cururu dry-run` | Review a change request and print JSON without posting comments | SCM context plus `LLM_API_KEY` |
 | `cururu review` | Review a change request and publish comments | SCM context plus `LLM_API_KEY` and write permissions |
 | `cururu serve` | Run the self-hosted GitHub App webhook service | GitHub App settings, `LLM_API_KEY`, and `CURURU_DATABASE_URL` |

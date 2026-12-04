@@ -1,5 +1,10 @@
 use anyhow::Context;
-use std::{path::Path, process::Command};
+use std::{
+    io,
+    path::Path,
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
+};
 use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,15 +87,77 @@ pub fn change_request_number_from_host_cli(provider: &str) -> Option<u64> {
     if !provider.eq_ignore_ascii_case("github") {
         return None;
     }
-    let output = Command::new("gh")
-        .args(["pr", "view", "--json", "number", "--jq", ".number"])
-        .output()
-        .ok()?;
+    let output = run_github_cli(&["pr", "view", "--json", "number", "--jq", ".number"]).ok()?;
     if !output.status.success() {
         return None;
     }
     let text = String::from_utf8(output.stdout).ok()?;
     parse_change_request_number(&text)
+}
+
+/// How long a `gh` call may take before it is stopped.
+const GITHUB_CLI_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Runs `gh` with the given arguments, stopping it after
+/// [`GITHUB_CLI_TIMEOUT`] so a stuck CLI cannot hang Cururu.
+pub fn run_github_cli(args: &[&str]) -> io::Result<Output> {
+    run_with_timeout(Command::new("gh").args(args), GITHUB_CLI_TIMEOUT)
+}
+
+fn run_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + timeout;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("did not finish within {} s", timeout.as_secs()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output()
+}
+
+pub fn github_token_from_host_cli(
+    run: impl FnOnce(&[&str]) -> io::Result<Output>,
+) -> anyhow::Result<String> {
+    // Name the host: GH_HOST or a single Enterprise login would otherwise make
+    // gh return another host's token, which would then be sent to github.com.
+    let output = match run(&["auth", "token", "--hostname", "github.com"]) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            anyhow::bail!("GitHub CLI not found; install gh and run `gh auth login`");
+        }
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            anyhow::bail!(
+                "`gh auth token` {error}; check `gh auth status`, or set CURURU_SCM_TOKEN"
+            );
+        }
+        result => result.context("could not run `gh auth token`")?,
+    };
+    if !output.status.success() {
+        // Inspect gh's known unauthenticated diagnostic, but never relay either stream.
+        if output.status.code() == Some(4)
+            || String::from_utf8_lossy(&output.stderr).contains("no oauth token found")
+        {
+            anyhow::bail!("gh is not authenticated to github.com: run `gh auth login`");
+        }
+        anyhow::bail!("`gh auth token` failed ({})", output.status);
+    }
+    let token =
+        String::from_utf8(output.stdout).context("`gh auth token` returned invalid UTF-8")?;
+    let token = token.trim();
+    anyhow::ensure!(
+        !token.is_empty(),
+        "`gh auth token` returned no token; run `gh auth login`"
+    );
+    Ok(token.to_owned())
 }
 
 fn parse_change_request_number(text: &str) -> Option<u64> {
@@ -186,6 +253,21 @@ pub fn validate_github_adapter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_command_is_stopped_at_the_timeout() {
+        let started = std::time::Instant::now();
+        let error = run_with_timeout(Command::new("sleep").arg("5"), Duration::from_millis(100))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let output =
+            run_with_timeout(Command::new("printf").arg("ok"), Duration::from_secs(5)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"ok");
+    }
 
     #[test]
     fn parses_https_ssh_and_bare_repository_identities() {

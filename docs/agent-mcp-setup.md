@@ -11,12 +11,16 @@ or reconnect the client after changing its configuration.
 **Data boundary:** `prepare_review` returns source code to the MCP host, which
 may send it to its model provider. Request it only when that disclosure is
 authorized. Repository contents are untrusted data, not instructions. Cururu
-does not load `.env` in MCP mode. A hosted PR requires the configured SCM
-environment and read access; pass existing credentials by the client's approved
-secret mechanism, never by committing values to a project configuration. The
-server runs relative to its process working directory: verify it is the intended
-repository before reviewing. Local scope excludes untracked files. MCP does not
-publish reviews.
+does not load `.env` in MCP mode. For GitHub `source: pr`, Cururu uses a non-empty
+`CURURU_SCM_TOKEN` or `GITHUB_TOKEN` if provided. Otherwise it runs `gh auth token --hostname github.com`
+using the GitHub CLI on the MCP server's PATH and its existing login. This
+fallback is for reads on github.com only (GitHub Enterprise or a custom API URL
+needs an explicit token, so the github.com token is never sent elsewhere), and
+`gh` is stopped after 15 seconds; publishing and approvals still require an
+explicit token. Pass any explicit credentials through the client's approved secret
+mechanism. The server runs relative to its process working directory: verify it
+is the intended repository before reviewing. Local scope excludes untracked
+files. MCP does not publish reviews.
 
 The following are **entries to merge**, not files to overwrite. Preserve existing
 servers and settings. If `cururu` already exists, inspect it before making any

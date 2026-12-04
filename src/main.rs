@@ -818,7 +818,11 @@ async fn main() -> anyhow::Result<()> {
     {
         return Ok(());
     }
-    let mut config = AppConfig::from_env().context("failed to load configuration")?;
+    let mut config = match cli.command {
+        Command::PrintDiff | Command::DryRun => AppConfig::from_read_only_pr_env(),
+        _ => AppConfig::from_env(),
+    }
+    .context("failed to load configuration")?;
     if matches!(cli.command, Command::Review | Command::DryRun) {
         config.require_llm_api_key()?;
     }
@@ -1242,7 +1246,7 @@ async fn prepare_api_review(
 ) -> anyhow::Result<(AppConfig, review_input::PreparedReview)> {
     match target {
         ReviewTarget::Pr => {
-            let mut config = AppConfig::from_env()?;
+            let mut config = AppConfig::from_read_only_pr_env()?;
             let scm = github::GitHubClient::from_scm_config(&config.source_control)?;
             merge_repository_config(&mut config, &scm).await?;
             let prepared = review_input::prepare_agent_pr(&config, &scm).await?;
