@@ -114,7 +114,7 @@ outputs:
 
 runs:
   using: "docker"
-  image: docker://ghcr.io/lucaswilliameufrasio/cururu@sha256:e0f45e758abc5597138031896c29f16a41a9322e1448cc01cde668454a989674
+  image: docker://ghcr.io/lucaswilliameufrasio/cururu:v6.6.0
   args:
     - ${{ inputs.mode == 'publish' && 'publish-approved-review' || inputs.mode == 'codebase' && 'review-codebase' || 'review' }}
   env:

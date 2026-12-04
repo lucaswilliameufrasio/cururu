@@ -2,6 +2,42 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.6.0] - 2026-12-04
+
+### Bug Fixes
+
+- *(provider)* Explain rejected requests instead of a bare HTTP status
+- *(review)* Warn when an answer nearly fills the output budget
+- *(analysis)* Keep Cururu's checks and notices out of analyzer status
+- *(provider)* Bound rejected-response reads and drop URLs from provider messages
+- *(provider)* Also drop scheme-less host names from provider messages
+- *(provider)* Drop IP address literals from provider messages
+- *(provider)* Report only structured error codes, not the provider's text
+- *(provider)* Report only documented public error codes
+
+### CI / Build
+
+- Update setup-node, install-action and rust-toolchain pins
+- *(dependabot)* Also update Cargo and docs-site dependencies
+
+### Chores
+
+- Pin v6.5.0 OCI digest
+- *(workflows)* Adopt Cururu v6.5.0
+- *(toolchain)* Move to Rust 1.100.1
+- *(docs-site)* Update Astro to 7.4.14, pnpm to 12.25.1 and Node to 26.14.0
+
+### Documentation
+
+- *(auto-approval)* Notify on the verdict so observe mode does not flag every PR
+- *(review)* Say that the review cap skips a push when GitHub fails
+- *(review)* Only collaborators with write access can force a review
+
+### Features
+
+- *(review)* Opt-in model routing per PR
+- *(provider)* Show the provider's error text on opt-in local runs
+
 ## [Unreleased]
 
 ### Upgrade notes
