@@ -23,6 +23,13 @@ All notable changes to this project will be documented in this file.
 - When an answer uses 90% or more of `provider.max_output_tokens`, the log
   warns with the reasoning share: reasoning models (Gemini, Kimi, GLM and
   others) usually need `16000` or more.
+- MCP `source: pr` and the read-only CLI commands (`prepare-review --pr`,
+  `api-review --pr`, `print-diff`, `dry-run`) now work with an existing
+  GitHub CLI login: without `CURURU_SCM_TOKEN` or `GITHUB_TOKEN`, Cururu runs
+  `gh auth token --hostname github.com`. Only for github.com (GitHub
+  Enterprise or a custom API URL still needs an explicit token) and only for
+  reading; publishing, approvals and auto-approval still require an explicit
+  token. A `gh` call is stopped after 15 seconds.
 - Analyzer evidence no longer reads Cururu's own `Cururu review` and
   `Cururu triage` checks, and `notice` annotations no longer mark the check
   runs as failed.
@@ -40,6 +47,7 @@ All notable changes to this project will be documented in this file.
 - *(review)* Warn when an answer nearly fills the output budget
 - *(analysis)* Keep Cururu's checks and notices out of analyzer status
 - *(provider)* Bound rejected-response reads and report only documented public error codes
+- *(auth)* Use the gh token only for github.com, name the host and time out gh
 
 ### CI / Build
 
@@ -63,6 +71,7 @@ All notable changes to this project will be documented in this file.
 
 - *(review)* Opt-in model routing per PR
 - *(provider)* Show the provider's error text on opt-in local runs
+- *(auth)* Use GitHub CLI credentials for read-only PR reviews
 
 ## [6.5.0] - 2026-11-30
 
