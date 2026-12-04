@@ -2,16 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [6.6.0] - 2026-12-04
 
 ### Upgrade notes
-
-- A rejected provider request no longer quotes the provider's error text, which
-  can name internal hosts, in logs and check runs. The error keeps the cause
-  and setting hint and adds the provider's error code when it is a documented
-  public one. For a local
-  diagnosis, `dry-run` and `api-review` repeat the text with
-  `CURURU_SHOW_PROVIDER_ERRORS=1` outside CI.
 
 - New opt-in `[review.model_routing]` picks the review model per PR from
   `allowed_models` and ordered rules (`all_paths`, `max_changed_files`,
@@ -19,12 +12,66 @@ All notable changes to this project will be documented in this file.
   changes. With it, `LLM_MODEL` / `llm_model` must be one of `allowed_models`,
   and summaries record the model in their hidden state, so the first review
   after enabling it is complete. See "Model routing" in the README.
-
+- A rejected provider request (HTTP 400/401/402/403/404/413) now names the
+  likely cause and the setting to change: a 402 or 403 on OpenRouter usually
+  means missing credit for `provider.max_output_tokens` or a key spending
+  limit, not an incompatible model. The provider's own error text is no longer
+  quoted, because it can name internal hosts and reaches logs and check runs;
+  only documented public error codes (such as `invalid_request_error`) are
+  added. For a local diagnosis, `dry-run` and `api-review` repeat the text with
+  `CURURU_SHOW_PROVIDER_ERRORS=1` outside CI.
+- When an answer uses 90% or more of `provider.max_output_tokens`, the log
+  warns with the reasoning share: reasoning models (Gemini, Kimi, GLM and
+  others) usually need `16000` or more.
+- MCP `source: pr` and the read-only CLI commands (`prepare-review --pr`,
+  `api-review --pr`, `print-diff`, `dry-run`) now work with an existing
+  GitHub CLI login: without `CURURU_SCM_TOKEN` or `GITHUB_TOKEN`, Cururu runs
+  `gh auth token --hostname github.com`. Only for github.com (GitHub
+  Enterprise or a custom API URL still needs an explicit token) and only for
+  reading; publishing, approvals and auto-approval still require an explicit
+  token. A `gh` call is stopped after 15 seconds.
+- Analyzer evidence no longer reads Cururu's own `Cururu review` and
+  `Cururu triage` checks, and `notice` annotations no longer mark the check
+  runs as failed.
 - The notification examples in docs/auto-approval.md now trigger on
   `auto_approval_verdict == 'needs_human'`. In observe mode `auto_approval` is
   `needs_human` on every PR, so a job copied from the 6.5.0 docs (which tested
   `auto_approval`) messages your channel for every PR while observing: switch
   it to `auto_approval_verdict`.
+- Built with Rust 1.100.1; `jsonwebtoken` 12 and current minor dependency
+  updates.
+
+### Bug Fixes
+
+- *(provider)* Explain rejected requests instead of a bare HTTP status
+- *(review)* Warn when an answer nearly fills the output budget
+- *(analysis)* Keep Cururu's checks and notices out of analyzer status
+- *(provider)* Bound rejected-response reads and report only documented public error codes
+- *(auth)* Use the gh token only for github.com, name the host and time out gh
+
+### CI / Build
+
+- Update setup-node, install-action and rust-toolchain pins
+- *(dependabot)* Also update Cargo and docs-site dependencies
+
+### Chores
+
+- Pin v6.5.0 OCI digest
+- *(workflows)* Adopt Cururu v6.5.0
+- *(toolchain)* Move to Rust 1.100.1
+- *(docs-site)* Update Astro to 7.4.14, pnpm to 12.25.1 and Node to 26.14.0
+
+### Documentation
+
+- *(auto-approval)* Notify on the verdict so observe mode does not flag every PR
+- *(review)* Say that the review cap skips a push when GitHub fails
+- *(review)* Only collaborators with write access can force a review
+
+### Features
+
+- *(review)* Opt-in model routing per PR
+- *(provider)* Show the provider's error text on opt-in local runs
+- *(auth)* Use GitHub CLI credentials for read-only PR reviews
 
 ## [6.5.0] - 2026-11-30
 
