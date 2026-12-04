@@ -408,6 +408,19 @@ enum SetupTarget {
 #[allow(clippy::too_many_lines)]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if std::env::var("CURURU_SHOW_PROVIDER_ERRORS").is_ok_and(|value| value == "1") {
+        let in_ci = ["CI", "GITHUB_ACTIONS"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+        if provider_text_allowed(&cli.command, in_ci) {
+            cururu_engine::provider_error::show_provider_text(true);
+        } else {
+            eprintln!(
+                "CURURU_SHOW_PROVIDER_ERRORS is ignored: it applies only to local `dry-run` and \
+                 `api-review` runs outside CI, whose errors stay on this terminal."
+            );
+        }
+    }
     if !matches!(
         cli.command,
         Command::Mcp
@@ -1650,9 +1663,33 @@ fn build_inline_drafts(result: &review::ReviewOutput) -> Vec<scm::ReviewCommentD
         .collect()
 }
 
+/// Whether the provider's own error text may be repeated: only for commands
+/// that publish nothing and outside CI, where errors stay on the terminal
+/// instead of reaching public logs or check runs.
+const fn provider_text_allowed(command: &Command, in_ci: bool) -> bool {
+    !in_ci && matches!(command, Command::DryRun | Command::ApiReview { .. })
+}
+
 #[cfg(test)]
 mod cli_tests {
-    use super::{DryRunOutput, initialize_repository_at};
+    use super::{Cli, DryRunOutput, initialize_repository_at, provider_text_allowed};
+    use clap::Parser;
+
+    #[test]
+    fn provider_text_is_only_for_local_runs_that_publish_nothing() {
+        let command = |args: &[&str]| Cli::try_parse_from(args).unwrap().command;
+        let dry_run = command(&["cururu", "dry-run"]);
+        assert!(provider_text_allowed(&dry_run, false));
+        assert!(!provider_text_allowed(&dry_run, true));
+        for args in [
+            ["cururu", "review"].as_slice(),
+            ["cururu", "serve"].as_slice(),
+            ["cururu", "mcp"].as_slice(),
+            ["cururu", "print-diff"].as_slice(),
+        ] {
+            assert!(!provider_text_allowed(&command(args), false), "{args:?}");
+        }
+    }
 
     #[test]
     fn init_creates_starter_files_and_refuses_to_overwrite() {
