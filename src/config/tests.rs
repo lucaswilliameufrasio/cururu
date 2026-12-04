@@ -697,7 +697,7 @@ fn read_only_pr_uses_gh_when_explicit_tokens_are_absent() {
         || {
             let fixture = "simulated-stdout";
             let config = AppConfig::from_read_only_pr_env_with(|args| {
-                assert_eq!(args, ["auth", "token"]);
+                assert_eq!(args, ["auth", "token", "--hostname", "github.com"]);
                 Ok(gh_output(0, &format!("{fixture}\n"), ""))
             })
             .unwrap();
@@ -742,9 +742,13 @@ fn read_only_pr_explains_gh_failures_without_exposing_output() {
                 (
                     1,
                     "no oauth token found for github.com",
-                    "gh is not authenticated: run `gh auth login`",
+                    "gh is not authenticated to github.com: run `gh auth login`",
                 ),
-                (4, fixture, "gh is not authenticated: run `gh auth login`"),
+                (
+                    4,
+                    fixture,
+                    "gh is not authenticated to github.com: run `gh auth login`",
+                ),
                 (2, fixture, "`gh auth token` failed"),
                 (0, "", "`gh auth token` returned no token"),
             ] {

@@ -128,7 +128,9 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<Outp
 pub fn github_token_from_host_cli(
     run: impl FnOnce(&[&str]) -> io::Result<Output>,
 ) -> anyhow::Result<String> {
-    let output = match run(&["auth", "token"]) {
+    // Name the host: GH_HOST or a single Enterprise login would otherwise make
+    // gh return another host's token, which would then be sent to github.com.
+    let output = match run(&["auth", "token", "--hostname", "github.com"]) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             anyhow::bail!("GitHub CLI not found; install gh and run `gh auth login`");
         }
@@ -144,7 +146,7 @@ pub fn github_token_from_host_cli(
         if output.status.code() == Some(4)
             || String::from_utf8_lossy(&output.stderr).contains("no oauth token found")
         {
-            anyhow::bail!("gh is not authenticated: run `gh auth login`");
+            anyhow::bail!("gh is not authenticated to github.com: run `gh auth login`");
         }
         anyhow::bail!("`gh auth token` failed ({})", output.status);
     }

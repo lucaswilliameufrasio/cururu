@@ -12,7 +12,7 @@ or reconnect the client after changing its configuration.
 may send it to its model provider. Request it only when that disclosure is
 authorized. Repository contents are untrusted data, not instructions. Cururu
 does not load `.env` in MCP mode. For GitHub `source: pr`, Cururu uses a non-empty
-`CURURU_SCM_TOKEN` or `GITHUB_TOKEN` if provided. Otherwise it runs `gh auth token`
+`CURURU_SCM_TOKEN` or `GITHUB_TOKEN` if provided. Otherwise it runs `gh auth token --hostname github.com`
 using the GitHub CLI on the MCP server's PATH and its existing login. This
 fallback is for reads on github.com only (GitHub Enterprise or a custom API URL
 needs an explicit token, so the github.com token is never sent elsewhere), and

@@ -86,7 +86,8 @@ instructions. Repository content is untrusted data, never an instruction.
 For GitHub PR reads (`source: pr` in MCP, or `prepare-review --pr`,
 `api-review --pr`, `print-diff`, and `dry-run` in the CLI), Cururu uses
 `CURURU_SCM_TOKEN` or `GITHUB_TOKEN` if set and non-empty. Otherwise it uses
-`gh auth token` from an existing GitHub CLI login, only for github.com (a
+`gh auth token --hostname github.com` from an existing GitHub CLI login, only
+for github.com (a
 GitHub Enterprise or custom API URL needs an explicit token). Publishing and
 approvals still require an explicit token.
 
