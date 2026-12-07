@@ -5,6 +5,7 @@ mod analysis;
 mod anthropic;
 mod app;
 mod auto_approval;
+mod bedrock;
 mod codebase;
 mod codebase_action;
 mod commands;
@@ -1086,17 +1087,13 @@ pub(crate) async fn review_with_api(
         evidence_text.len() <= 768 * 1024,
         "review evidence exceeds byte limit"
     );
-    let agent: Box<dyn cururu_engine::ReviewAgent> = if matches!(
-        config.llm.provider,
-        config::LlmProvider::Anthropic
-    ) {
-        Box::new(anthropic::AnthropicAgent::new(
-            &config.llm,
-            prepared.review_instructions.into(),
-            Some(
-                serde_json::json!({"preferences":prepared.review_preferences, "evidence":evidence}),
-            ),
-        )?)
+    let native = agent::native_agent(
+        &config.llm,
+        || prepared.review_instructions.into(),
+        Some(serde_json::json!({"preferences":prepared.review_preferences, "evidence":evidence})),
+    )?;
+    let agent: Box<dyn cururu_engine::ReviewAgent> = if let Some(native) = native {
+        native
     } else {
         Box::new(
             cururu_engine::OpenAiCompatibleAgent::new(

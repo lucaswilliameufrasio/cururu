@@ -1,5 +1,6 @@
 use crate::config::{LlmConfig, ReviewPolicy, Severity};
 use crate::provider::ProviderUsage;
+use anyhow::Context as _;
 #[cfg(test)]
 use cururu_core::deduplicate_review_findings;
 use cururu_core::{CandidateOptions, collect_review_candidates, sort_review_findings};
@@ -8,11 +9,29 @@ pub use cururu_core::{ReviewFinding, ReviewResult, SuggestedChange};
 pub use cururu_engine::{ChunkResult, InvalidReviewOutput, ReviewAgent};
 use cururu_engine::{OpenAiCompatibleAgent, OpenAiCompatibleSettings};
 
+/// The provider's native (non-OpenAI-compatible) transport, or `None` when
+/// it speaks the OpenAI-compatible API; the prompt is only moved when used.
+pub fn native_agent(
+    config: &LlmConfig,
+    prompt: impl FnOnce() -> String,
+    preferences: Option<serde_json::Value>,
+) -> anyhow::Result<Option<Box<dyn ReviewAgent>>> {
+    Ok(match config.provider {
+        crate::config::LlmProvider::Anthropic => Some(Box::new(
+            crate::anthropic::AnthropicAgent::new(config, prompt(), preferences)?,
+        )),
+        crate::config::LlmProvider::Bedrock => Some(Box::new(crate::bedrock::BedrockAgent::new(
+            config,
+            prompt(),
+            preferences,
+        )?)),
+        _ => None,
+    })
+}
+
 pub fn build_agent(config: &LlmConfig, prompt: String) -> anyhow::Result<Box<dyn ReviewAgent>> {
-    if matches!(config.provider, crate::config::LlmProvider::Anthropic) {
-        return Ok(Box::new(crate::anthropic::AnthropicAgent::new(
-            config, prompt, None,
-        )?));
+    if config.provider.has_native_transport() {
+        return native_agent(config, || prompt, None)?.context("no native transport");
     }
     let settings = OpenAiCompatibleSettings {
         base_url: config.base_url.clone(),
@@ -35,12 +54,8 @@ pub fn build_review_agent(
         text.len() <= 768 * 1024,
         "review evidence exceeds byte limit"
     );
-    if matches!(config.provider, crate::config::LlmProvider::Anthropic) {
-        return Ok(Box::new(crate::anthropic::AnthropicAgent::new(
-            config,
-            prompt,
-            Some(evidence),
-        )?));
+    if config.provider.has_native_transport() {
+        return native_agent(config, || prompt, Some(evidence))?.context("no native transport");
     }
     let settings = OpenAiCompatibleSettings {
         base_url: config.base_url.clone(),
@@ -71,10 +86,18 @@ pub async fn recommend_after_truncation(
     config: &LlmConfig,
     finish_reason: &str,
 ) -> anyhow::Result<(String, Option<ProviderUsage>)> {
-    if matches!(config.provider, crate::config::LlmProvider::Anthropic) {
-        return crate::anthropic::AnthropicAgent::new(config, String::new(), None)?
-            .recommend_after_truncation(finish_reason)
-            .await;
+    match config.provider {
+        crate::config::LlmProvider::Anthropic => {
+            return crate::anthropic::AnthropicAgent::new(config, String::new(), None)?
+                .recommend_after_truncation(finish_reason)
+                .await;
+        }
+        crate::config::LlmProvider::Bedrock => {
+            return crate::bedrock::BedrockAgent::new(config, String::new(), None)?
+                .recommend_after_truncation(finish_reason)
+                .await;
+        }
+        _ => {}
     }
     let settings = OpenAiCompatibleSettings {
         base_url: config.base_url.clone(),

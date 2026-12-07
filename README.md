@@ -97,7 +97,7 @@ Use `api-review` with your own configured API credentials, or ask your agent to
 use Cururu's MCP tools with the agent's own authentication and permissions.
 
 The existing API review pipeline uses `CURURU_PROVIDER` (`openrouter`, `openai`,
-`groq`, `deepseek`, `zai`, or `anthropic`) and `LLM_API_KEY`; `LLM_MODEL` and `LLM_BASE_URL`
+`groq`, `deepseek`, `zai`, `anthropic`, or `bedrock`) and `LLM_API_KEY`; `LLM_MODEL` and `LLM_BASE_URL`
 can override the selected defaults. Treat the key as a secret and configure it
 through your environment or secret manager, not in repository files. An unknown
 provider is rejected instead of silently sending data to a different service.
@@ -117,6 +117,35 @@ Anthropic uses its native Messages API with an Anthropic API key; this initial
 adapter has not been verified against a live account. `api-review` includes
 token usage when every chunk reports it; otherwise the total is omitted. For
 Anthropic, input totals include cache writes and reads, and cost is unavailable.
+
+Amazon Bedrock (`CURURU_PROVIDER=bedrock`) uses the native Converse API, so the
+same adapter serves every Bedrock model family (Anthropic, Amazon Nova, Meta
+Llama, DeepSeek, Mistral and others). Credentials, first match wins: a Bedrock
+API key in `LLM_API_KEY` or `AWS_BEARER_TOKEN_BEDROCK`, sent as a bearer token;
+otherwise `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and optional
+`AWS_SESSION_TOKEN`, signed with SigV4. In GitHub Actions, prefer OIDC: run
+`aws-actions/configure-aws-credentials` before Cururu, leave `llm_api_key`
+empty, and the temporary credentials it exports reach the action. Profiles,
+SSO and instance metadata are not read; export credentials instead.
+Temporary credentials are read once and not refreshed: a review that outlives
+them (one hour by default from `configure-aws-credentials`) fails with an
+expired-token error, so raise `role-duration-seconds` for long reviews. The
+endpoint is `https://bedrock-runtime.<region>.amazonaws.com`, with the region
+from `AWS_REGION`, then `AWS_DEFAULT_REGION`, then `us-east-1`; an invalid
+region stops the review instead of falling back to another region. `LLM_BASE_URL`
+overrides it (for example a VPC endpoint). The default model is the
+cross-region inference profile `global.anthropic.claude-sonnet-4-6`; set
+`LLM_MODEL` to another model ID, inference profile or ARN available in your
+account and region. Inference profiles (`global.`, `us.`, `eu.`, `apac.`)
+spread load across regions and are less often throttled. For Anthropic and
+Amazon Nova models the adapter marks the system prompt and the review evidence,
+which repeat in every chunk, as prompt-cache points, so later chunks of the
+same review read them from cache; other model families do not get cache
+points. `temperature` is not sent to Anthropic models, which reject it from
+Claude Opus 4.7 on; a model given as an ARN hides its family, so it gets neither
+`temperature` nor cache points. Throttling (429), timeouts (408) and server errors are
+retried with bounded backoff. Input totals include cache writes and reads, and
+cost is unavailable. This adapter has not been verified against a live account.
 An
 agent's subscription or login is used by that agent through MCP, not by this API
 pipeline.

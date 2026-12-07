@@ -381,6 +381,16 @@ fn provider_from_name() {
     );
     assert_eq!(LlmProvider::from_name("z.ai"), Some(LlmProvider::Zai));
     assert_eq!(LlmProvider::from_name("zai"), Some(LlmProvider::Zai));
+    assert_eq!(
+        LlmProvider::from_name("bedrock"),
+        Some(LlmProvider::Bedrock)
+    );
+    assert_eq!(
+        LlmProvider::from_name("Amazon-Bedrock"),
+        Some(LlmProvider::Bedrock)
+    );
+    assert!(LlmProvider::Bedrock.has_native_transport());
+    assert!(!LlmProvider::OpenRouter.has_native_transport());
     assert_eq!(LlmProvider::from_name("invalid"), None);
     assert_eq!(LlmProvider::from_name(""), None);
 }

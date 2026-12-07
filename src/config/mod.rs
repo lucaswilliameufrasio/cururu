@@ -18,6 +18,7 @@ pub use analysis::AnalysisConfig;
 pub use auto_approval::{AutoApprovalConfig, AutoApprovalMode, AutoApprovalRule, Rereview};
 pub use codebase::CodebaseConfig;
 pub use context::ContextConfig;
+pub use env::env_optional;
 pub use github::GitHubConfig;
 pub use provider::{LlmConfig, LlmProvider};
 pub use publication::PublicationConfig;
@@ -234,8 +235,8 @@ impl AppConfig {
                 .context("unsupported CURURU_PROVIDER; refusing to select a different provider")?,
             None => LlmProvider::OpenRouter,
         };
-        let base_url = env::env_optional("LLM_BASE_URL")
-            .unwrap_or_else(|| provider.default_base_url().to_string());
+        let base_url =
+            env::env_optional("LLM_BASE_URL").unwrap_or_else(|| provider.default_base_url());
         let model_override = env::env_optional("LLM_MODEL");
         let model = model_override
             .clone()
@@ -475,6 +476,9 @@ impl AppConfig {
     }
 
     pub fn require_llm_api_key(&self) -> anyhow::Result<()> {
+        if self.llm.provider == LlmProvider::Bedrock {
+            return crate::bedrock::check_configuration(&self.llm.api_key);
+        }
         anyhow::ensure!(
             !self.llm.api_key.is_empty(),
             "LLM_API_KEY is required for review generation"
@@ -504,7 +508,7 @@ impl AppConfig {
                 self.llm.provider = p;
                 p.default_model().clone_into(&mut self.configured_model);
                 if env::env_optional("LLM_BASE_URL").is_none() {
-                    self.llm.base_url = p.default_base_url().to_string();
+                    self.llm.base_url = p.default_base_url();
                 }
                 if env::env_optional("LLM_MODEL").is_none() {
                     self.llm.model = p.default_model().to_string();
