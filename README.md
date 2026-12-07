@@ -137,8 +137,8 @@ overrides it (for example a VPC endpoint). The default model is the
 cross-region inference profile `global.anthropic.claude-sonnet-4-6`; set
 `LLM_MODEL` to another model ID, inference profile or ARN available in your
 account and region. Inference profiles (`global.`, `us.`, `eu.`, `apac.`)
-spread load across regions and are less often throttled. For Anthropic and
-Amazon Nova models the adapter marks the system prompt and the review evidence,
+spread load across regions and are less often throttled. For Anthropic, Amazon
+Nova and Amazon Ergo models the adapter marks the system prompt and the review evidence,
 which repeat in every chunk, as prompt-cache points, so later chunks of the
 same review read them from cache; other model families do not get cache
 points. `temperature` is not sent to Anthropic models, which reject it from

@@ -204,7 +204,9 @@ impl BedrockAgent {
     fn supports_prompt_cache(&self) -> bool {
         let model = self.config.model.as_str();
         !model.starts_with("arn:")
-            && (model.contains("anthropic.") || model.contains("amazon.nova"))
+            && ["anthropic.", "amazon.nova", "amazon.ergo"]
+                .iter()
+                .any(|family| model.contains(family))
             && !WITHOUT_CACHE.iter().any(|old| model.contains(old))
     }
 
@@ -950,6 +952,11 @@ mod tests {
         assert!(build(base, MODEL).unwrap().supports_prompt_cache());
         assert!(
             build(base, "amazon.nova-lite-v1:0")
+                .unwrap()
+                .supports_prompt_cache()
+        );
+        assert!(
+            build(base, "global.amazon.ergo-1.0")
                 .unwrap()
                 .supports_prompt_cache()
         );
