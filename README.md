@@ -143,8 +143,13 @@ which repeat in every chunk, as prompt-cache points, so later chunks of the
 same review read them from cache; other model families do not get cache
 points. `temperature` is not sent to Anthropic models, which reject it from
 Claude Opus 4.7 on; a model given as an ARN hides its family, so it gets neither
-`temperature` nor cache points. Throttling (429), timeouts (408) and server errors are
-retried with bounded backoff. Input totals include cache writes and reads, and
+`temperature` nor cache points. Throttling (429), HTTP 408 and server errors, and connections that fail
+before the request is sent, are retried with bounded backoff. A request that
+gets no answer within five minutes, or whose response breaks, is not retried,
+since Bedrock may already have run and billed it. The base URL must use https;
+plain http is accepted only for a loopback host. Earlier Claude models without
+prompt caching (Claude 3, Claude 3.5 Sonnet, Claude 2 and Instant) get no cache
+points. Input totals include cache writes and reads, and
 cost is unavailable. This adapter has not been verified against a live account.
 An
 agent's subscription or login is used by that agent through MCP, not by this API

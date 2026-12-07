@@ -20,6 +20,17 @@ use cururu_engine::{ChunkResult, ReviewAgent};
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const DEFAULT_REGION: &str = "us-east-1";
 const SIGNING_SERVICE: &str = "bedrock";
+/// Earlier Claude models for which Bedrock rejects cache points.
+const WITHOUT_CACHE: [&str; 6] = [
+    "claude-v2",
+    "claude-instant",
+    "claude-3-haiku",
+    "claude-3-sonnet",
+    "claude-3-opus",
+    "claude-3-5-sonnet",
+];
+/// Long enough for a full review chunk on slower models.
+const REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// The region for the default endpoint and for signing a custom one. An
 /// invalid value is an error, never a silent switch to another region: the
@@ -114,6 +125,7 @@ pub struct BedrockAgent {
     system: String,
     preferences: Option<serde_json::Value>,
     retry_delays: Vec<Duration>,
+    timeout: Duration,
 }
 
 /// A Bedrock failure that may succeed on a later attempt.
@@ -144,6 +156,12 @@ impl BedrockAgent {
             "invalid Bedrock model ID"
         );
         let base = url::Url::parse(&config.base_url).context("invalid Bedrock base URL")?;
+        // The diff and the credentials travel in this request: plain HTTP only
+        // to this machine (tests, a local proxy).
+        anyhow::ensure!(
+            base.scheme() == "https" || (base.scheme() == "http" && is_loopback(&base)),
+            "Bedrock base URL must use https (http is accepted only for a loopback host)"
+        );
         let region = region_from_host(base.host_str().unwrap_or_default()).unwrap_or(env_region);
         Ok(Self {
             client: reqwest::Client::builder()
@@ -153,6 +171,7 @@ impl BedrockAgent {
             auth,
             region,
             retry_delays: cururu_engine::openai::TRANSIENT_RETRY_DELAYS.to_vec(),
+            timeout: REQUEST_TIMEOUT,
             system,
             preferences,
         })
@@ -183,9 +202,10 @@ impl BedrockAgent {
     /// Models whose Converse requests accept `cachePoint` blocks. An ARN hides
     /// the family, so it gets none rather than risk a rejected request.
     fn supports_prompt_cache(&self) -> bool {
-        !self.config.model.starts_with("arn:")
-            && (self.config.model.contains("anthropic.")
-                || self.config.model.contains("amazon.nova"))
+        let model = self.config.model.as_str();
+        !model.starts_with("arn:")
+            && (model.contains("anthropic.") || model.contains("amazon.nova"))
+            && !WITHOUT_CACHE.iter().any(|old| model.contains(old))
     }
 
     async fn review_chunk_limited(
@@ -277,7 +297,7 @@ impl BedrockAgent {
         let mut request = self
             .client
             .post(url.clone())
-            .timeout(Duration::from_mins(2))
+            .timeout(self.timeout)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::ACCEPT, "application/json");
         match &self.auth {
@@ -294,7 +314,21 @@ impl BedrockAgent {
             .body(body.to_vec())
             .send()
             .await
-            .map_err(|_| TransientBedrockError("Bedrock request failed".into()))?;
+            .map_err(|error| {
+                // Only a failed connection is known to precede the request. A
+                // timeout or a broken response may come after Bedrock ran (and
+                // billed) the inference, so it is not retried.
+                if error.is_connect() {
+                    anyhow::Error::new(TransientBedrockError("could not connect to Bedrock".into()))
+                } else if error.is_timeout() {
+                    anyhow::anyhow!(
+                        "Bedrock did not answer within {:.0} s; not retried, since the inference may already be billed",
+                        self.timeout.as_secs_f32()
+                    )
+                } else {
+                    anyhow::anyhow!("Bedrock request failed; not retried, since the inference may already be billed")
+                }
+            })?;
         let status = response.status();
         if matches!(status.as_u16(), 408 | 429) || status.is_server_error() {
             return Err(TransientBedrockError(format!(
@@ -378,6 +412,15 @@ fn parse_response(bytes: &[u8]) -> anyhow::Result<(String, Option<cururu_engine:
     anyhow::ensure!(!text.is_empty(), "Bedrock returned no review text");
     let usage = result.usage.map(BedrockUsage::normalize).transpose()?;
     Ok((text, usage))
+}
+
+fn is_loopback(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(name)) => name == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 fn region_from_host(host: &str) -> Option<String> {
@@ -885,6 +928,78 @@ mod tests {
         for model in ["", ".", ".."] {
             assert!(build(model).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_refused_except_for_loopback_and_cache_skips_older_claude() {
+        let build = |base: &str, model: &str| {
+            BedrockAgent::with_auth(
+                &config(base.into(), model),
+                "system".into(),
+                None,
+                BedrockAuth::Bearer("k".into()),
+                DEFAULT_REGION.into(),
+            )
+        };
+        assert!(build("http://bedrock-runtime.us-east-1.amazonaws.com", MODEL).is_err());
+        assert!(build("http://proxy.internal:8080", MODEL).is_err());
+        assert!(build("http://127.0.0.1:9", MODEL).is_ok());
+        assert!(build("http://[::1]:9", MODEL).is_ok());
+        assert!(build("http://localhost:9", MODEL).is_ok());
+        let base = "https://bedrock-runtime.us-east-1.amazonaws.com";
+        assert!(build(base, MODEL).unwrap().supports_prompt_cache());
+        assert!(
+            build(base, "amazon.nova-lite-v1:0")
+                .unwrap()
+                .supports_prompt_cache()
+        );
+        assert!(
+            !build(base, "anthropic.claude-3-haiku-20240307-v1:0")
+                .unwrap()
+                .supports_prompt_cache()
+        );
+        assert!(
+            !build(base, "us.anthropic.claude-3-5-sonnet-20241022-v2:0")
+                .unwrap()
+                .supports_prompt_cache()
+        );
+        assert!(
+            !build(base, "meta.llama3-70b-instruct-v1:0")
+                .unwrap()
+                .supports_prompt_cache()
+        );
+    }
+
+    #[tokio::test]
+    async fn timeouts_are_not_retried_because_the_inference_may_be_billed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(MODEL_PATH))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+        let mut agent = BedrockAgent::new(&config(server.uri(), MODEL), String::new(), None)
+            .unwrap()
+            .with_retry_delays(vec![Duration::from_millis(1); 4]);
+        agent.timeout = Duration::from_millis(100);
+        let error = agent
+            .converse("s", vec![serde_json::json!({"text":"u"})], 10)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not retried"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        // Nothing listens on this port: the connection fails before sending.
+        let closed = config("http://127.0.0.1:9".into(), MODEL);
+        let agent = BedrockAgent::new(&closed, String::new(), None)
+            .unwrap()
+            .with_retry_delays(vec![Duration::from_millis(1); 2]);
+        let error = agent
+            .converse("s", vec![serde_json::json!({"text":"u"})], 10)
+            .await
+            .unwrap_err();
+        assert!(error.is::<TransientBedrockError>(), "{error}");
     }
 
     #[tokio::test]
