@@ -1103,8 +1103,12 @@ impl GitHubClient {
                     .filter(|reply| reply.in_reply_to_id == Some(root.id))
                     .filter_map(|reply| {
                         let user = reply.user.as_ref()?;
-                        let is_cururu = user.login.eq_ignore_ascii_case(root_login);
+                        // A bot posting under the root's login is Cururu
+                        // itself. A person replying from the account that
+                        // published the finding (Cururu running with a user
+                        // token) is still a person.
                         let is_bot = user.kind == "Bot";
+                        let is_cururu = is_bot && user.login.eq_ignore_ascii_case(root_login);
                         (!is_bot || is_cururu).then(|| {
                             (
                                 reply.id,
@@ -3775,8 +3779,41 @@ mod tests {
     }
 
     #[test]
-    fn ignores_human_comments_when_login_unavailable() {
-        let c = finding_comment("alice", "User");
-        assert!(!GitHubClient::comment_is_cururu(&c, None));
+    fn a_human_reply_from_the_publishing_account_counts() {
+        let root = ReviewComment {
+            id: 1,
+            in_reply_to_id: None,
+            body: Some("<!-- cururu:finding -->\n\n**MEDIUM**: t".into()),
+            user: Some(ScmIdentity {
+                login: "alice".into(),
+                kind: "User".into(),
+            }),
+            path: "src/a.rs".into(),
+            line: Some(1),
+            subject_type: None,
+            diff_hunk: None,
+            original_line: None,
+        };
+        let reply = ReviewComment {
+            id: 2,
+            in_reply_to_id: Some(1),
+            body: Some("Not applicable: the retry covers it.".into()),
+            user: Some(ScmIdentity {
+                login: "alice".into(),
+                kind: "User".into(),
+            }),
+            path: "src/a.rs".into(),
+            line: Some(1),
+            subject_type: None,
+            diff_hunk: None,
+            original_line: None,
+        };
+        let threads = GitHubClient::answered_threads(&[root, reply], Some("alice"));
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].human_replies.len(), 1);
+        assert_eq!(
+            threads[0].human_replies[0].body,
+            "Not applicable: the retry covers it."
+        );
     }
 }
