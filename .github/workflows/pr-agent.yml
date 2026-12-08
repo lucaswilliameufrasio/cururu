@@ -118,9 +118,25 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number || github.event.issue.number }}
         run: |
-          state="$(gh api "repos/$REPOSITORY/pulls/$PR" --jq .state || true)"
+          # A transient API failure is not a closed PR: skipping here would
+          # silently drop the review (or an approved publication). Retry the
+          # call and fail when the state stays unreadable, never guess it.
+          state=""
+          for attempt in 1 2 3; do
+            if state="$(gh api "repos/$REPOSITORY/pulls/$PR" --jq .state)"; then
+              break
+            fi
+            state=""
+            if [ "$attempt" -lt 3 ]; then
+              sleep "$attempt"
+            fi
+          done
+          if [ -z "$state" ]; then
+            echo "::error::could not read the state of PR #$PR after 3 attempts; not treating it as closed."
+            exit 1
+          fi
           if [ "$state" != "open" ]; then
-            echo "::notice::PR #$PR is ${state:-unreadable}; skipping Cururu work."
+            echo "::notice::PR #$PR is $state; skipping Cururu work."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -181,9 +197,25 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number || github.event.issue.number }}
         run: |
-          state="$(gh api "repos/$REPOSITORY/pulls/$PR" --jq .state || true)"
+          # A transient API failure is not a closed PR: skipping here would
+          # silently drop the review (or an approved publication). Retry the
+          # call and fail when the state stays unreadable, never guess it.
+          state=""
+          for attempt in 1 2 3; do
+            if state="$(gh api "repos/$REPOSITORY/pulls/$PR" --jq .state)"; then
+              break
+            fi
+            state=""
+            if [ "$attempt" -lt 3 ]; then
+              sleep "$attempt"
+            fi
+          done
+          if [ -z "$state" ]; then
+            echo "::error::could not read the state of PR #$PR after 3 attempts; not treating it as closed."
+            exit 1
+          fi
           if [ "$state" != "open" ]; then
-            echo "::notice::PR #$PR is ${state:-unreadable}; skipping Cururu work."
+            echo "::notice::PR #$PR is $state; skipping Cururu work."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
