@@ -356,7 +356,12 @@ async fn review_chunk_or_retry_cut_off(
                 chunk = chunk.index,
                 "review was cut off at the output limit; retrying once with a larger limit"
             );
-            agent.review_chunk_with_more_output(chunk).await
+            let mut retried = agent.review_chunk_with_more_output(chunk).await?;
+            // The cut-off attempt was billed too, but the failure carries no
+            // usage. Mark the chunk's usage as incomplete instead of showing
+            // the retry alone as the total.
+            retried.usage = None;
+            Ok(retried)
         }
         other => other,
     }
@@ -1948,6 +1953,63 @@ mod tests {
         assert_eq!(usage.cached_tokens, 2);
         assert_eq!(usage.reasoning_tokens, 4);
         assert_eq!(usage.cost, Some(0.5));
+    }
+
+    struct CutOffAgent {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl cururu_engine::ReviewAgent for CutOffAgent {
+        async fn review_chunk(
+            &self,
+            chunk: &cururu_core::DiffChunk,
+        ) -> anyhow::Result<cururu_engine::ChunkResult> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(cururu_engine::InvalidReviewOutput {
+                    finish_reason: "length".into(),
+                }
+                .into());
+            }
+            Ok(cururu_engine::ChunkResult {
+                review: cururu_core::ReviewResult {
+                    model: "fixture".into(),
+                    files_reviewed: chunk.files.len(),
+                    summary: String::new(),
+                    findings: Vec::new(),
+                },
+                usage: Some(cururu_engine::ReviewUsage {
+                    prompt_tokens: 7,
+                    completion_tokens: 5,
+                    total_tokens: 12,
+                    cached_tokens: 0,
+                    reasoning_tokens: 0,
+                    cost: Some(0.25),
+                }),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cut_off_retry_reports_usage_as_incomplete() {
+        let config = AppConfig::from_local_env().unwrap();
+        let prepared = prepare(
+            &config,
+            "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n",
+            "head".into(),
+            "local",
+        )
+        .unwrap();
+        let agent = CutOffAgent {
+            calls: AtomicUsize::new(0),
+        };
+        let checked = review_chunks_checked(&agent, &prepared, &prepared.chunks, &[])
+            .await
+            .unwrap();
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 2);
+        // The cut-off attempt was billed too, so the retry alone is not the
+        // chunk's total.
+        assert!(checked[0].result.usage.is_none());
     }
 
     #[test]
