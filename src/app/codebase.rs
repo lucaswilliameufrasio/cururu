@@ -106,7 +106,10 @@ pub async fn review_command(
         return Ok(());
     };
     let at = AtRevision::new(&github, revision.clone())?;
-    let candidate = crate::codebase_action::build_report(&config, &at, &revision, &paths).await?;
+    let mut candidate =
+        crate::codebase_action::build_report(&config, &at, &revision, &paths).await?;
+    // The same report requested in another issue is another candidate.
+    candidate.destination = format!("issue:{issue}");
     if !config.publication.require_approval {
         github.create_issue_comment(&comment(&candidate)).await?;
         info!("Cururu App answered a codebase review in the issue");
@@ -140,7 +143,7 @@ pub async fn review_command(
             title: "Awaiting publication approval",
             summary: &instructions,
             // The check text is exactly what the digest covers.
-            text: &format!("{}\n\n{}", candidate.title, candidate.body),
+            text: &candidate.check_text(),
             approval_action: true,
             conclusion: "neutral",
         })
