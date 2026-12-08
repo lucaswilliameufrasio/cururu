@@ -1507,6 +1507,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_that_could_not_be_carried_over_and_left_the_diff_forces_a_complete_review() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(|request: &wiremock::Request| {
+                let body = String::from_utf8_lossy(&request.body);
+                let files = usize::from(body.contains("diff --git a/a b/a"));
+                let review = serde_json::json!({"model":"fixture","files_reviewed":files,"summary":"ok","findings":[]}).to_string();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":review},"finish_reason":"stop"}]}))
+            }).mount(&server).await;
+        let mut config = crate::config::AppConfig::from_local_env().unwrap();
+        config.llm.provider = crate::config::LlmProvider::OpenAI;
+        config.llm.base_url = server.uri();
+        config.llm.api_key = "fixture".into();
+        config.auto_approval.enabled = true;
+        let prepared = crate::review_input::prepare_pr(&config, &RemovedFileScm { recorded: None })
+            .await
+            .unwrap();
+        let current = crate::review_input::patch_hashes(&prepared.files);
+        // The verified review saw `a` and `b`, but `b` had a blocking finding,
+        // so only `a` was carried over. `b` is no longer in the diff: its
+        // removal can change how the remaining patches relate, so `a` must be
+        // reviewed again even though it was never paired with `b` in the state.
+        let mut seen = current.clone();
+        seen.insert("b".into(), "0".repeat(64));
+        let mut recorded = crate::incremental::next_state("old-head", &seen, &["b".into()]);
+        assert_eq!(recorded.patches.keys().collect::<Vec<_>>(), ["a"]);
+        assert_eq!(recorded.uncovered, ["b"]);
+        recorded.verified = Some(crate::auto_approval::policy_fingerprint(&config));
+        recorded.context = Some(empty_context_identity());
+
+        let output = super::run_review(
+            &config,
+            &RemovedFileScm {
+                recorded: Some(recorded),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(output.incremental.is_none(), "the review was carried over");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(body.contains("diff --git a/a b/a"));
+    }
+
+    #[tokio::test]
     async fn verified_review_is_not_carried_over_when_repository_context_changed() {
         use wiremock::{
             Mock, MockServer, ResponseTemplate,

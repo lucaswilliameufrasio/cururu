@@ -1116,6 +1116,24 @@ pub enum Route {
     NeedsHuman,
 }
 
+/// Revoke every Cururu auto-approval for this change request once the decision
+/// needs a human. A failed revocation is recorded as a veto, so the published
+/// notice says the approval may still satisfy branch protection.
+async fn revoke_for_human(source_control: &dyn crate::scm::ScmProvider, decision: &mut Decision) {
+    match source_control.revoke_auto_approvals().await {
+        Ok(0) => {}
+        Ok(count) => {
+            tracing::info!(count, "revoked Cururu auto-approvals for this head");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not revoke the Cururu auto-approval for this head");
+            decision.veto(Veto::StaleApprovalNotDismissed {
+                detail: error.to_string().chars().take(300).collect(),
+            });
+        }
+    }
+}
+
 /// Run the auto-approval policy for a completed review, approving or posting
 /// the "needs human review" notice. Approval happens before anything else is
 /// published, so the summary always reflects whether it actually succeeded.
@@ -1159,18 +1177,7 @@ pub async fn decide(
         // `dismiss_stale_auto_approvals` deliberately keeps the approval for
         // this head. Re-evaluating it to needs_human (a changed policy or a
         // new blocking finding) must not leave that approval active.
-        match source_control.revoke_auto_approvals().await {
-            Ok(0) => {}
-            Ok(count) => {
-                tracing::info!(count, "revoked Cururu auto-approvals for this head");
-            }
-            Err(error) => {
-                tracing::warn!(%error, "could not revoke the Cururu auto-approval for this head");
-                decision.veto(Veto::StaleApprovalNotDismissed {
-                    detail: error.to_string().chars().take(300).collect(),
-                });
-            }
-        }
+        revoke_for_human(source_control, decision).await;
     }
     if decision.approved {
         crate::review::ensure_review_head_unchanged(
@@ -1199,7 +1206,14 @@ pub async fn decide(
             // The success check is reported by `publish_approved`, once the
             // review is actually published.
             crate::scm::ApprovalOutcome::Approved => return Ok(Route::Approved),
-            crate::scm::ApprovalOutcome::NotPermitted(detail) => decision.refuse(&detail),
+            crate::scm::ApprovalOutcome::NotPermitted(detail) => {
+                decision.refuse(&detail);
+                // The new approval was refused after the "approved" branch
+                // started, so the earlier check above did not run. An approval
+                // for this head that `dismiss_stale_auto_approvals` kept must
+                // not stay active while a human is asked to review.
+                revoke_for_human(source_control, decision).await;
+            }
         }
     }
     if let Err(error) = source_control
@@ -1873,6 +1887,135 @@ mod tests {
         let mut clean = output(vec![file("docs/a.md", "docs/a.md", 1)], vec![]);
         clean.analysis.status = "disabled".into();
         assert!(evaluate(&policy(), false, &clean).unwrap().approved);
+    }
+
+    #[derive(Default)]
+    struct ApprovalScm {
+        calls: std::sync::Mutex<Vec<&'static str>>,
+        notices: std::sync::Mutex<Vec<String>>,
+        revoke_fails: bool,
+    }
+
+    impl ApprovalScm {
+        fn record(&self, call: &'static str) {
+            self.calls.lock().unwrap().push(call);
+        }
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::scm::ScmProvider for ApprovalScm {
+        async fn fetch_head_sha(&self) -> anyhow::Result<String> {
+            Ok("head".into())
+        }
+        async fn fetch_diff_with_limit(&self, _: usize) -> anyhow::Result<(String, bool)> {
+            Ok((String::new(), false))
+        }
+        async fn approve_change_request(
+            &self,
+            head: &str,
+            _: &str,
+        ) -> anyhow::Result<crate::scm::ApprovalOutcome> {
+            self.record("approve");
+            assert_eq!(head, "head");
+            Ok(crate::scm::ApprovalOutcome::NotPermitted(
+                "HTTP 422: refusing to approve this pull request".into(),
+            ))
+        }
+        async fn revoke_auto_approvals(&self) -> anyhow::Result<usize> {
+            self.record("revoke");
+            if self.revoke_fails {
+                anyhow::bail!("synthetic revocation failure");
+            }
+            Ok(1)
+        }
+        async fn upsert_auto_approval_notice(&self, body: &str) -> anyhow::Result<()> {
+            self.record("notice");
+            self.notices.lock().unwrap().push(body.into());
+            Ok(())
+        }
+        async fn create_status_check(
+            &self,
+            _: &str,
+            _: &str,
+            conclusion: &str,
+            _: &str,
+            _: &str,
+        ) -> anyhow::Result<()> {
+            self.record(if conclusion == "success" {
+                "check:success"
+            } else {
+                "check:neutral"
+            });
+            Ok(())
+        }
+    }
+
+    fn approvals_config() -> AppConfig {
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.auto_approval = policy();
+        config.review.language = "en-US".into();
+        config
+    }
+
+    #[tokio::test]
+    async fn a_refused_approval_revokes_the_approval_kept_for_the_same_head() {
+        let scm = ApprovalScm::default();
+        let mut out = output(vec![file("docs/a.md", "docs/a.md", 1)], vec![]);
+        let route = decide(&approvals_config(), &scm, &mut out).await.unwrap();
+        assert_eq!(route, Route::NeedsHuman);
+        // The refusal arrives after the "approved" branch began, so the
+        // earlier revocation (for an initial needs-human decision) did not run.
+        assert_eq!(
+            scm.calls(),
+            ["approve", "revoke", "notice", "check:neutral"]
+        );
+        let decision = out.auto_approval.unwrap();
+        assert!(!decision.approved);
+        assert!(
+            decision
+                .vetoes
+                .iter()
+                .any(|veto| matches!(veto, Veto::ApprovalNotPermitted { .. }))
+        );
+        assert!(
+            !decision
+                .vetoes
+                .iter()
+                .any(|veto| matches!(veto, Veto::StaleApprovalNotDismissed { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_approval_names_a_failed_revocation_in_the_notice() {
+        let scm = ApprovalScm {
+            revoke_fails: true,
+            ..ApprovalScm::default()
+        };
+        let mut out = output(vec![file("docs/a.md", "docs/a.md", 1)], vec![]);
+        let route = decide(&approvals_config(), &scm, &mut out).await.unwrap();
+        assert_eq!(route, Route::NeedsHuman);
+        assert_eq!(
+            scm.calls(),
+            ["approve", "revoke", "notice", "check:neutral"]
+        );
+        let decision = out.auto_approval.unwrap();
+        assert!(!decision.approved);
+        assert!(
+            decision
+                .vetoes
+                .iter()
+                .any(|veto| matches!(veto, Veto::StaleApprovalNotDismissed { .. })),
+            "{:?}",
+            decision.vetoes
+        );
+        let notice = scm.notices.lock().unwrap().last().cloned().unwrap();
+        assert!(
+            notice.contains("may still satisfy branch protection"),
+            "{notice}"
+        );
     }
 
     #[test]
