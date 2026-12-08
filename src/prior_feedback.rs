@@ -479,12 +479,27 @@ fn summary_entry(thread: InlineThread, resolution: &Resolution) -> PriorReviewFe
     }
 }
 
+/// Keep the root and the newest reply of an open thread, dropping older
+/// replies until it fits `budget`. False when even that does not fit.
+fn keep_newest_replies(
+    entry: &mut PriorReviewFeedback,
+    budget: usize,
+    cuts: &mut FeedbackCuts,
+) -> bool {
+    while feedback_bytes(entry) > budget && entry.comments.len() > 2 {
+        entry.comments.remove(1);
+        cuts.dropped_comments += 1;
+    }
+    feedback_bytes(entry) <= budget
+}
+
 /// Apply every limit: keep the newest [`MAX_THREADS`] threads, open ones
 /// first, and the latest replies and conversation comments, truncate long
 /// bodies, then fill the byte budget with the conversation first, open
-/// threads from newest to oldest and resolved threads from newest to oldest,
-/// dropping whole threads that do not fit. Threads are returned oldest first,
-/// followed by the conversation.
+/// threads from newest to oldest and resolved threads from newest to oldest.
+/// An open thread over the budget keeps its root and newest reply, dropping
+/// older replies; a thread that still does not fit is dropped whole. Threads
+/// are returned oldest first, followed by the conversation.
 pub fn bound_feedback(
     threads: Vec<InlineThread>,
     conversation: Option<PriorReviewFeedback>,
@@ -551,6 +566,7 @@ pub fn bound_feedback(
     let mut kept = Vec::new();
     let mut to_summarize = Vec::new();
     for (root_id, thread, entry) in candidates {
+        let mut entry = entry;
         let bytes = feedback_bytes(&entry);
         if bytes <= budget {
             budget -= bytes;
@@ -560,6 +576,9 @@ pub fn bound_feedback(
             kept.push((root_id, entry));
         } else if entry.resolved {
             to_summarize.push(thread);
+        } else if keep_newest_replies(&mut entry, budget, &mut cuts) {
+            budget -= feedback_bytes(&entry);
+            kept.push((root_id, entry));
         } else {
             cuts.dropped_threads += 1;
         }
@@ -1149,6 +1168,30 @@ mod tests {
         );
         assert_eq!(cuts.resolved_kept, 1);
         assert_eq!(cuts.truncated_comments, 1);
+    }
+
+    #[test]
+    fn an_oversized_thread_keeps_its_root_and_newest_replies() {
+        let thread = thread(1, 10, &"r".repeat(1_900));
+        let (feedback, cuts) = bound_feedback(
+            vec![thread],
+            None,
+            FeedbackCuts::default(),
+            &without_summaries(),
+        );
+        assert_eq!(feedback.len(), 1, "the discussion is not dropped whole");
+        let comments = &feedback[0].comments;
+        assert!(
+            comments.len() > 1 && comments.len() < 11,
+            "{}",
+            comments.len()
+        );
+        assert_eq!(comments[0].body, "finding", "the root is kept");
+        let last = comments.last().unwrap();
+        assert!(last.body.starts_with("9:"), "{}", last.body);
+        assert_eq!(cuts.dropped_threads, 0);
+        assert!(cuts.dropped_comments > 0);
+        validate_bounds(&feedback, 0).unwrap();
     }
 
     #[test]
