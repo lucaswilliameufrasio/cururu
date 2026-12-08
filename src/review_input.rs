@@ -299,25 +299,35 @@ pub async fn review_chunks_checked(
     Ok(checked)
 }
 
-/// Remove findings whose line is outside the diff of their file, and return
-/// how many were removed. Findings with other problems are kept, so their
-/// validation still fails.
+/// Remove findings that fail *only* because their line is outside the diff of
+/// their file, and return how many were removed. Findings with any other
+/// problem, such as an unknown severity, are kept so their validation still
+/// fails: a misplaced anchor must not launder a malformed finding.
 fn drop_findings_outside_diff(
     prepared: &PreparedReview,
     review: &mut cururu_core::ReviewResult,
 ) -> usize {
     let before = review.findings.len();
-    review.findings.retain(|finding| {
-        let Some(line) = finding.line else {
-            return true;
-        };
-        prepared
-            .files
-            .iter()
-            .find(|file| file.path == finding.path)
-            .is_none_or(|file| file.right_lines.contains(&line))
-    });
+    review
+        .findings
+        .retain(|finding| !fails_only_on_anchor(prepared, finding));
     before - review.findings.len()
+}
+
+/// Whether the only thing wrong with `finding` is a line outside the diff.
+fn fails_only_on_anchor(prepared: &PreparedReview, finding: &cururu_core::ReviewFinding) -> bool {
+    let Some(line) = finding.line else {
+        return false;
+    };
+    let Some(file) = prepared.files.iter().find(|file| file.path == finding.path) else {
+        return false;
+    };
+    if file.right_lines.contains(&line) {
+        return false;
+    }
+    let mut anchored = finding.clone();
+    anchored.line = None;
+    validate_finding(prepared, &anchored).is_ok()
 }
 
 /// Review a chunk; when the response was cut off at the output limit (often
@@ -1772,6 +1782,48 @@ mod tests {
         let context = serde_json::to_string(&prepared.repository_context).unwrap();
         assert!(context.contains("new rules"), "{context}");
         assert!(!context.contains("old rules"), "{context}");
+    }
+
+    #[test]
+    fn only_findings_failing_exclusively_on_the_anchor_are_dropped() {
+        let config = AppConfig::from_local_env().unwrap();
+        let prepared = prepare(
+            &config,
+            "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n",
+            "head".into(),
+            "local",
+        )
+        .unwrap();
+        let finding = |severity: &str, line: Option<u32>| cururu_core::ReviewFinding {
+            severity: severity.into(),
+            path: "a".into(),
+            line,
+            title: "issue".into(),
+            message: "evidence".into(),
+            suggestion: String::new(),
+            confidence: 0.9,
+            suggested_change: None,
+            source: None,
+            rule: None,
+        };
+        let mut review = cururu_core::ReviewResult {
+            model: "fixture".into(),
+            files_reviewed: 1,
+            summary: String::new(),
+            findings: vec![
+                finding("high", Some(99)),
+                finding("bogus", Some(99)),
+                finding("high", Some(1)),
+            ],
+        };
+        let dropped = drop_findings_outside_diff(&prepared, &mut review);
+        assert_eq!(dropped, 1);
+        assert_eq!(review.findings.len(), 2);
+        let error = format!(
+            "{:#}",
+            validate_chunk_findings(&prepared, &prepared.chunks[0], &review).unwrap_err()
+        );
+        assert!(error.contains("severity"), "{error}");
     }
 
     #[test]
