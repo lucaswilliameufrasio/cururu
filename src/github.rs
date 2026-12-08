@@ -874,10 +874,17 @@ impl GitHubClient {
 
         let mut annotations = Vec::new();
         for run in runs {
-            if !names.is_empty() && !names.iter().any(|n| n == &run.name) {
+            let requested = names.iter().any(|name| name == &run.name);
+            if !names.is_empty() && !requested {
                 continue;
             }
-            if run.conclusion.as_deref() == Some("success") || is_cururu_check(&run.name) {
+            if run.conclusion.as_deref() == Some("success") {
+                continue;
+            }
+            // Cururu's own checks carry its review and triage, not analyzer
+            // evidence. Another integration may use the same name, so a name
+            // the caller asked for explicitly is honored.
+            if !requested && is_cururu_check(&run.name) {
                 continue;
             }
             let mut complete = false;
@@ -2970,6 +2977,44 @@ mod tests {
         let annotations = client.list_check_annotations("head", &[]).await.unwrap();
         assert_eq!(annotations.len(), 1);
         assert_eq!(annotations[0].message, "lint");
+    }
+
+    #[tokio::test]
+    async fn an_explicitly_requested_check_name_is_not_skipped_as_cururu_own() {
+        let server = MockServer::start().await;
+        // Another integration may publish a check with Cururu's own name.
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/commits/head/check-runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "check_runs": [
+                    {"id": 1, "name": crate::hosted_publication::CHECK_RUN_NAME, "conclusion": "failure"}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/check-runs/1/annotations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"path": "a", "start_line": 1, "annotation_level": "failure", "message": "fixture"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new(&GitHubConfig {
+            token: "fixture".into(),
+            repository: "owner/repo".into(),
+            owner: "owner".into(),
+            repo: "repo".into(),
+            pr_number: 1,
+            api_url: server.uri(),
+            server_url: "https://example.invalid".into(),
+        })
+        .unwrap();
+        let names = [crate::hosted_publication::CHECK_RUN_NAME.to_string()];
+        let annotations = client.list_check_annotations("head", &names).await.unwrap();
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].message, "fixture");
     }
 
     #[tokio::test]
