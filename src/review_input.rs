@@ -256,7 +256,15 @@ pub async fn review_chunks_checked(
                 chunk = chunk.index,
                 "chunk review was invalid or inconsistent; retrying once"
             );
-            result = review_chunk_or_retry_cut_off(agent, chunk).await?;
+            let first = result;
+            let retried = review_chunk_or_retry_cut_off(agent, chunk).await?;
+            // The provider billed both calls, so the chunk reports their sum;
+            // if either response lacks metrics the usage stays incomplete.
+            let usage = cururu_engine::merge_usage(&[first, retried.clone()]);
+            result = cururu_engine::ChunkResult {
+                review: retried.review,
+                usage,
+            };
         }
         // A finding still on a line outside the diff after the retry is
         // dropped and counted; any other invalid finding stays fatal.
@@ -1882,6 +1890,64 @@ mod tests {
         assert_eq!(second.ignored_paths, ["empty.txt"]);
         assert_eq!(second.unreviewable_paths, ["odd\nname"]);
         assert_ne!(first.snapshot_sha256, second.snapshot_sha256);
+    }
+
+    struct RetryAgent {
+        calls: AtomicUsize,
+        usage: cururu_engine::ReviewUsage,
+    }
+
+    #[async_trait::async_trait]
+    impl cururu_engine::ReviewAgent for RetryAgent {
+        async fn review_chunk(
+            &self,
+            chunk: &cururu_core::DiffChunk,
+        ) -> anyhow::Result<cururu_engine::ChunkResult> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(cururu_engine::ChunkResult {
+                review: cururu_core::ReviewResult {
+                    model: "fixture".into(),
+                    files_reviewed: if call == 0 { 0 } else { chunk.files.len() },
+                    summary: String::new(),
+                    findings: Vec::new(),
+                },
+                usage: Some(self.usage.clone()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_retry_adds_both_attempts_usage() {
+        let config = AppConfig::from_local_env().unwrap();
+        let prepared = prepare(
+            &config,
+            "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n",
+            "head".into(),
+            "local",
+        )
+        .unwrap();
+        let agent = RetryAgent {
+            calls: AtomicUsize::new(0),
+            usage: cururu_engine::ReviewUsage {
+                prompt_tokens: 7,
+                completion_tokens: 5,
+                total_tokens: 12,
+                cached_tokens: 1,
+                reasoning_tokens: 2,
+                cost: Some(0.25),
+            },
+        };
+        let checked = review_chunks_checked(&agent, &prepared, &prepared.chunks, &[])
+            .await
+            .unwrap();
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 2);
+        let usage = checked[0].result.usage.as_ref().unwrap();
+        assert_eq!(usage.prompt_tokens, 14);
+        assert_eq!(usage.completion_tokens, 10);
+        assert_eq!(usage.total_tokens, 24);
+        assert_eq!(usage.cached_tokens, 2);
+        assert_eq!(usage.reasoning_tokens, 4);
+        assert_eq!(usage.cost, Some(0.5));
     }
 
     #[test]
