@@ -727,6 +727,9 @@ pub fn drop_on_newly_resolved(
         .iter()
         .filter(|entry| entry.resolved)
         .filter_map(|entry| entry.decided.as_ref())
+        // A decision whose code changed no longer applies: its earlier reply
+        // is not evidence about the current lines.
+        .filter(|decided| !decided.code_changed)
         .filter(|decided| !known(decided))
         .collect();
     if newly.is_empty() {
@@ -1100,6 +1103,18 @@ mod tests {
         assert_eq!(findings.len(), 3);
         // Unchanged feedback drops nothing.
         assert_eq!(drop_on_newly_resolved(&after, &after, &mut findings), 0);
+        // A decision whose code changed no longer applies to the new code.
+        let mut outdated = decided(1, "Not applicable.");
+        outdated.resolution.as_mut().unwrap().outdated = true;
+        let outdated = bound_feedback(
+            vec![outdated],
+            None,
+            FeedbackCuts::default(),
+            &without_summaries(),
+        )
+        .0;
+        assert_eq!(drop_on_newly_resolved(&before, &outdated, &mut findings), 0);
+        assert_eq!(findings.len(), 3);
     }
 
     #[test]
