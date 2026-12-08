@@ -148,8 +148,20 @@ pub fn suggest_limits(
     }
 }
 
+/// The GitHub pull request list returns at most 100 entries per page and this
+/// command does not page, so a larger sample would silently analyze fewer PRs
+/// than requested. Reject it instead.
+fn checked_sample(sample: usize) -> anyhow::Result<usize> {
+    anyhow::ensure!(
+        (1..=100).contains(&sample),
+        "--sample must be between 1 and 100; the pull request list returns at most 100 per page and this command does not page"
+    );
+    Ok(sample)
+}
+
 /// Sample recent PRs and print suggested limits with a TOML snippet.
 pub async fn limits(path: &Path, sample: usize) -> anyhow::Result<()> {
+    let sample = checked_sample(sample)?;
     let mut config = AppConfig::from_local_env()?;
     match std::fs::read_to_string(path) {
         Ok(raw) => config.merge_toml_str(&raw)?,
@@ -556,6 +568,16 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    #[test]
+    fn limits_reject_samples_that_need_pagination() {
+        assert_eq!(checked_sample(1).unwrap(), 1);
+        assert_eq!(checked_sample(100).unwrap(), 100);
+        for sample in [0, 101, 10_000] {
+            let error = checked_sample(sample).unwrap_err().to_string();
+            assert!(error.contains("between 1 and 100"), "{error}");
+        }
     }
 
     #[tokio::test]

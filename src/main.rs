@@ -392,7 +392,7 @@ enum Command {
 enum SetupTarget {
     /// Suggest diff and model output limits from recent PRs (preview only).
     Limits {
-        /// Number of recently updated PRs to sample.
+        /// Number of recently updated PRs to sample (1 to 100).
         #[arg(long, default_value_t = 20)]
         sample: usize,
     },
