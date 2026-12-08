@@ -838,8 +838,9 @@ pub fn resolve_local_range(
 
 /// Prepare local changes and, when configured, the same repository context
 /// (explicit files and automatic related files) as a hosted review, read
-/// from the committed `HEAD` of the checkout, or from the merge base of a
-/// commit range.
+/// from the committed `HEAD` of the checkout, or from the target branch tip
+/// of a commit range (the diff itself still runs from its merge base, the way
+/// a hosted change request shows it).
 pub async fn prepare_local_with_context(
     config: &AppConfig,
     root: &Path,
@@ -856,7 +857,7 @@ pub async fn prepare_local_with_context(
     }
     let local = range.map_or_else(
         || crate::local_git::LocalGit::new(root),
-        |range| crate::local_git::LocalGit::with_base(root, range.merge_base.clone()),
+        |range| crate::local_git::LocalGit::with_base(root, range.base.clone()),
     );
     let mut context = review::fetch_repo_context(config, &local).await?;
     if config.context.auto.enabled {
@@ -1709,6 +1710,62 @@ mod tests {
         assert!(context.contains("Use checked arithmetic."), "{context}");
         assert!(!context.contains("uncommitted change"));
         assert_ne!(with.snapshot_sha256, without.snapshot_sha256);
+    }
+
+    #[tokio::test]
+    async fn local_range_context_comes_from_the_base_tip_not_the_merge_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+            output
+        };
+        let commit = |message: &str| {
+            git(&["add", "."]);
+            git(&[
+                "-c",
+                "user.name=Cururu Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                message,
+            ]);
+            String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join("AGENTS.md"), "old rules\n").unwrap();
+        std::fs::write(dir.path().join("a.rs"), "old\n").unwrap();
+        let merge_base = commit("base");
+        std::fs::write(dir.path().join("a.rs"), "new\n").unwrap();
+        let head = commit("feature change");
+        // The target branch moves on after the divergence: its tip holds
+        // instructions the feature branch never had.
+        std::fs::write(dir.path().join("AGENTS.md"), "new rules\n").unwrap();
+        let base = commit("target update");
+        let range = LocalRange {
+            base,
+            merge_base,
+            head,
+        };
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.review.max_diff_bytes = 10_000;
+        config.review.chunk_bytes = 10_000;
+        config.context.conventions = vec!["AGENTS.md".into()];
+        let prepared = prepare_local_with_context(&config, dir.path(), Some(&range))
+            .await
+            .unwrap();
+        let context = serde_json::to_string(&prepared.repository_context).unwrap();
+        assert!(context.contains("new rules"), "{context}");
+        assert!(!context.contains("old rules"), "{context}");
     }
 
     #[test]
