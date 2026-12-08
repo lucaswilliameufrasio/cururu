@@ -31,7 +31,10 @@ jobs:
     permissions:
       pull-requests: read
     outputs:
-      run: ${{ steps.command.outputs.run }}
+      # The write-access step can only revoke a command the association check
+      # accepted; without it here, a read-only member's command still reaches
+      # `review` and cancels an active review.
+      run: ${{ steps.permission.outputs.allowed == 'false' && 'false' || steps.command.outputs.run }}
     steps:
       - name: Accept PR events and exact commands from collaborators
         id: command
@@ -55,6 +58,7 @@ jobs:
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
       - name: Require write access for the commenter
+        id: permission
         if: github.event_name == 'issue_comment' && steps.command.outputs.run == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -69,7 +73,7 @@ jobs:
               admin|maintain|write) ;;
               *)
                 echo "::notice::$LOGIN does not have write access; ignoring the command."
-                echo "run=false" >> "$GITHUB_OUTPUT"
+                echo "allowed=false" >> "$GITHUB_OUTPUT"
                 ;;
             esac
           else
