@@ -359,7 +359,7 @@ async fn skip_automatic_review(
     let head_sha = source_control.fetch_head_sha().await?;
     if crate::review::head_already_reviewed(config, source_control, &head_sha).await?
         || store
-            .has_pending_candidate_for_head(
+            .has_presented_candidate_for_head(
                 &config.source_control.repository,
                 config.source_control.change_request_number,
                 &head_sha,

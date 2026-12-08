@@ -303,15 +303,19 @@ impl DeliveryStore {
         Ok(())
     }
 
-    pub async fn has_pending_candidate_for_head(
+    /// Whether `head_sha` already has a pending candidate that was actually
+    /// presented. A candidate stored just before its check creation failed
+    /// has no `check_run_id`; it is not considered presented, so the next
+    /// attempt re-runs the review and presents it again instead of skipping.
+    pub async fn has_presented_candidate_for_head(
         &self,
         repository: &str,
         pr_number: u64,
         head_sha: &str,
     ) -> anyhow::Result<bool> {
         let row = sqlx::query(self.sql(
-            "SELECT digest FROM hosted_candidates WHERE repository = ? AND pr_number = ? AND head_sha = ? AND state IN ('pending', 'publishing') AND created_at >= ? LIMIT 1",
-            "SELECT digest FROM hosted_candidates WHERE repository = $1 AND pr_number = $2 AND head_sha = $3 AND state IN ('pending', 'publishing') AND created_at >= $4 LIMIT 1",
+            "SELECT digest FROM hosted_candidates WHERE repository = ? AND pr_number = ? AND head_sha = ? AND state IN ('pending', 'publishing') AND check_run_id IS NOT NULL AND created_at >= ? LIMIT 1",
+            "SELECT digest FROM hosted_candidates WHERE repository = $1 AND pr_number = $2 AND head_sha = $3 AND state IN ('pending', 'publishing') AND check_run_id IS NOT NULL AND created_at >= $4 LIMIT 1",
         ))
         .bind(repository)
         .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
@@ -585,6 +589,13 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert!(
+            !store
+                .has_presented_candidate_for_head("o/r", 1, "h1")
+                .await
+                .unwrap(),
+            "a candidate whose check was never created was not presented"
+        );
         store
             .set_candidate_check_run("o/r", "d1", 77)
             .await
@@ -600,7 +611,7 @@ mod tests {
         );
         assert!(
             store
-                .has_pending_candidate_for_head("o/r", 1, "h1")
+                .has_presented_candidate_for_head("o/r", 1, "h1")
                 .await
                 .unwrap()
         );
