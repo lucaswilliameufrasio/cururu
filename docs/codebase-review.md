@@ -10,7 +10,7 @@ The selected files are shown to the regular review pipeline as a diff that
 adds every file to an empty tree. Chunking, line anchors, validation, retries,
 the split of large files, binary-file reporting and repository context are
 therefore the same as for a change, and every line can carry a finding. The
-prompt adds a codebase mode (`prompts/codebase.md`): there is no regression to
+prompt adds a codebase mode (`crates/cururu-engine/prompts/codebase.md`): there is no regression to
 report, nothing is "added", and a problem must not depend on files outside the
 selection.
 
