@@ -115,6 +115,20 @@ jobs:
       candidate_digest: ${{ steps.review.outputs.candidate_digest }}
       candidate_uploaded: ${{ steps.keep_candidate.outcome }}
     steps:
+      - name: Skip a closed pull request
+        id: open
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          state="$(gh api "repos/$REPOSITORY/pulls/$PR" --jq .state || true)"
+          if [ "$state" != "open" ]; then
+            echo "::notice::PR #$PR is ${state:-unreadable}; skipping Cururu work."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       # This token can read the consumer repo and write Cururu PR/issue comments.
       - name: Mint consumer installation token
         id: consumer-token
@@ -143,6 +157,7 @@ jobs:
 
       - name: Review PR
         id: review
+        if: steps.open.outputs.skip != 'true'
         uses: lucaswilliameufrasio/cururu@e54dc39023185ff844b08f82d40e58ef0073bbf2 # v6.5.0
         with:
           github_token: ${{ steps.consumer-token.outputs.token }}
@@ -206,10 +221,26 @@ jobs:
           repositories: ${{ vars.CURURU_BASE_REPOSITORY }}
           permission-contents: read
 
+      - name: Skip a closed pull request
+        id: open
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          state="$(gh api "repos/$REPOSITORY/pulls/$PR" --jq .state || true)"
+          if [ "$state" != "open" ]; then
+            echo "::notice::PR #$PR is ${state:-unreadable}; skipping Cururu work."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.open.outputs.skip != 'true'
         with:
           name: cururu-candidate
       - name: Publish approved review
+        if: steps.open.outputs.skip != 'true'
         uses: lucaswilliameufrasio/cururu@e54dc39023185ff844b08f82d40e58ef0073bbf2 # v6.5.0
         with:
           mode: publish
