@@ -190,7 +190,13 @@ pub async fn limits(path: &Path, sample: usize) -> anyhow::Result<()> {
     let sample = checked_sample(sample)?;
     let mut config = AppConfig::from_local_env()?;
     match std::fs::read_to_string(path) {
-        Ok(raw) => config.merge_toml_str(&raw)?,
+        // Compose the shared base exactly as a review does, so current values
+        // are compared against the effective limits, not the local defaults.
+        Ok(raw) => {
+            crate::merge_review_config(&mut config, &raw, None)
+                .await
+                .context("failed to load the effective configuration")?;
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(error).with_context(|| format!("failed to read {}", path.display()));
