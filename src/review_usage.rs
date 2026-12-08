@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 const MARKER_PREFIX: &str = "<!-- cururu:usage:v1 ";
 const MARKER_SUFFIX: &str = " -->";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UsageRecord {
     pub run: String,
     pub head: String,

@@ -2412,6 +2412,7 @@ mod tests {
             head: head.into(),
             patches: [("a.rs".to_owned(), "1".repeat(32))].into(),
             verified: None,
+            context: None,
             incremental_runs: 0,
             model: None,
         };

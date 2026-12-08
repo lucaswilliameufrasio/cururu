@@ -557,7 +557,7 @@ async fn publish_approved_candidate(
     );
     let source_control: &dyn ScmProvider = &github;
     let finish_check = |conclusion: &'static str, title: &'static str, summary: String| {
-        let check = stored.check_run_id;
+        let (check, summary) = (stored.check_run_id, candidate.finished_summary(&summary));
         async move {
             if let Some(check) = check
                 && let Err(error) = source_control
@@ -1333,7 +1333,9 @@ mod tests {
             ),
             (
                 "src/payments/fees.rs",
-                vec!["notice", "Cururu triage:neutral", "candidate"],
+                // No approval is added, and any approval for this same head
+                // is revoked before asking a human.
+                vec!["revoke", "notice", "Cururu triage:neutral", "candidate"],
             ),
         ] {
             let (_dir, store) = temporary_store().await;
@@ -1377,7 +1379,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             scm.calls(),
-            vec!["notice", "Cururu triage:neutral", "candidate"]
+            vec!["revoke", "notice", "Cururu triage:neutral", "candidate"]
         );
         // A head that moves right after approving revokes the approval.
         let (_dir, store) = temporary_store().await;

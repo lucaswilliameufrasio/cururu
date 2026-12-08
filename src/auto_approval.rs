@@ -1155,6 +1155,23 @@ pub async fn decide(
         .auto_approval
         .as_mut()
         .expect("decision attached when enabled");
+    if !decision.approved {
+        // `dismiss_stale_auto_approvals` deliberately keeps the approval for
+        // this head. Re-evaluating it to needs_human (a changed policy or a
+        // new blocking finding) must not leave that approval active.
+        match source_control.revoke_auto_approvals().await {
+            Ok(0) => {}
+            Ok(count) => {
+                tracing::info!(count, "revoked Cururu auto-approvals for this head");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not revoke the Cururu auto-approval for this head");
+                decision.veto(Veto::StaleApprovalNotDismissed {
+                    detail: error.to_string().chars().take(300).collect(),
+                });
+            }
+        }
+    }
     if decision.approved {
         crate::review::ensure_review_head_unchanged(
             &head,
@@ -1226,7 +1243,12 @@ pub async fn publish_approved(
     };
     let revoked = source_control.revoke_auto_approvals().await;
     let mut failed = decision.clone();
-    failed.refuse("the review could not be published; the approval was revoked");
+    match &revoked {
+        Ok(_) => failed.refuse("the review could not be published; the approval was revoked"),
+        Err(revoke) => failed.refuse(&format!(
+            "the review could not be published and revoking the approval failed ({revoke}); the approval may still satisfy branch protection, so dismiss it manually"
+        )),
+    }
     report_check(source_control, &failed, &output.language).await;
     match revoked {
         Ok(_) => Err(error.context(

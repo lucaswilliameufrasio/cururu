@@ -17,7 +17,15 @@ enabled = true
 # for a week or two, then switch to "enforce".
 mode = "observe"
 # Every changed file must match one of these globs (an empty list allows any path).
-allowed_paths = ["docs/**", "**/*.md", "**/*.mdx", "**/locales/**", "**/i18n/**"]
+# Only data formats a locale loader reads: scripts in these directories still
+# need a human, because they can run in the application or its build.
+allowed_paths = [
+  "docs/**",
+  "**/*.md",
+  "**/*.mdx",
+  "**/locales/**/*.{json,yml,yaml,po,pot,properties}",
+  "**/i18n/**/*.{json,yml,yaml,po,pot,properties}",
+]
 # Any change in these paths always needs a human reviewer.
 blocked_paths = [
   ".github/**",
@@ -465,6 +473,14 @@ mod tests {
                 .blocked_paths
                 .contains(&"**/payments/**".to_string())
         );
+        for pattern in config
+            .auto_approval
+            .allowed_paths
+            .iter()
+            .chain(&config.auto_approval.blocked_paths)
+        {
+            globset::Glob::new(pattern).unwrap();
+        }
         assert!(!has_section(base, "auto_approval").unwrap());
         assert!(has_section(&format!("{base}{AUTO_APPROVAL_TEMPLATE}"), "auto_approval").unwrap());
     }

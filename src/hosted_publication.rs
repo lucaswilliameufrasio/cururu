@@ -43,8 +43,12 @@ pub struct HostedCandidate {
     pub quality_gate_passed: bool,
     pub findings_count: usize,
     /// Identifies this review run; its summary is published at most once.
+    /// Candidates written before this field existed have none.
+    #[serde(default)]
     pub run_id: String,
     /// Usage of this run, recorded on its check for PR totals.
+    /// Candidates written before this field existed carry none.
+    #[serde(default)]
     pub usage: UsageRecord,
 }
 
@@ -92,11 +96,21 @@ impl HostedCandidate {
 
     /// Check summary: approval instructions plus the hidden usage record.
     pub fn check_summary(&self, hosted_app: bool) -> String {
-        format!(
-            "{}\n\n{}",
-            self.approval_instructions(hosted_app),
-            self.usage.marker()
-        )
+        self.finished_summary(&self.approval_instructions(hosted_app))
+    }
+
+    /// Summary text for a state the check reaches later. The hidden usage
+    /// record stays in every update, because PR totals read it from the
+    /// check's current summary.
+    pub fn finished_summary(&self, note: &str) -> String {
+        self.usage_marker()
+            .map_or_else(|| note.to_owned(), |marker| format!("{note}\n\n{marker}"))
+    }
+
+    /// The usage record, unless the candidate predates it. An empty record
+    /// must not be written: it would add a bogus run to the PR totals.
+    fn usage_marker(&self) -> Option<String> {
+        (!self.usage.run.is_empty()).then(|| self.usage.marker())
     }
 
     fn portuguese(&self) -> bool {
@@ -153,10 +167,12 @@ impl HostedCandidate {
                 self.inline_comments.len()
             );
             for (index, comment) in self.inline_comments.iter().enumerate() {
-                let location = comment.line.map_or_else(
-                    || comment.path.clone(),
-                    |line| format!("{}:{line}", comment.path),
-                );
+                // Percent-encode the delimiters so `a:3` (a path) and `a`
+                // on line 3 cannot render — and therefore digest — the same.
+                let path = comment.path.replace('%', "%25").replace(':', "%3A");
+                let location = comment
+                    .line
+                    .map_or_else(|| path.clone(), |line| format!("{path}:{line}"));
                 let _ = writeln!(
                     out,
                     "### {}. `{}`\n\n{}\n",
@@ -289,7 +305,7 @@ pub async fn record_published(
     source_control: &dyn ScmProvider,
     note: &str,
 ) {
-    let summary = format!("{note}\n\n{}", candidate.usage.marker());
+    let summary = candidate.finished_summary(note);
     let external_id = format!("{}:published", candidate.digest());
     let preview = candidate.preview();
     let check = crate::scm::CandidateCheck {
@@ -348,8 +364,15 @@ pub async fn publish_candidate(
         }
     }
     review::ensure_review_head_unchanged(head, &source_control.fetch_head_sha().await?)?;
+    // Candidates written before `run_id` existed have none; the digest keeps
+    // each of their summaries distinct.
+    let run_id = if candidate.run_id.is_empty() {
+        candidate.digest()
+    } else {
+        candidate.run_id.clone()
+    };
     source_control
-        .publish_review_summary(&candidate.summary, &candidate.run_id)
+        .publish_review_summary(&candidate.summary, &run_id)
         .await?;
     Ok(())
 }
@@ -448,6 +471,46 @@ pub mod tests {
         changed.formal_review_body = None;
         assert_ne!(changed.digest(), digest);
         assert_eq!(preview_digest(&base.preview()), digest);
+    }
+
+    #[test]
+    fn a_candidate_written_before_run_id_and_usage_still_loads() {
+        let base = sample("en-US");
+        let mut legacy = serde_json::to_value(&base).unwrap();
+        legacy.as_object_mut().unwrap().remove("run_id");
+        legacy.as_object_mut().unwrap().remove("usage");
+        let legacy: HostedCandidate = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.run_id.is_empty() && legacy.usage.run.is_empty());
+        assert!(!legacy.check_summary(false).contains("cururu:usage:v1"));
+        assert_eq!(legacy.finished_summary("Published."), "Published.");
+        // The digest covers only published content, which did not change.
+        assert_eq!(legacy.digest(), base.digest());
+    }
+
+    #[test]
+    fn a_colon_in_a_path_cannot_collide_with_a_line_number() {
+        let mut path_only = sample("en-US");
+        path_only.inline_comments[0].path = "a:3".into();
+        path_only.inline_comments[0].line = None;
+        let mut line_only = sample("en-US");
+        line_only.inline_comments[0].path = "a".into();
+        line_only.inline_comments[0].line = Some(3);
+        assert!(path_only.preview().contains("`a%3A3`"));
+        assert!(line_only.preview().contains("`a:3`"));
+        assert_ne!(path_only.digest(), line_only.digest());
+    }
+
+    #[test]
+    fn finished_check_summaries_keep_the_usage_marker() {
+        let candidate = sample("en-US");
+        let summary = candidate.finished_summary("Published after approval.");
+        assert!(summary.starts_with("Published after approval."));
+        assert!(summary.contains(&candidate.usage.marker()));
+        assert!(
+            candidate
+                .check_summary(false)
+                .contains(&candidate.usage.marker())
+        );
     }
 
     #[test]

@@ -30,8 +30,8 @@ pub const MAX_CONVERSATION_COMMENTS: usize = 10;
 pub const MAX_COMMENT_CHARS: usize = 2_000;
 /// Characters kept per location label.
 pub const MAX_LOCATION_CHARS: usize = 512;
-/// Lines a new finding may be from a decided thread's line and still count
-/// as the same place.
+/// Lines a finding may be from a thread resolved during the model call and
+/// still count as the same place.
 pub const DECIDED_LINE_WINDOW: u32 = 3;
 /// Total bytes of locations and comment bodies.
 pub const MAX_FEEDBACK_BYTES: usize = 12_000;
@@ -643,20 +643,22 @@ pub fn validate_bounds(
     Ok(())
 }
 
-/// Drop new findings that repeat a decided one: same file, a line within
-/// [`DECIDED_LINE_WINDOW`] of the thread's and the same normalized title as a
-/// resolved thread with a human reply, when the commented code is provably
-/// the same: the host does not mark the thread outdated and the current diff
-/// (`files`) holds exactly the anchored lines at the thread's line. A
-/// finding or thread without a line or anchor is never dropped, so a distinct
-/// occurrence or changed code reaches the review. Returns how many were
-/// dropped; the caller logs that count as `suppressed_as_decided`.
+/// Drop new findings that repeat a decided one: same file, the same
+/// normalized title and a line the proof covers — at or before the thread's
+/// line, within the anchored code — as a resolved thread with a human reply,
+/// when that code is provably the same: the host does not mark the thread
+/// outdated and the current diff (`files`) holds exactly the anchored lines
+/// at the thread's line. A finding or thread without a line or anchor is
+/// never dropped, and neither is a finding on a later line whose code was
+/// never compared, so a distinct occurrence or changed code reaches the
+/// review. Returns how many were dropped; the caller logs that count as
+/// `suppressed_as_decided`.
 pub fn suppress_decided(
     feedback: &[PriorReviewFeedback],
     files: &[cururu_core::ChangedFile],
     review: &mut cururu_core::ReviewResult,
 ) -> usize {
-    let decided: Vec<(&str, u32, String)> = feedback
+    let decided: Vec<(&str, u32, u32, String)> = feedback
         .iter()
         .filter(|entry| entry.resolved)
         .filter_map(|entry| entry.decided.as_ref())
@@ -669,6 +671,7 @@ pub fn suppress_decided(
                 (
                     decided.path.as_str(),
                     line,
+                    anchor.lines,
                     normalized_title(&decided.title),
                 )
             })
@@ -682,11 +685,14 @@ pub fn suppress_decided(
         let title = normalized_title(&finding.title);
         let repeated = !title.is_empty()
             && finding.line.is_some_and(|line| {
-                decided.iter().any(|(path, decided_line, decided)| {
-                    *path == finding.path
-                        && line.abs_diff(*decided_line) <= DECIDED_LINE_WINDOW
-                        && *decided == title
-                })
+                decided
+                    .iter()
+                    .any(|(path, decided_line, anchor_lines, decided)| {
+                        *path == finding.path
+                            && line <= *decided_line
+                            && *decided_line - line < *anchor_lines
+                            && *decided == title
+                    })
             });
         // Only the count is logged (by the caller): paths and titles come
         // from the diff and the model and stay out of operational logs.
@@ -696,11 +702,12 @@ pub fn suppress_decided(
 }
 
 /// Drop findings that fall on a thread resolved after the model input was
-/// collected (`before`) and before publication (`after`): same file and a
-/// line within [`DECIDED_LINE_WINDOW`] of the thread's line or, for a thread
-/// without a line, the same normalized title. The model never saw that
-/// decision, so it cannot have taken it into account. Returns how many were
-/// dropped.
+/// collected (`before`) and before publication (`after`): same file, the same
+/// normalized title and a line within [`DECIDED_LINE_WINDOW`] of the
+/// thread's line or, for a thread without a line, the same title. The title
+/// keeps a different defect near the thread from being hidden. The model
+/// never saw that decision, so it cannot have taken it into account. Returns
+/// how many were dropped.
 pub fn drop_on_newly_resolved(
     before: &[PriorReviewFeedback],
     after: &[PriorReviewFeedback],
@@ -727,13 +734,15 @@ pub fn drop_on_newly_resolved(
     }
     let before_count = findings.len();
     findings.retain(|finding| {
+        let title = normalized_title(&finding.title);
         !newly.iter().any(|decided| {
+            let decided_title = normalized_title(&decided.title);
             decided.path == finding.path
+                && !title.is_empty()
+                && title == decided_title
                 && match (decided.line, finding.line) {
                     (Some(thread), Some(line)) => line.abs_diff(thread) <= DECIDED_LINE_WINDOW,
-                    (None, _) => {
-                        normalized_title(&decided.title) == normalized_title(&finding.title)
-                    }
+                    (None, _) => true,
                     (Some(_), None) => false,
                 }
         })
@@ -1079,7 +1088,8 @@ mod tests {
         )
         .0;
         let mut findings = vec![
-            finding("src/1.rs", "Any title"),
+            finding("src/1.rs", "Finding 1"),
+            finding("src/1.rs", "A different defect on the same line"),
             cururu_core::ReviewFinding {
                 line: Some(30),
                 ..finding("src/1.rs", "Elsewhere in the file")
@@ -1087,7 +1097,7 @@ mod tests {
             finding("src/2.rs", "Another file"),
         ];
         assert_eq!(drop_on_newly_resolved(&before, &after, &mut findings), 1);
-        assert_eq!(findings.len(), 2);
+        assert_eq!(findings.len(), 3);
         // Unchanged feedback drops nothing.
         assert_eq!(drop_on_newly_resolved(&after, &after, &mut findings), 0);
     }
@@ -1265,11 +1275,20 @@ mod tests {
             model: "fixture".into(),
             files_reviewed: 1,
             summary: String::new(),
-            findings: vec![at(Some(8)), at(Some(9)), at(Some(40)), at(None)],
+            findings: vec![
+                at(Some(4)),
+                at(Some(5)),
+                at(Some(6)),
+                at(Some(9)),
+                at(Some(40)),
+                at(None),
+            ],
         };
-        assert_eq!(suppress_decided(&feedback, &files, &mut review), 1);
+        // The anchor covers lines 2..5; later lines were never compared and
+        // a defect there is a new occurrence.
+        assert_eq!(suppress_decided(&feedback, &files, &mut review), 2);
         let lines: Vec<_> = review.findings.iter().map(|f| f.line).collect();
-        assert_eq!(lines, [Some(9), Some(40), None]);
+        assert_eq!(lines, [Some(6), Some(9), Some(40), None]);
 
         // A decision without a line suppresses nothing.
         let mut unanchored = feedback.clone();
