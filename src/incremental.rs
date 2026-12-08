@@ -77,10 +77,14 @@ pub fn render_marker(state: &ReviewedFiles) -> Option<String> {
         .iter()
         .map(|(path, hash)| (path.as_str(), short(hash)))
         .collect();
-    let mut json = serde_json::json!({"head": state.head, "files": patches});
-    if !state.uncovered.is_empty() {
-        json["uncovered"] = serde_json::json!(state.uncovered);
-    }
+    // Always recorded, even when empty: a marker without it is from before the
+    // uncovered set existed and is rejected by [`parse_marker`], so omitting
+    // the empty case would make every new marker look like a legacy one.
+    let mut json = serde_json::json!({
+        "head": state.head,
+        "files": patches,
+        "uncovered": state.uncovered,
+    });
     if let Some(verified) = &state.verified {
         json["verified"] = serde_json::Value::String(verified.clone());
     }
@@ -100,6 +104,11 @@ pub fn render_marker(state: &ReviewedFiles) -> Option<String> {
 }
 
 /// The state recorded in a summary body, if it has a valid marker.
+///
+/// A marker that does not record `uncovered` (written before that set existed)
+/// is rejected: it cannot say which files the review failed to cover, so
+/// treating it as complete could carry over a file that still had a blocking
+/// finding. Rejecting it makes the first review after an upgrade complete.
 pub fn parse_marker(body: &str) -> Option<ReviewedFiles> {
     let start = body.find(PREFIX)? + PREFIX.len();
     let end = start + body[start..].find(" -->")?;
@@ -115,14 +124,14 @@ pub fn parse_marker(body: &str) -> Option<ReviewedFiles> {
         None => None,
         Some(verified) => Some(verified.as_str()?.to_owned()),
     };
-    let uncovered = match value.get("uncovered") {
-        None => Vec::new(),
-        Some(paths) => paths
-            .as_array()?
-            .iter()
-            .map(|path| path.as_str().map(str::to_owned))
-            .collect::<Option<Vec<_>>>()?,
-    };
+    // Fail closed: without the uncovered set the marker cannot distinguish a
+    // fully covered review from one that skipped files, so it is not reused.
+    let uncovered = value
+        .get("uncovered")?
+        .as_array()?
+        .iter()
+        .map(|path| path.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
     let context = match value.get("context") {
         None => None,
         Some(context) => Some(context.as_str()?.to_owned()),
@@ -240,13 +249,11 @@ mod tests {
         state.model = Some("vendor/model-1".into());
         let marker = render_marker(&state).unwrap();
         assert_eq!(parse_marker(&marker), Some(state));
-        // A marker written before the uncovered set was recorded still parses;
-        // only the files it carried over are known.
+        // A marker written before the uncovered set was recorded is rejected:
+        // it cannot say which files the review left uncovered.
         assert_eq!(
-            parse_marker(r#"<!-- cururu:files:v1 {"head":"h","files":{"a":"x"}} -->"#)
-                .unwrap()
-                .uncovered,
-            Vec::<String>::new()
+            parse_marker(r#"<!-- cururu:files:v1 {"head":"h","files":{"a":"x"}} -->"#),
+            None
         );
         assert_eq!(
             parse_marker(r#"<!-- cururu:files:v1 {"head":"h","files":{},"verified":7} -->"#),
@@ -260,6 +267,22 @@ mod tests {
             parse_marker(r#"<!-- cururu:files:v1 {"head":"h","files":{},"uncovered":7} -->"#),
             None
         );
+    }
+
+    #[test]
+    fn a_marker_without_the_uncovered_set_forces_a_complete_review() {
+        // A marker written before the uncovered set existed cannot be told
+        // apart from a review that skipped files, so it is not reused: the
+        // first review after the upgrade is complete.
+        assert_eq!(
+            parse_marker(r#"<!-- cururu:files:v1 {"head":"h","files":{"src/x.rs":"2"}} -->"#),
+            None
+        );
+        // The current format always records the set, even when it is empty.
+        let state = next_state("h", &hashes(&[("src/x.rs", "2")]), &[]);
+        let marker = render_marker(&state).unwrap();
+        assert!(marker.contains(r#""uncovered":[]"#));
+        assert_eq!(parse_marker(&marker), Some(state));
     }
 
     #[test]
