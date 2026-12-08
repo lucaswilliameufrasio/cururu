@@ -329,6 +329,14 @@ pub async fn record_published(
     let summary = candidate.finished_summary(note);
     let external_id = format!("{}:published", candidate.digest());
     let preview = candidate.preview();
+    // GitHub rejects check text above its limit. The review is already
+    // published and the usage marker lives in the summary, so the preview is
+    // omitted rather than losing the run from the PR totals.
+    let preview = if preview.len() <= MAX_PREVIEW_BYTES {
+        preview
+    } else {
+        String::new()
+    };
     let check = crate::scm::CandidateCheck {
         head_sha: &candidate.head_sha,
         external_id: &external_id,
@@ -428,7 +436,7 @@ pub mod tests {
     /// Fails the first check creation, as a transient API error would.
     struct FlakyChecks {
         calls: std::sync::atomic::AtomicUsize,
-        recorded: std::sync::Mutex<Vec<(String, String)>>,
+        recorded: std::sync::Mutex<Vec<(String, String, usize)>>,
     }
 
     #[async_trait::async_trait]
@@ -446,10 +454,11 @@ pub mod tests {
             if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 anyhow::bail!("HTTP 502");
             }
-            self.recorded
-                .lock()
-                .unwrap()
-                .push((check.conclusion.to_owned(), check.summary.to_owned()));
+            self.recorded.lock().unwrap().push((
+                check.conclusion.to_owned(),
+                check.summary.to_owned(),
+                check.text.len(),
+            ));
             Ok(1)
         }
     }
@@ -465,6 +474,23 @@ pub mod tests {
         let recorded = scm.recorded.lock().unwrap().clone();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].0, "success");
+        assert!(recorded[0].1.contains(&candidate.usage.marker()));
+    }
+
+    #[tokio::test]
+    async fn a_published_check_omits_a_preview_above_the_api_limit() {
+        let scm = FlakyChecks {
+            // Already past the first failing attempt.
+            calls: std::sync::atomic::AtomicUsize::new(1),
+            recorded: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut candidate = sample("en-US");
+        candidate.summary = "x".repeat(MAX_PREVIEW_BYTES);
+        assert!(candidate.preview().len() > MAX_PREVIEW_BYTES);
+        record_published(&candidate, &scm, "Published.").await;
+        let recorded = scm.recorded.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].2, 0, "an oversized preview is omitted");
         assert!(recorded[0].1.contains(&candidate.usage.marker()));
     }
 
