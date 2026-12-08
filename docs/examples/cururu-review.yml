@@ -151,10 +151,12 @@ jobs:
           needs.review.outputs.candidate_uploaded == 'success' }}
     # Required reviewers on this environment approve the exact candidate.
     environment: cururu-publish
-    # A newer review supersedes a publication still waiting for approval.
+    # A newer review supersedes a publication still waiting for approval. A
+    # publication never cancels a review that already started: with
+    # cancel-in-progress off, a delayed publish waits instead of preempting it.
     concurrency:
       group: cururu-${{ github.event.pull_request.number || github.event.issue.number }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
