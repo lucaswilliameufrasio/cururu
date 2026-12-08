@@ -159,6 +159,32 @@ fn checked_sample(sample: usize) -> anyhow::Result<usize> {
     Ok(sample)
 }
 
+/// Why no increase was suggested, without claiming more than the sample shows.
+fn no_increase_summary(suggestion: &LimitSuggestion) -> String {
+    if suggestion.sampled == 0 {
+        return "No PRs were sampled; no increase suggested.".into();
+    }
+    let diff = if suggestion.over_diff_limit > 0 {
+        format!(
+            "{} of {} sampled PR(s) still exceed the current diff limit; no single percentile increase covers them.",
+            suggestion.over_diff_limit, suggestion.sampled
+        )
+    } else {
+        format!(
+            "The current diff limit fits the {} sampled PR(s).",
+            suggestion.sampled
+        )
+    };
+    let output = if suggestion.runs_with_usage == 0 {
+        "No Cururu review usage was recorded on the sample, so the output limit was not compared."
+    } else {
+        "The current output limit covers the recorded reviews."
+    };
+    format!(
+        "No increase suggested. {diff} {output} Reviews that stopped at the output limit record no usage, so also check for \"Review could not complete\" checks."
+    )
+}
+
 /// Sample recent PRs and print suggested limits with a TOML snippet.
 pub async fn limits(path: &Path, sample: usize) -> anyhow::Result<()> {
     let sample = checked_sample(sample)?;
@@ -213,9 +239,7 @@ pub async fn limits(path: &Path, sample: usize) -> anyhow::Result<()> {
         let _ = writeln!(snippet, "[review]\nmax_diff_bytes = {bytes}");
     }
     if snippet.is_empty() {
-        println!(
-            "\nThe current limits fit the sampled PRs; no increase suggested. Reviews that stopped at the output limit record no usage, so also check for \"Review could not complete\" checks."
-        );
+        println!("\n{}", no_increase_summary(&suggestion));
     } else {
         println!(
             "\nSuggested values for .cururu.toml (or the organization's shared configuration):\n\n{snippet}"
@@ -520,10 +544,28 @@ mod tests {
         assert_eq!(suggestion.over_diff_limit, 1);
         // A single outlier among ten PRs does not raise the diff limit.
         assert_eq!(suggestion.max_diff_bytes, None);
+        let message = no_increase_summary(&suggestion);
+        assert!(
+            message.contains("1 of 10 sampled PR(s) still exceed"),
+            "{message}"
+        );
+        assert!(!message.contains("fits the 10"), "{message}");
 
         // Nothing recorded and small PRs: no change.
         let quiet = suggest_limits(&[sample(100, None)], &config);
         assert_eq!((quiet.output_tokens, quiet.max_diff_bytes), (None, None));
+        let message = no_increase_summary(&quiet);
+        assert!(
+            message.contains("output limit was not compared"),
+            "{message}"
+        );
+        let empty = suggest_limits(&[], &config);
+        assert_eq!(empty.sampled, 0);
+        assert!(
+            no_increase_summary(&empty).contains("No PRs were sampled"),
+            "{}",
+            no_increase_summary(&empty)
+        );
         // Low recorded usage never lowers the limit.
         let low = suggest_limits(&[sample(100, Some(900))], &config);
         assert_eq!(low.output_tokens, None);
