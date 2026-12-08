@@ -495,6 +495,15 @@ pub async fn prepare_codebase(
     let mut prepared = prepare(&codebase_config, &raw, revision, "codebase")?;
     prepared.unreviewable_paths.extend(skipped);
     prepared.ignored_paths = ignored;
+    // Collection can leave out paths that never reach the diff (empty files
+    // and paths unsafe in a diff header), so bind the final exclusions to the
+    // snapshot: the same diff with a different reported scope is another input.
+    let bytes = serde_json::to_vec(&(
+        &prepared.snapshot_sha256,
+        &prepared.ignored_paths,
+        &prepared.unreviewable_paths,
+    ))?;
+    prepared.snapshot_sha256 = hex::encode(Sha256::digest(bytes));
     let context_configured = config.context.auto.enabled
         || !(config.context.conventions.is_empty()
             && config.context.specifications.is_empty()
@@ -1824,6 +1833,55 @@ mod tests {
             validate_chunk_findings(&prepared, &prepared.chunks[0], &review).unwrap_err()
         );
         assert!(error.contains("severity"), "{error}");
+    }
+
+    struct CodebaseScm;
+
+    #[async_trait::async_trait]
+    impl ScmProvider for CodebaseScm {
+        async fn fetch_head_sha(&self) -> anyhow::Result<String> {
+            Ok("head".into())
+        }
+        async fn fetch_base_sha(&self) -> anyhow::Result<String> {
+            Ok("head".into())
+        }
+        async fn fetch_diff_with_limit(&self, _: usize) -> anyhow::Result<(String, bool)> {
+            anyhow::bail!("a codebase review has no change-request diff")
+        }
+        async fn list_repository_paths_at_revision(&self, _: &str) -> anyhow::Result<Vec<String>> {
+            Ok(vec!["a.txt".into(), "empty.txt".into(), "odd\nname".into()])
+        }
+        async fn fetch_file_at_ref(&self, path: &str, _: &str) -> anyhow::Result<String> {
+            Ok(if path == "a.txt" {
+                "text\n".into()
+            } else {
+                String::new()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn codebase_snapshot_includes_paths_left_out_by_collection() {
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.review.max_diff_bytes = 10_000;
+        config.review.chunk_bytes = 10_000;
+        let revision = "a".repeat(40);
+        let first = prepare_codebase(&config, &CodebaseScm, revision.clone(), &[])
+            .await
+            .unwrap();
+        assert_eq!(first.ignored_paths, Vec::<String>::new());
+        assert_eq!(first.unreviewable_paths, ["odd\nname"]);
+        // Ignoring an empty file changes the reported scope even though the
+        // file produces no diff, so the snapshot must change too.
+        let mut ignore = globset::GlobSetBuilder::new();
+        ignore.add(globset::Glob::new("empty.txt").unwrap());
+        config.review.ignore = ignore.build().unwrap();
+        let second = prepare_codebase(&config, &CodebaseScm, revision, &[])
+            .await
+            .unwrap();
+        assert_eq!(second.ignored_paths, ["empty.txt"]);
+        assert_eq!(second.unreviewable_paths, ["odd\nname"]);
+        assert_ne!(first.snapshot_sha256, second.snapshot_sha256);
     }
 
     #[test]
