@@ -639,9 +639,22 @@ pub fn build_chunks(config: &AppConfig, files: &[ChangedFile]) -> (Vec<DiffChunk
     } else {
         0
     };
-    let mut chunks = diff::chunk_files(files, chunk_bytes - reserve, config.review.max_diff_bytes);
+    let reduced = chunk_bytes - reserve;
+    let truncated_paths = diff::truncated_paths(files, reduced);
+    if !truncated_paths.is_empty() && reserve > 0 {
+        // Cross-reference notes are optional; reviewing a line in full is
+        // not. When the reserve would cut a line that fits the configured
+        // chunk, prefer the complete layout without notes.
+        let complete_truncated = diff::truncated_paths(files, chunk_bytes);
+        if complete_truncated.len() < truncated_paths.len() {
+            return (
+                diff::chunk_files(files, chunk_bytes, config.review.max_diff_bytes),
+                complete_truncated,
+            );
+        }
+    }
+    let mut chunks = diff::chunk_files(files, reduced, config.review.max_diff_bytes);
     cururu_core::annotate_cross_references(&mut chunks, reserve);
-    let truncated_paths = diff::truncated_paths(files, chunk_bytes - reserve);
     (chunks, truncated_paths)
 }
 
@@ -2010,6 +2023,38 @@ mod tests {
         // The cut-off attempt was billed too, so the retry alone is not the
         // chunk's total.
         assert!(checked[0].result.usage.is_none());
+    }
+
+    #[test]
+    fn cross_reference_reserve_does_not_cut_a_line_that_fits_the_chunk() {
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.review.chunk_bytes = 1000;
+        config.review.max_diff_bytes = 100_000;
+        let long_line = "x".repeat(900);
+        let files = [
+            ChangedFile {
+                path: "big.json".into(),
+                patch: format!(
+                    "diff --git a/big.json b/big.json\n@@ -1 +1 @@\n-old\n+{long_line}\n"
+                ),
+                right_lines: vec![1],
+            },
+            ChangedFile {
+                path: "small.rs".into(),
+                patch: "diff --git a/small.rs b/small.rs\n@@ -1 +1 @@\n-old\n+new\n".into(),
+                right_lines: vec![1],
+            },
+        ];
+        let reduced = 1000 - cururu_core::cross_reference_reserve(1000);
+        assert!(
+            files.iter().map(|file| file.patch.len() + 1).sum::<usize>() > 1000,
+            "the reserve only applies to a multi-chunk change"
+        );
+        assert!(files[0].patch.len() > reduced && files[0].patch.len() <= 1000);
+        let (chunks, truncated) = build_chunks(&config, &files);
+        assert!(truncated.is_empty(), "{truncated:?}");
+        let text: String = chunks.iter().map(|chunk| chunk.text.as_str()).collect();
+        assert!(text.contains(&long_line), "the line was cut");
     }
 
     #[test]
