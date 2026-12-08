@@ -273,24 +273,40 @@ impl GitHubClient {
         &self,
         head_sha: &str,
     ) -> anyhow::Result<Vec<CandidateCheckRun>> {
-        let list: CandidateCheckRunList = self
-            .api(
-                reqwest::Method::GET,
-                &format!(
-                    "/commits/{}/check-runs?check_name={}&filter=all&per_page=100",
-                    url_encode(head_sha),
-                    url_encode(CHECK_RUN_NAME)
-                ),
-            )
-            .send()
-            .await
-            .context("failed to list candidate checks")?
-            .error_for_status()
-            .context("failed to read candidate checks")?
-            .json()
-            .await
-            .context("failed to parse candidate checks")?;
-        Ok(list.check_runs)
+        const PAGE_SIZE: usize = 100;
+        const MAX_PAGES: usize = 10;
+        let mut runs = Vec::new();
+        let mut complete = false;
+        for page in 1..=MAX_PAGES {
+            let list: CandidateCheckRunList = self
+                .api(
+                    reqwest::Method::GET,
+                    &format!(
+                        "/commits/{}/check-runs?check_name={}&filter=all&per_page={PAGE_SIZE}&page={page}",
+                        url_encode(head_sha),
+                        url_encode(CHECK_RUN_NAME)
+                    ),
+                )
+                .send()
+                .await
+                .context("failed to list candidate checks")?
+                .error_for_status()
+                .context("failed to read candidate checks")?
+                .json()
+                .await
+                .context("failed to parse candidate checks")?;
+            let end_of_page = list.check_runs.len() < PAGE_SIZE;
+            runs.extend(list.check_runs);
+            if end_of_page {
+                complete = true;
+                break;
+            }
+        }
+        anyhow::ensure!(
+            complete,
+            "candidate check history exceeds the supported pagination limit"
+        );
+        Ok(runs)
     }
 
     pub async fn workflow_run_approvals(&self, run_id: u64) -> anyhow::Result<Vec<RunApproval>> {
@@ -532,6 +548,35 @@ mod tests {
             .collect();
         runs.sort();
         assert_eq!(runs, ["r1", "r2"]);
+    }
+
+    #[tokio::test]
+    async fn candidate_check_list_reads_later_pages() {
+        let server = MockServer::start().await;
+        let runs: Vec<_> = (0..100).map(|id| serde_json::json!({"id": id})).collect();
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/commits/head/check-runs"))
+            .and(query_param("page", "1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"check_runs": runs})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/commits/head/check-runs"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "check_runs": [{"id": 100}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let checks = client(&server)
+            .list_candidate_check_runs("head")
+            .await
+            .unwrap();
+        assert_eq!(checks.len(), 101);
     }
 
     #[tokio::test]
