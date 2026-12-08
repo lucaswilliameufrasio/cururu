@@ -245,6 +245,23 @@ pub fn preview_digest(preview: &str) -> String {
     hex::encode(Sha256::digest(preview.as_bytes()))
 }
 
+/// Whether a candidate preview was rendered for this repository and change
+/// request. Checks are listed by commit, so two change requests sharing a
+/// head can each have a candidate; approval must not act on the other one.
+#[must_use]
+pub fn preview_is_for(preview: &str, repository: &str, change_request: u64) -> bool {
+    preview.lines().any(|line| {
+        line.strip_prefix("Candidate for ")
+            .or_else(|| line.strip_prefix("Candidato para "))
+            .and_then(|rest| rest.strip_prefix(&format!("`{repository}` #")))
+            .and_then(|rest| {
+                rest.split(|character: char| !character.is_ascii_digit())
+                    .next()
+            })
+            .is_some_and(|number| number.parse::<u64>().ok() == Some(change_request))
+    })
+}
+
 pub fn formal_review_marker(head_sha: &str) -> String {
     format!("<!-- cururu:formal-review:v1 head={head_sha} -->")
 }
