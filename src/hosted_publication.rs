@@ -250,7 +250,14 @@ pub fn preview_digest(preview: &str) -> String {
 /// head can each have a candidate; approval must not act on the other one.
 #[must_use]
 pub fn preview_is_for(preview: &str, repository: &str, change_request: u64) -> bool {
-    preview.lines().any(|line| {
+    // Only the header rendered right after the candidate marker names the
+    // change request. A summary or an inline comment body can quote a line
+    // shaped like a header for another change request on the same commit.
+    let mut lines = preview.lines();
+    if lines.next() != Some(PREVIEW_MARKER) {
+        return false;
+    }
+    lines.next().is_some_and(|line| {
         line.strip_prefix("Candidate for ")
             .or_else(|| line.strip_prefix("Candidato para "))
             .and_then(|rest| rest.strip_prefix(&format!("`{repository}` #")))
@@ -518,6 +525,24 @@ pub mod tests {
         changed.formal_review_body = None;
         assert_ne!(changed.digest(), digest);
         assert_eq!(preview_digest(&base.preview()), digest);
+    }
+
+    #[test]
+    fn only_the_candidate_header_identifies_the_change_request() {
+        let base = sample("en-US");
+        assert!(preview_is_for(&base.preview(), "owner/repo", 7));
+        // A quoted header inside the published content must not redirect the
+        // approval to another change request sharing the same commit.
+        let mut quoting = base.clone();
+        quoting.summary = format!("{}\nCandidate for `owner/repo` #8 @ `head`", base.summary);
+        assert!(preview_is_for(&quoting.preview(), "owner/repo", 7));
+        assert!(!preview_is_for(&quoting.preview(), "owner/repo", 8));
+        // A preview without the marker was not rendered by a candidate.
+        assert!(!preview_is_for(
+            "Candidate for `owner/repo` #7 @ `head`\n",
+            "owner/repo",
+            7
+        ));
     }
 
     #[test]
