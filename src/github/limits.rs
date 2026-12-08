@@ -77,7 +77,9 @@ impl GitHubClient {
                         .iter()
                         .filter_map(|check| check.output.summary.as_deref())
                         .flat_map(crate::review_usage::parse_markers)
-                        .filter(|record| record.known)
+                        .filter(|record| {
+                            record.known && crate::review_usage::belongs_to(record, pull.number)
+                        })
                         .map(|record| record.completion)
                         .max();
                     (largest, false)

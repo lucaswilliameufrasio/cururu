@@ -15,6 +15,11 @@ const MARKER_SUFFIX: &str = " -->";
 pub struct UsageRecord {
     pub run: String,
     pub head: String,
+    /// The change request that paid for this run. Records written before this
+    /// field existed have 0 and are accepted by any change request on the
+    /// same commit; newer records are filtered to their own change request.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pr: u64,
     /// Whether the provider reported token usage for every model call.
     pub known: bool,
     pub prompt: u64,
@@ -35,6 +40,7 @@ impl UsageRecord {
         Self {
             run: run.into(),
             head: head.into(),
+            pr: 0,
             known: usage.is_some(),
             prompt: usage.map_or(0, |usage| u64::from(usage.prompt_tokens)),
             completion: usage.map_or(0, |usage| u64::from(usage.completion_tokens)),
@@ -54,6 +60,19 @@ impl UsageRecord {
             serde_json::to_string(self).unwrap_or_default()
         )
     }
+}
+
+// `skip_serializing_if` requires a reference argument.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Whether a record belongs to `pr_number`. Legacy records without an owner
+/// are accepted for any change request on the same commit.
+#[must_use]
+pub const fn belongs_to(record: &UsageRecord, pr_number: u64) -> bool {
+    record.pr == 0 || record.pr == pr_number
 }
 
 /// Parse every usage marker in a check summary. Malformed markers are ignored.

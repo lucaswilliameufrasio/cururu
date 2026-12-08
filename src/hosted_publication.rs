@@ -61,6 +61,10 @@ impl HostedCandidate {
         formal_review: bool,
     ) -> Self {
         let report = crate::quality::evaluate(&result.review, config.review.policy.fail_on);
+        // The usage marker names the change request that paid, so two change
+        // requests on the same commit do not count each other's reviews.
+        let mut usage = result.usage_record();
+        usage.pr = config.source_control.change_request_number;
         let formal_review_body = formal_review.then(|| {
             format!(
                 "{}\n\nCururu has completed an automated review. See the Cururu summary and inline findings in the conversation. This review is advisory and does not replace human review.",
@@ -90,7 +94,7 @@ impl HostedCandidate {
             quality_gate_passed: report.passed,
             findings_count: report.findings_count,
             run_id: result.run_id.clone(),
-            usage: result.usage_record(),
+            usage,
         }
     }
 
