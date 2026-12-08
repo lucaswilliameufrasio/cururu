@@ -787,9 +787,11 @@ def scenario_mcp_agent(ctx, workdir):
     expect(any(c["tool"] and c["tool"].endswith("prepare_review") and not c["error"]
                and "Unable to prepare" not in c["output"] for c in summary),
            f"opencode could not prepare the review: {summary}")
-    expect(assembled and "invalid" not in assembled[-1]["output"].lower()
-           and "nothing was published" not in assembled[-1]["output"].lower(),
-           f"assemble_review was refused or never called: {assembled}")
+    expect(bool(assembled), f"assemble_review was never called: {summary}")
+    last = assembled[-1]
+    expect(not last["error"], f"assemble_review failed: {last['output']}")
+    expect('"files_reviewed"' in last["output"] and '"findings"' in last["output"],
+           f"assemble_review did not return an assembled review: {last['output']}")
     return f"opencode made {len(calls)} tool call(s); assemble_review accepted"
 
 
