@@ -725,6 +725,9 @@ def scenario_mcp_assemble_errors(ctx, workdir):
         prepared = json.loads(text)
         chunks = prepared["chunks"]
         snapshot = prepared["snapshot_sha256"]
+        expect(len(chunks) > 1,
+               f"the fixture did not split into multiple chunks (got {len(chunks)}); "
+               "the missing-chunk case would not be exercised")
 
         def chunk_review(index):
             return {"model": "fixture", "files_reviewed": len(chunks[index]["files"]), "summary": "ok", "findings": []}
@@ -732,8 +735,7 @@ def scenario_mcp_assemble_errors(ctx, workdir):
         error, text = mcp.call("assemble_review", {"source": "local", "snapshot_sha256": snapshot, "reviews": good})
         expect(not error, f"a complete, valid set was refused: {text!r}")
         cases = []
-        if len(chunks) > 1:
-            cases.append(("missing chunk", good[:-1], snapshot, [str(len(chunks) - 1), "missing"]))
+        cases.append(("missing chunk", good[:-1], snapshot, [str(len(chunks) - 1), "missing"]))
         bad_field = json.loads(json.dumps(good))
         bad_field[0]["review"]["findings"] = [{"severity": "urgent", "path": chunks[0]["files"][0], "line": 2,
                                                "title": "t", "message": "m", "suggestion": "s", "confidence": 0.5}]
