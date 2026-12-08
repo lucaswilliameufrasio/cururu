@@ -1639,9 +1639,11 @@ impl GitHubClient {
         }))
     }
 
-    /// The state recorded by the newest Cururu summary that has one. Only
+    /// The state recorded by the newest Cururu summary, if it has one. Only
     /// Cururu's own summaries count, and model text in them cannot write a
-    /// marker (summaries neutralize `<!--`).
+    /// marker (summaries neutralize `<!--`). A newer own summary without a
+    /// marker makes the state unknown: returning an older state would skip
+    /// files the newer review covered.
     pub async fn latest_reviewed_files(
         &self,
     ) -> anyhow::Result<Option<crate::incremental::ReviewedFiles>> {
@@ -1650,12 +1652,8 @@ impl GitHubClient {
         Ok(comments
             .iter()
             .filter(|comment| Self::issue_comment_is_cururu(comment, own_login.as_deref()))
-            .filter_map(|comment| {
-                let state = crate::incremental::parse_marker(comment.body.as_deref()?)?;
-                Some((comment.id, state))
-            })
-            .max_by_key(|(id, _)| *id)
-            .map(|(_, state)| state))
+            .max_by_key(|comment| comment.id)
+            .and_then(|comment| crate::incremental::parse_marker(comment.body.as_deref()?)))
     }
 
     /// Post a new summary comment for this review run unless it already exists.
@@ -2429,7 +2427,6 @@ mod tests {
                 summary(10, "older", "cururu[bot]", "Bot"),
                 // A person can paste a marker; it is not Cururu's state.
                 summary(40, "forged", "someone", "User"),
-                {"id":50,"body":"<!-- cururu:summary -->\nno state","user":{"login":"cururu[bot]","type":"Bot"}},
             ]),
         )
         .await;
@@ -2438,6 +2435,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(latest, Some(state("newest")));
+    }
+
+    #[tokio::test]
+    async fn latest_reviewed_files_fails_closed_after_a_state_less_summary() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"login":"cururu[bot]","type":"Bot"})),
+            )
+            .mount(&server)
+            .await;
+        let state = crate::incremental::ReviewedFiles {
+            head: "older".into(),
+            patches: [("a.rs".to_owned(), "1".repeat(32))].into(),
+            uncovered: Vec::new(),
+            verified: None,
+            context: None,
+            incremental_runs: 0,
+            model: None,
+        };
+        let marker = crate::incremental::render_marker(&state).unwrap();
+        mount_feedback(
+            &server,
+            Vec::new(),
+            serde_json::json!([
+                {"id":10,"body":format!("<!-- cururu:summary -->\n{marker}\nbody"),
+                 "user":{"login":"cururu[bot]","type":"Bot"}},
+                // The newest own summary lost its marker (for example, the
+                // state exceeded the marker size limit).
+                {"id":50,"body":"<!-- cururu:summary -->\nno state",
+                 "user":{"login":"cururu[bot]","type":"Bot"}},
+            ]),
+        )
+        .await;
+        let latest = feedback_client(&server)
+            .latest_reviewed_files()
+            .await
+            .unwrap();
+        assert_eq!(latest, None, "an older state must not be reused");
     }
 
     async fn mount_review_threads(server: &MockServer, resolved_roots: &[u64], open_roots: &[u64]) {
