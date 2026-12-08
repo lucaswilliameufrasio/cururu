@@ -894,6 +894,13 @@ def main():
     parser.add_argument("--only", action="append", help="run only these scenarios")
     parser.add_argument("--out", help="write per-scenario evidence JSON here")
     args = parser.parse_args()
+    if args.only:
+        unknown = [name for name in args.only if name not in SCENARIOS]
+        if unknown:
+            parser.error(
+                f"unknown scenario(s) for --only: {', '.join(unknown)}; "
+                f"choose from {', '.join(SCENARIOS)}"
+            )
     if (args.model.startswith("opencode:") or args.agent) and not shutil.which("opencode"):
         parser.error("opencode is not on PATH")
     server, url = start_fake()
