@@ -378,7 +378,7 @@ const fn on_off(value: bool) -> &'static str {
 }
 
 /// Print which Cururu features the local configuration enables.
-fn print_auto_approval(config: &AppConfig) {
+fn print_auto_approval(config: &AppConfig, shared_base: bool) {
     let approval = &config.auto_approval;
     if approval.enabled {
         println!(
@@ -391,6 +391,12 @@ fn print_auto_approval(config: &AppConfig) {
             approval.max_changed_files,
             approval.max_changed_lines,
             approval.block_on.as_str()
+        );
+    } else if shared_base {
+        // The shared base is not loaded here, so the effective policy may
+        // still enable auto-approval; do not present it as disabled.
+        println!(
+            "  Auto-approval: not enabled in this file; the shared configuration is not loaded here, so check `cururu print-config` for the effective policy"
         );
     } else {
         println!("  Auto-approval: disabled (enable with `cururu setup auto-approval`)");
@@ -449,7 +455,7 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
             "  Hosted publication: reviews are published as soon as they complete (opt in to a separate approval per review with `[publication] require_approval = true`)"
         );
     }
-    print_auto_approval(&config);
+    print_auto_approval(&config, shared.is_some());
     println!("  Analyzer evidence: {}", on_off(config.analysis.enabled));
     println!(
         "  Automatic context: {}",
