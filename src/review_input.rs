@@ -1268,6 +1268,7 @@ mod tests {
                 title: Some("Tool".into()),
                 message: self.0.into(),
                 details: None,
+                check_failed: false,
             }])
         }
     }

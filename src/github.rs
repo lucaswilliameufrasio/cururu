@@ -887,6 +887,7 @@ impl GitHubClient {
             if !requested && is_cururu_check(&run.name) {
                 continue;
             }
+            let check_failed = run.conclusion.as_deref() == Some("failure");
             let mut complete = false;
             for page_number in 1..=MAX_PAGES {
                 let ann_url = format!(
@@ -919,6 +920,7 @@ impl GitHubClient {
                     title: annotation.title,
                     message: annotation.message,
                     details: annotation.raw_details,
+                    check_failed,
                 }));
                 if last {
                     complete = true;
@@ -2977,6 +2979,10 @@ mod tests {
         let annotations = client.list_check_annotations("head", &[]).await.unwrap();
         assert_eq!(annotations.len(), 1);
         assert_eq!(annotations[0].message, "lint");
+        assert!(
+            annotations[0].check_failed,
+            "the failing check run is carried with its annotation"
+        );
     }
 
     #[tokio::test]

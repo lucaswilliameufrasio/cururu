@@ -250,6 +250,7 @@ mod tests {
             title: Some("safe-title".into()),
             message: "diagnostic".into(),
             details: None,
+            check_failed: false,
         };
         assert_eq!(annotation.line, Some(7));
         assert_eq!(annotation.severity, "high");

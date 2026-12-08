@@ -1028,6 +1028,7 @@ mod tests {
                 }
                 .into(),
                 details: None,
+                check_failed: false,
             }])
         }
     }

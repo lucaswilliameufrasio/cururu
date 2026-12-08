@@ -59,6 +59,7 @@ mod tests {
                 message: String::new(),
                 title: Some("unwrap".into()),
                 details: Some("panic risk".into()),
+                check_failed: false,
             },
             FindingAnnotation {
                 path: "src/other.rs".into(),
@@ -67,6 +68,7 @@ mod tests {
                 message: "not in diff".into(),
                 title: Some("lint".into()),
                 details: None,
+                check_failed: false,
             },
         ];
         let changed_files = [ChangedFile {
@@ -96,6 +98,7 @@ mod tests {
             message: String::new(),
             title: None,
             details: None,
+            check_failed: false,
         }];
         let changed_files = [ChangedFile {
             path: "src/lib.rs".into(),
