@@ -27,7 +27,8 @@ jobs:
   gate:
     # Validates comment commands without joining the concurrency group, so
     # unrelated, mis-cased or unauthorized comments never cancel a review.
-    # Cururu still checks the commenter's write permission itself.
+    # The review checks write access itself; the gate checks it here too so
+    # a read-only member's command cannot cancel a running review.
     if: >-
       github.actor != 'dependabot[bot]' &&
       (
@@ -36,7 +37,9 @@ jobs:
       )
     runs-on: ubuntu-latest
     timeout-minutes: 2
-    permissions: {}
+    # Read the commenter's effective permission before cancelling a review.
+    permissions:
+      pull-requests: read
     outputs:
       run: ${{ steps.command.outputs.run }}
     steps:
@@ -61,6 +64,27 @@ jobs:
             esac
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
+      - name: Require write access for the commenter
+        if: github.event_name == 'issue_comment' && steps.command.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          LOGIN: ${{ github.event.comment.user.login }}
+        run: |
+          # A member or collaborator may have read-only access; without this
+          # check their command would cancel an active review before Cururu
+          # rejects them.
+          if permission="$(gh api "repos/$REPOSITORY/collaborators/$LOGIN/permission" --jq .permission 2>/dev/null)"; then
+            case "$permission" in
+              admin|maintain|write) ;;
+              *)
+                echo "::notice::$LOGIN does not have write access; ignoring the command."
+                echo "run=false" >> "$GITHUB_OUTPUT"
+                ;;
+            esac
+          else
+            echo "::warning::could not read $LOGIN's permission; keeping the association check."
+          fi
 
   discard-pending:
     # A closed or merged PR has nothing left to publish. Joining the review
