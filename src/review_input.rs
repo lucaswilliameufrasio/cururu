@@ -840,7 +840,9 @@ pub fn resolve_local_range(
 /// (explicit files and automatic related files) as a hosted review, read
 /// from the committed `HEAD` of the checkout, or from the target branch tip
 /// of a commit range (the diff itself still runs from its merge base, the way
-/// a hosted change request shows it).
+/// a hosted change request shows it). Both are pinned to the revision
+/// captured while preparing the diff, so a later `HEAD` move cannot mix
+/// context from another commit into the review.
 pub async fn prepare_local_with_context(
     config: &AppConfig,
     root: &Path,
@@ -855,10 +857,7 @@ pub async fn prepare_local_with_context(
     if !context_configured {
         return Ok(prepared);
     }
-    let local = range.map_or_else(
-        || crate::local_git::LocalGit::new(root),
-        |range| crate::local_git::LocalGit::with_base(root, range.base.clone()),
-    );
+    let local = crate::local_git::LocalGit::with_base(root, context_revision(&prepared, range));
     let mut context = review::fetch_repo_context(config, &local).await?;
     if config.context.auto.enabled {
         review::append_auto_context(config, &local, &mut context, &prepared.files).await?;
@@ -867,6 +866,13 @@ pub async fn prepare_local_with_context(
     prepared.snapshot_sha256 = hex::encode(Sha256::digest(bytes));
     prepared.repository_context = Some(context);
     Ok(prepared)
+}
+
+/// Revision whose committed files supply context: the target branch tip of a
+/// range, or the revision `prepare_local` already captured. Pinning it keeps
+/// the context on the reviewed commit even if `HEAD` moves afterwards.
+fn context_revision(prepared: &PreparedReview, range: Option<&LocalRange>) -> String {
+    range.map_or_else(|| prepared.revision.clone(), |range| range.base.clone())
 }
 
 /// Tracked staged and unstaged changes against `HEAD`, or with `range` the
@@ -1766,6 +1772,28 @@ mod tests {
         let context = serde_json::to_string(&prepared.repository_context).unwrap();
         assert!(context.contains("new rules"), "{context}");
         assert!(!context.contains("old rules"), "{context}");
+    }
+
+    #[test]
+    fn local_context_is_pinned_to_the_prepared_revision() {
+        let config = AppConfig::from_local_env().unwrap();
+        let prepared = prepare(
+            &config,
+            "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n",
+            "0123456789abcdef0123456789abcdef01234567".into(),
+            "local",
+        )
+        .unwrap();
+        assert_eq!(
+            context_revision(&prepared, None),
+            "0123456789abcdef0123456789abcdef01234567"
+        );
+        let range = LocalRange {
+            base: "b".repeat(40),
+            merge_base: "m".repeat(40),
+            head: "h".repeat(40),
+        };
+        assert_eq!(context_revision(&prepared, Some(&range)), range.base);
     }
 
     #[test]
