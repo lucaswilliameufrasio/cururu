@@ -944,9 +944,27 @@ async fn main() -> anyhow::Result<()> {
                 );
                 return Ok(());
             }
-            let mut result = match review::run_review(&config, source_control.as_ref()).await {
+            let usage_tracker = crate::review_usage::ReviewUsageTracker::new();
+            let mut result = match review::run_review_tracked(
+                &config,
+                source_control.as_ref(),
+                &usage_tracker,
+            )
+            .await
+            {
                 Ok(result) => result,
                 Err(error) => {
+                    // The model may have been paid for this run before it failed.
+                    if let Some(mut usage) = usage_tracker.failed_record() {
+                        usage.pr = config.source_control.change_request_number;
+                        if let Err(record_error) = source_control.record_review_usage(&usage).await
+                        {
+                            tracing::warn!(
+                                %record_error,
+                                "could not record this failed review run as a marker comment"
+                            );
+                        }
+                    }
                     if review::publish_diff_limit_notice(&config, source_control.as_ref(), &error)
                         .await?
                     {
