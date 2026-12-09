@@ -403,13 +403,12 @@ async fn persisted_review_usage(
 
 /// Keep this paid run in the App store, where a rebase or force-push cannot
 /// erase it. A failed write leaves the checks as the fallback.
-async fn persist_review_usage(
+async fn persist_usage_record(
     store: &DeliveryStore,
     repository: &str,
     pr_number: u64,
-    result: &review::ReviewOutput,
+    mut usage: crate::review_usage::UsageRecord,
 ) {
-    let mut usage = result.usage_record();
     usage.pr = pr_number;
     if let Err(error) = store
         .record_review_usage(repository, pr_number, &usage)
@@ -417,6 +416,15 @@ async fn persist_review_usage(
     {
         warn!(%error, "could not persist this review run for PR usage totals");
     }
+}
+
+async fn persist_review_usage(
+    store: &DeliveryStore,
+    repository: &str,
+    pr_number: u64,
+    result: &review::ReviewOutput,
+) {
+    persist_usage_record(store, repository, pr_number, result.usage_record()).await;
 }
 
 /// Review the PR and publish it, or, when `publication.require_approval` is
@@ -441,11 +449,21 @@ async fn run_pull_request_review_with_evaluator(
         request_cururu_as_reviewer(source_control, app_slug).await;
     }
 
-    let mut result = match review::run_review_with_evaluator(config, source_control, evaluator)
-        .await
+    let usage_tracker = crate::review_usage::ReviewUsageTracker::new();
+    let mut result = match review::run_review_with_evaluator_tracked(
+        config,
+        source_control,
+        evaluator,
+        &usage_tracker,
+    )
+    .await
     {
         Ok(result) => result,
         Err(error) => {
+            // The model may have been paid for this run before it failed.
+            if let Some(usage) = usage_tracker.failed_record() {
+                persist_usage_record(store, repository, pr_number, usage).await;
+            }
             if review::publish_diff_limit_notice(config, source_control, &error).await? {
                 info!("Cururu App review skipped because the diff exceeded the configured limit");
                 return Ok(());

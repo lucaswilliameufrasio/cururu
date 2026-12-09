@@ -227,12 +227,65 @@ async fn ensure_trusted_config_unchanged(
     Ok(())
 }
 
+/// Records every provider call of one review, so a run that paid for a model
+/// call and then failed can still be counted.
+struct ObservedReviewAgent<'a> {
+    inner: &'a dyn cururu_engine::ReviewAgent,
+    tracker: &'a crate::review_usage::ReviewUsageTracker,
+}
+
+#[async_trait::async_trait]
+impl cururu_engine::ReviewAgent for ObservedReviewAgent<'_> {
+    async fn review_chunk(
+        &self,
+        chunk: &cururu_core::DiffChunk,
+    ) -> anyhow::Result<cururu_engine::ChunkResult> {
+        let result = self.inner.review_chunk(chunk).await;
+        self.tracker
+            .note_call(result.as_ref().ok().and_then(|chunk| chunk.usage.as_ref()));
+        result
+    }
+
+    async fn review_chunk_with_more_output(
+        &self,
+        chunk: &cururu_core::DiffChunk,
+    ) -> anyhow::Result<cururu_engine::ChunkResult> {
+        let result = self.inner.review_chunk_with_more_output(chunk).await;
+        self.tracker
+            .note_call(result.as_ref().ok().and_then(|chunk| chunk.usage.as_ref()));
+        result
+    }
+
+    async fn answer_question(
+        &self,
+        tone: &str,
+        technical_level: &str,
+        question: &str,
+        context: &str,
+    ) -> anyhow::Result<String> {
+        self.inner
+            .answer_question(tone, technical_level, question, context)
+            .await
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn run_review(
     config: &AppConfig,
     source_control: &dyn ScmProvider,
 ) -> anyhow::Result<ReviewOutput> {
-    run_review_with_evaluator(config, source_control, None).await
+    let tracker = crate::review_usage::ReviewUsageTracker::new();
+    run_review_tracked(config, source_control, &tracker).await
+}
+
+/// Like [`run_review`], exposing the calls it paid for so a failed run can
+/// still be recorded.
+pub async fn run_review_tracked(
+    config: &AppConfig,
+    source_control: &dyn ScmProvider,
+    tracker: &crate::review_usage::ReviewUsageTracker,
+) -> anyhow::Result<ReviewOutput> {
+    run_review_with_evaluator_tracked(config, source_control, None, tracker).await
 }
 
 #[allow(clippy::too_many_lines)]
@@ -240,6 +293,17 @@ pub async fn run_review_with_evaluator(
     config: &AppConfig,
     source_control: &dyn ScmProvider,
     evaluator_override: Option<&dyn evaluation::ReviewEvaluator>,
+) -> anyhow::Result<ReviewOutput> {
+    let tracker = crate::review_usage::ReviewUsageTracker::new();
+    run_review_with_evaluator_tracked(config, source_control, evaluator_override, &tracker).await
+}
+
+#[allow(clippy::too_many_lines)]
+pub async fn run_review_with_evaluator_tracked(
+    config: &AppConfig,
+    source_control: &dyn ScmProvider,
+    evaluator_override: Option<&dyn evaluation::ReviewEvaluator>,
+    usage_tracker: &crate::review_usage::ReviewUsageTracker,
 ) -> anyhow::Result<ReviewOutput> {
     ensure_evaluator_mode_allowed(config)?;
     if config.evaluator.mode.is_some() {
@@ -262,6 +326,7 @@ pub async fn run_review_with_evaluator(
         info!(model = %choice.model, reason = %choice.reason(), "review model chosen");
     }
     let head_sha = &prepared.revision;
+    let run_id = usage_tracker.start(head_sha);
     let files = &prepared.files;
     let current_patches = crate::review_input::patch_hashes(files);
     let (context_store, prior_feedback, analysis_report) =
@@ -336,8 +401,12 @@ pub async fn run_review_with_evaluator(
         }),
     )?;
 
+    let observed_agent = ObservedReviewAgent {
+        inner: agent.as_ref(),
+        tracker: usage_tracker,
+    };
     let checked = crate::review_input::review_chunks_checked(
-        agent.as_ref(),
+        &observed_agent,
         &prepared,
         chunks,
         &prior_feedback,
@@ -531,7 +600,7 @@ pub async fn run_review_with_evaluator(
         show_cost: config.summary.show_cost,
         logo_url: config.summary.logo_url.clone(),
         changed_files: files.clone(),
-        run_id: crate::review_usage::new_run_id(head_sha),
+        run_id,
         head_sha: head_sha.clone(),
         analysis: analysis_report,
         evaluation: evaluation_report,
@@ -1805,6 +1874,45 @@ mod tests {
         let scm = ChangingHeadScm(std::sync::atomic::AtomicUsize::new(0));
         assert!(super::run_review(&config, &scm).await.is_err());
         assert_eq!(scm.0.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn failed_review_reports_the_usage_of_its_paid_calls() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        let review =
+            serde_json::json!({"model":"fixture","files_reviewed":1,"summary":"ok","findings":[]})
+                .to_string();
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices":[{"message":{"content":review},"finish_reason":"stop"}],
+                "usage": {"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = crate::config::AppConfig::from_local_env().unwrap();
+        config.llm.provider = crate::config::LlmProvider::OpenAI;
+        config.llm.base_url = server.uri();
+        config.llm.api_key = "fixture".into();
+        let tracker = crate::review_usage::ReviewUsageTracker::new();
+        let scm = ChangingHeadScm(std::sync::atomic::AtomicUsize::new(0));
+        assert!(
+            super::run_review_tracked(&config, &scm, &tracker)
+                .await
+                .is_err()
+        );
+        let record = tracker
+            .failed_record()
+            .expect("a paid call must be recorded even when the review fails");
+        assert_eq!(record.head, "head");
+        assert!(record.known);
+        assert_eq!(record.total, 12);
+        assert!(!record.no_model_call);
     }
 
     #[async_trait::async_trait]
