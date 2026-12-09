@@ -53,12 +53,12 @@ pub struct ChunkReview {
 /// Reject input that cannot be represented as a complete text review.
 pub fn ensure_reviewable(prepared: &PreparedReview) -> anyhow::Result<()> {
     anyhow::ensure!(
-        !prepared.chunks.is_empty() || prepared.unreviewable_paths.is_empty(),
-        "only binary files and submodule changes were found; nothing can be reviewed as text"
-    );
-    anyhow::ensure!(
         !prepared.chunks.is_empty(),
-        "no changes available for review"
+        if prepared.unreviewable_paths.is_empty() {
+            "no changes available for review"
+        } else {
+            "no file could be reviewed as text: binary files, submodule changes, oversized files or unsafe paths were found"
+        }
     );
     anyhow::ensure!(
         !prepared.files.iter().any(is_unreviewable),
@@ -485,7 +485,11 @@ pub async fn prepare_codebase(
     revision: String,
     paths: &[String],
 ) -> anyhow::Result<PreparedReview> {
-    let crate::codebase::Selection { files, ignored } = crate::codebase::collect(
+    let crate::codebase::Selection {
+        files,
+        ignored,
+        not_reviewed,
+    } = crate::codebase::collect(
         scm,
         &revision,
         paths,
@@ -494,19 +498,14 @@ pub async fn prepare_codebase(
     )
     .await?;
     let raw = crate::codebase::diff_from_empty_tree(&files);
-    let skipped: Vec<String> = files
-        .iter()
-        .filter_map(|file| match file {
-            crate::codebase::CodebaseFile::Skipped { path } => Some(path.clone()),
-            _ => None,
-        })
-        .collect();
-    // The content bound is `codebase.max_bytes`, checked while collecting; the
+    // The content bound is `codebase.max_bytes`, applied while collecting; the
     // change-request diff limit does not apply to existing code.
     let mut codebase_config = config.clone();
     codebase_config.review.max_diff_bytes = usize::MAX;
     let mut prepared = prepare(&codebase_config, &raw, revision, "codebase")?;
-    prepared.unreviewable_paths.extend(skipped);
+    prepared.unreviewable_paths.extend(not_reviewed);
+    prepared.unreviewable_paths.sort();
+    prepared.unreviewable_paths.dedup();
     prepared.ignored_paths = ignored;
     // Collection can leave out paths that never reach the diff (empty files
     // and paths unsafe in a diff header), so bind the final exclusions to the

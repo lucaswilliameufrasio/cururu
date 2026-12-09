@@ -3,8 +3,8 @@ use crate::output;
 use crate::repository::{RepositoryIdentity, validate_github_adapter};
 use crate::retry::retry_with_backoff;
 use crate::scm::{
-    FindingAnnotation, PriorReviewComment, PriorReviewFeedback, ReviewComment, ReviewCommentDraft,
-    ScmIdentity, ScmProvider,
+    BlobContent, FindingAnnotation, PriorReviewComment, PriorReviewFeedback, RepositoryEntry,
+    RepositoryEntryKind, ReviewComment, ReviewCommentDraft, ScmIdentity, ScmProvider,
 };
 use anyhow::Context;
 use async_trait::async_trait;
@@ -101,6 +101,10 @@ struct GitHubTreeEntry {
     path: String,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    sha: String,
+    #[serde(default)]
+    size: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -566,6 +570,66 @@ impl GitHubClient {
             .context("failed to read file content")
     }
 
+    /// Read one blob through the Git Blobs API without loading more than
+    /// `max_bytes`. A size known from the tree skips the request entirely.
+    pub async fn fetch_repository_blob(
+        &self,
+        entry: &RepositoryEntry,
+        revision: &str,
+        max_bytes: usize,
+    ) -> anyhow::Result<BlobContent> {
+        let max = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        if entry.size.is_some_and(|size| size > max) {
+            return Ok(BlobContent::TooLarge);
+        }
+        let Some(id) = entry.id.as_deref().filter(|id| !id.is_empty()) else {
+            let content = self.fetch_file_at_ref(&entry.path, revision).await?;
+            return Ok(if content.len() > max_bytes {
+                BlobContent::TooLarge
+            } else {
+                BlobContent::Text(content)
+            });
+        };
+        let url = format!(
+            "{}/repos/{}/{}/git/blobs/{}",
+            self.cfg.api_url, self.cfg.owner, self.cfg.repo, id
+        );
+        let mut response = self
+            .client
+            .get(&url)
+            .timeout(Duration::from_secs(30))
+            .header("Accept", "application/vnd.github.raw")
+            .header("X-GitHub-Api-Version", "2026-03-10")
+            .bearer_auth(&self.cfg.token)
+            .send()
+            .await
+            .context("failed to fetch blob content")?
+            .error_for_status()
+            .context("blob content API error")?;
+        let limit = max_bytes.saturating_add(1);
+        let mut body = Vec::with_capacity(limit.min(64 * 1024));
+        while body.len() < limit {
+            let Some(chunk) = response
+                .chunk()
+                .await
+                .context("failed while streaming blob content")?
+            else {
+                break;
+            };
+            let take = (limit - body.len()).min(chunk.len());
+            body.extend_from_slice(&chunk[..take]);
+            if take < chunk.len() {
+                break;
+            }
+        }
+        if body.len() > max_bytes {
+            return Ok(BlobContent::TooLarge);
+        }
+        Ok(BlobContent::Text(
+            String::from_utf8_lossy(&body).into_owned(),
+        ))
+    }
+
     pub async fn fetch_repository_file_at_ref(
         &self,
         repository: &str,
@@ -654,6 +718,21 @@ impl GitHubClient {
         &self,
         sha: &str,
     ) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .list_repository_entries_at_revision(sha)
+            .await?
+            .into_iter()
+            .filter(|entry| entry.kind == RepositoryEntryKind::Blob)
+            .map(|entry| entry.path)
+            .collect())
+    }
+
+    /// Every blob and gitlink in the tree at `sha`; blobs carry their object
+    /// id and size so a bounded read needs no extra metadata request.
+    pub async fn list_repository_entries_at_revision(
+        &self,
+        sha: &str,
+    ) -> anyhow::Result<Vec<RepositoryEntry>> {
         let url = format!(
             "{}/repos/{}/{}/git/trees/{}?recursive=1",
             self.cfg.api_url, self.cfg.owner, self.cfg.repo, sha
@@ -683,8 +762,17 @@ impl GitHubClient {
         Ok(tree
             .tree
             .into_iter()
-            .filter(|entry| entry.kind == "blob")
-            .map(|entry| entry.path)
+            .filter_map(|entry| {
+                if entry.kind != "blob" {
+                    return None;
+                }
+                Some(RepositoryEntry {
+                    path: entry.path,
+                    id: (!entry.sha.is_empty()).then_some(entry.sha),
+                    kind: RepositoryEntryKind::Blob,
+                    size: entry.size,
+                })
+            })
             .collect())
     }
 
@@ -1962,6 +2050,22 @@ impl ScmProvider for GitHubClient {
         Self::list_repository_paths_at_revision(self, revision).await
     }
 
+    async fn list_repository_entries_at_revision(
+        &self,
+        revision: &str,
+    ) -> anyhow::Result<Vec<RepositoryEntry>> {
+        Self::list_repository_entries_at_revision(self, revision).await
+    }
+
+    async fn fetch_repository_blob(
+        &self,
+        entry: &RepositoryEntry,
+        revision: &str,
+        max_bytes: usize,
+    ) -> anyhow::Result<BlobContent> {
+        Self::fetch_repository_blob(self, entry, revision, max_bytes).await
+    }
+
     async fn fetch_prior_review_feedback(
         &self,
         options: &crate::prior_feedback::FeedbackOptions,
@@ -2216,6 +2320,96 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("did not resolve to a commit SHA")
+        );
+    }
+
+    #[tokio::test]
+    async fn repository_entries_carry_blob_ids_and_blob_reads_stay_within_budget() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/git/trees/rev"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "truncated": false,
+                "tree": [
+                    {"path": "big.txt", "type": "blob", "sha": "b1", "size": 40},
+                    {"path": "small.txt", "type": "blob", "sha": "b2", "size": 4}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/git/blobs/b2"))
+            .and(header("Accept", "application/vnd.github.raw"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("text"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/git/blobs/b3"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("more than four bytes"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new(&GitHubConfig {
+            token: "fixture".into(),
+            repository: "owner/repo".into(),
+            owner: "owner".into(),
+            repo: "repo".into(),
+            pr_number: 1,
+            api_url: server.uri(),
+            server_url: "https://example.invalid".into(),
+        })
+        .unwrap();
+        let entries = client
+            .list_repository_entries_at_revision("rev")
+            .await
+            .unwrap();
+        assert_eq!(
+            entries,
+            [
+                RepositoryEntry {
+                    path: "big.txt".into(),
+                    id: Some("b1".into()),
+                    kind: RepositoryEntryKind::Blob,
+                    size: Some(40),
+                },
+                RepositoryEntry {
+                    path: "small.txt".into(),
+                    id: Some("b2".into()),
+                    kind: RepositoryEntryKind::Blob,
+                    size: Some(4),
+                },
+            ]
+        );
+        // The tree size is enough to rule out a read.
+        assert_eq!(
+            client
+                .fetch_repository_blob(&entries[0], "rev", 10)
+                .await
+                .unwrap(),
+            BlobContent::TooLarge
+        );
+        assert_eq!(
+            client
+                .fetch_repository_blob(&entries[1], "rev", 10)
+                .await
+                .unwrap(),
+            BlobContent::Text("text".into())
+        );
+        // Without a reported size the read itself stays bounded.
+        let unknown = RepositoryEntry {
+            path: "unknown.txt".into(),
+            id: Some("b3".into()),
+            kind: RepositoryEntryKind::Blob,
+            size: None,
+        };
+        assert_eq!(
+            client
+                .fetch_repository_blob(&unknown, "rev", 4)
+                .await
+                .unwrap(),
+            BlobContent::TooLarge
         );
     }
 

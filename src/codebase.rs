@@ -11,16 +11,7 @@ pub const DEFAULT_MAX_BYTES: usize = 1_000_000;
 /// count toward the byte bound but still cost a read each.
 pub const MAX_FILES: usize = 5_000;
 
-/// The selection is larger than `codebase.max_bytes`.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "the selected files exceed codebase.max_bytes ({limit} bytes); select fewer paths (for example --path 'src/**') or raise the limit"
-)]
-pub struct CodebaseTooLarge {
-    pub limit: usize,
-}
-
-/// One file of the selection.
+/// One file of the selection that reaches the diff.
 #[derive(Debug)]
 pub enum CodebaseFile {
     Text {
@@ -30,11 +21,6 @@ pub enum CodebaseFile {
     /// Binary content, shown as a binary change so the pipeline reports it as
     /// not reviewed.
     Binary {
-        path: String,
-    },
-    /// A path that cannot be written into a diff header safely (a control
-    /// character such as a newline, or ` b/`); left out and reported.
-    Skipped {
         path: String,
     },
 }
@@ -51,7 +37,6 @@ pub fn diff_from_empty_tree(files: &[CodebaseFile]) -> String {
     let mut diff = String::new();
     for file in files {
         match file {
-            CodebaseFile::Skipped { .. } => {}
             CodebaseFile::Binary { path } => {
                 let _ = write!(
                     diff,
@@ -84,13 +69,20 @@ pub fn diff_from_empty_tree(files: &[CodebaseFile]) -> String {
 /// The files of a codebase review and the paths `review.ignore` left out.
 #[derive(Debug)]
 pub struct Selection {
+    /// Blobs that reach the diff, as text or as a binary change.
     pub files: Vec<CodebaseFile>,
     pub ignored: Vec<String>,
+    /// Paths that cannot be reviewed as text and have no diff entry: paths
+    /// unsafe in a diff header and blobs that do not fit the remaining
+    /// `codebase.max_bytes` budget. They are reported, never silently
+    /// classified as binary.
+    pub not_reviewed: Vec<String>,
 }
 
 /// Collect the selected committed files at `revision` through any SCM
-/// adapter (a local checkout or the hosting API). Fails when the content
-/// exceeds `max_bytes`, so a large repository is never sent by surprise.
+/// adapter (a local checkout or the hosting API). Each blob is read within
+/// the remaining `max_bytes` budget; a file that does not fit is listed as
+/// not reviewed instead of failing the whole review.
 pub async fn collect(
     scm: &dyn ScmProvider,
     revision: &str,
@@ -105,54 +97,70 @@ pub async fn collect(
         })?);
     }
     let selection = builder.build()?;
-    let (mut paths, mut ignored): (Vec<String>, Vec<String>) = scm
-        .list_repository_paths_at_revision(revision)
+    let (mut entries, ignored_entries): (Vec<_>, Vec<_>) = scm
+        .list_repository_entries_at_revision(revision)
         .await?
         .into_iter()
-        .filter(|path| patterns.is_empty() || selection.is_match(path))
-        .partition(|path| !ignore.is_match(path));
-    paths.sort();
+        .filter(|entry| patterns.is_empty() || selection.is_match(&entry.path))
+        .partition(|entry| !ignore.is_match(&entry.path));
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    let mut ignored: Vec<String> = ignored_entries
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect();
     ignored.sort();
     anyhow::ensure!(
-        !paths.is_empty(),
+        !entries.is_empty(),
         "no committed file matches the codebase selection"
     );
     anyhow::ensure!(
-        paths.len() <= MAX_FILES,
+        entries.len() <= MAX_FILES,
         "the selection has {} files, more than {MAX_FILES}; select fewer paths (for example --path 'src/**')",
-        paths.len()
+        entries.len()
     );
     let mut total = 0usize;
-    let mut files = Vec::with_capacity(paths.len());
-    for path in paths {
-        if !header_safe(&path) {
-            files.push(CodebaseFile::Skipped { path });
+    let mut files = Vec::with_capacity(entries.len());
+    let mut not_reviewed = Vec::new();
+    for entry in entries {
+        if !header_safe(&entry.path) {
+            not_reviewed.push(entry.path);
             continue;
         }
-        let content = scm.fetch_file_at_ref(&path, revision).await;
-        let file = match content {
-            // The hosting API decodes content lossily, so U+FFFD marks bytes
-            // that were not UTF-8; such a file is reported as not reviewed.
-            Ok(content) if content.contains('\0') || content.contains('\u{FFFD}') => {
-                CodebaseFile::Binary { path }
+        let remaining = max_bytes.saturating_sub(total);
+        let file = match scm
+            .fetch_repository_blob(&entry, revision, remaining)
+            .await?
+        {
+            crate::scm::BlobContent::Text(content)
+                if content.contains('\0') || content.contains('\u{FFFD}') =>
+            {
+                CodebaseFile::Binary { path: entry.path }
             }
-            Ok(content) => {
+            crate::scm::BlobContent::Text(content) => {
                 total = total.saturating_add(content.len());
-                if total > max_bytes {
-                    return Err(CodebaseTooLarge { limit: max_bytes }.into());
+                CodebaseFile::Text {
+                    path: entry.path,
+                    content,
                 }
-                CodebaseFile::Text { path, content }
             }
-            // A local file that is not UTF-8 or is too large to read is
-            // reported as not reviewed instead of failing the whole review.
-            Err(error) if error.is::<crate::local_git::UnreadableFile>() => {
-                CodebaseFile::Binary { path }
+            // Binary content is still shown as a binary change, so the
+            // pipeline reports it as not reviewed in the usual section.
+            crate::scm::BlobContent::NotText => CodebaseFile::Binary { path: entry.path },
+            // A text blob that does not fit is reported by name with the
+            // other coverage gaps; it must not look like a binary file.
+            crate::scm::BlobContent::TooLarge => {
+                not_reviewed.push(entry.path);
+                continue;
             }
-            Err(error) => return Err(error),
         };
         files.push(file);
     }
-    Ok(Selection { files, ignored })
+    not_reviewed.sort();
+    Ok(Selection {
+        files,
+        ignored,
+        not_reviewed,
+    })
 }
 
 /// A hosted repository seen at one fixed revision: both its base and its
@@ -193,6 +201,24 @@ impl ScmProvider for AtRevision<'_> {
     ) -> anyhow::Result<Vec<String>> {
         self.inner.list_repository_paths_at_revision(revision).await
     }
+    async fn list_repository_entries_at_revision(
+        &self,
+        revision: &str,
+    ) -> anyhow::Result<Vec<crate::scm::RepositoryEntry>> {
+        self.inner
+            .list_repository_entries_at_revision(revision)
+            .await
+    }
+    async fn fetch_repository_blob(
+        &self,
+        entry: &crate::scm::RepositoryEntry,
+        revision: &str,
+        max_bytes: usize,
+    ) -> anyhow::Result<crate::scm::BlobContent> {
+        self.inner
+            .fetch_repository_blob(entry, revision, max_bytes)
+            .await
+    }
     async fn fetch_config_toml(&self, revision: &str) -> anyhow::Result<Option<String>> {
         self.inner.fetch_config_toml(revision).await
     }
@@ -214,7 +240,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collects_selected_committed_files_and_enforces_the_limit() {
+    async fn collects_selected_files_and_reports_what_does_not_fit() {
         let dir = tempfile::tempdir().unwrap();
         git(dir.path(), &["init", "-q"]);
         git(dir.path(), &["config", "user.email", "t@example.invalid"]);
@@ -224,6 +250,7 @@ mod tests {
             ("src/gen/out.rs", b"generated\n"),
             ("docs/guide.md", b"# Guide\n"),
             ("assets/logo.png", b"\x89PNG\x00\x01"),
+            ("big.txt", b"0123456789ABCDEFGHIJKL\n"),
             ("odd\nname.txt", b"text\n"),
         ] {
             let file = dir.path().join(path);
@@ -249,20 +276,20 @@ mod tests {
                 .map(|file| match file {
                     CodebaseFile::Text { path, .. } => path.clone(),
                     CodebaseFile::Binary { path } => format!("{path} (binary)"),
-                    CodebaseFile::Skipped { path } => format!("{path} (skipped)"),
                 })
                 .collect()
         };
 
         let selection = collect(&local, &head, &[], &ignore, 1000).await.unwrap();
         assert_eq!(selection.ignored, ["src/gen/out.rs"]);
+        assert_eq!(selection.not_reviewed, ["odd\nname.txt"]);
         let all = selection.files;
         assert_eq!(
             names(&all),
             [
                 "assets/logo.png (binary)",
+                "big.txt",
                 "docs/guide.md",
-                "odd\nname.txt (skipped)",
                 "src/lib.rs"
             ]
         );
@@ -276,10 +303,16 @@ mod tests {
             .files;
         assert_eq!(names(&src), ["src/lib.rs"]);
 
-        let error = collect(&local, &head, &[], &ignore, 10).await.unwrap_err();
-        assert!(
-            error.downcast_ref::<CodebaseTooLarge>().is_some(),
-            "{error:#}"
+        // A text file that does not fit the remaining budget is reported by
+        // name, never turned into a binary change and never a hard failure.
+        let tight = collect(&local, &head, &[], &ignore, 20).await.unwrap();
+        assert_eq!(
+            tight.not_reviewed,
+            ["big.txt", "odd\nname.txt", "src/lib.rs"]
+        );
+        assert_eq!(
+            names(&tight.files),
+            ["assets/logo.png (binary)", "docs/guide.md"]
         );
         assert!(
             collect(&local, &head, &["nothing/**".into()], &ignore, 1000)
@@ -305,9 +338,6 @@ mod tests {
             },
             CodebaseFile::Binary {
                 path: "logo.png".into(),
-            },
-            CodebaseFile::Skipped {
-                path: "evil\ndiff --git a/x b/x".into(),
             },
         ];
         let diff = diff_from_empty_tree(&files);

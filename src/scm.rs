@@ -12,6 +12,33 @@ pub struct ScmIdentity {
     pub kind: String,
 }
 
+/// One committed tree entry a review can consider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryEntry {
+    pub path: String,
+    /// The blob object id, when the adapter reports one.
+    pub id: Option<String>,
+    pub kind: RepositoryEntryKind,
+    /// Exact content size in bytes, when the adapter reports it.
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepositoryEntryKind {
+    /// A regular file whose content can be read as text.
+    Blob,
+}
+
+/// Result of reading one repository blob within a byte budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlobContent {
+    Text(String),
+    /// The blob does not fit the remaining budget; it is reported, not read.
+    TooLarge,
+    /// The blob is not UTF-8 text.
+    NotText,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ReviewComment {
     pub id: u64,
@@ -49,6 +76,38 @@ pub trait ScmProvider: Send + Sync {
     ) -> anyhow::Result<Vec<String>> {
         let _ = revision;
         anyhow::bail!("SCM adapter does not support repository tree access")
+    }
+    /// Every committed blob at `revision` a review can consider. Adapters
+    /// that only list file paths report blobs without an object id.
+    async fn list_repository_entries_at_revision(
+        &self,
+        revision: &str,
+    ) -> anyhow::Result<Vec<RepositoryEntry>> {
+        Ok(self
+            .list_repository_paths_at_revision(revision)
+            .await?
+            .into_iter()
+            .map(|path| RepositoryEntry {
+                path,
+                id: None,
+                kind: RepositoryEntryKind::Blob,
+                size: None,
+            })
+            .collect())
+    }
+    /// Read one committed blob without loading more than `max_bytes`.
+    async fn fetch_repository_blob(
+        &self,
+        entry: &RepositoryEntry,
+        revision: &str,
+        max_bytes: usize,
+    ) -> anyhow::Result<BlobContent> {
+        let content = self.fetch_file_at_ref(&entry.path, revision).await?;
+        Ok(if content.len() > max_bytes {
+            BlobContent::TooLarge
+        } else {
+            BlobContent::Text(content)
+        })
     }
     async fn fetch_prior_review_feedback(
         &self,
