@@ -2,7 +2,7 @@
 //! same repository context as hosted reviews. Context comes from committed
 //! revisions (`HEAD`), never from uncommitted working-tree files.
 
-use crate::scm::ScmProvider;
+use crate::scm::{BlobContent, RepositoryEntry, RepositoryEntryKind, ScmProvider};
 use anyhow::Context;
 use async_trait::async_trait;
 use std::path::PathBuf;
@@ -49,6 +49,20 @@ impl LocalGit {
     /// `max_bytes` of output within [`GIT_TIMEOUT`].
     async fn git(&self, args: &[&str], max_bytes: usize) -> anyhow::Result<Vec<u8>> {
         let command = args.first().copied().unwrap_or_default();
+        self.git_bounded(args, max_bytes).await?.map_or_else(
+            || anyhow::bail!("git {command} output exceeds {max_bytes} bytes"),
+            Ok,
+        )
+    }
+
+    /// Like [`Self::git`], but `None` means the output is larger than the
+    /// bound instead of a failure.
+    async fn git_bounded(
+        &self,
+        args: &[&str],
+        max_bytes: usize,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let command = args.first().copied().unwrap_or_default();
         let mut child = Command::new("git")
             .current_dir(&self.root)
             .args([
@@ -82,11 +96,11 @@ impl LocalGit {
         let status = match finished {
             Err(_) => anyhow::bail!("git {command} timed out"),
             Ok(Err(error)) => return Err(error).context("failed to read git output"),
-            Ok(Ok(None)) => anyhow::bail!("git {command} output exceeds {max_bytes} bytes"),
+            Ok(Ok(None)) => return Ok(None),
             Ok(Ok(Some(status))) => status,
         };
         anyhow::ensure!(status.success(), "git {command} failed");
-        Ok(output)
+        Ok(Some(output))
     }
 
     /// A repository-relative path: no empty, `.` or `..` components, so it
@@ -143,15 +157,28 @@ impl ScmProvider for LocalGit {
         &self,
         revision: &str,
     ) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .list_repository_entries_at_revision(revision)
+            .await?
+            .into_iter()
+            .filter(|entry| entry.kind == RepositoryEntryKind::Blob)
+            .map(|entry| entry.path)
+            .collect())
+    }
+
+    async fn list_repository_entries_at_revision(
+        &self,
+        revision: &str,
+    ) -> anyhow::Result<Vec<RepositoryEntry>> {
         Self::valid_revision(revision)?;
         let raw = self
             .git(
-                &["ls-tree", "-r", "-z", "--full-tree", revision],
+                &["ls-tree", "-r", "-z", "-l", "--full-tree", revision],
                 MAX_TREE_BYTES,
             )
             .await?;
-        // Entries are `<mode> <type> <object>\t<path>`; only files are kept,
-        // as with the GitHub tree API (submodules are commits, not blobs).
+        // Entries are `<mode> <type> <object> <size>\t<path>`; blobs are
+        // files and commits are submodule gitlinks.
         let entries: Vec<&[u8]> = raw
             .split(|byte| *byte == 0)
             .filter(|entry| !entry.is_empty())
@@ -165,31 +192,72 @@ impl ScmProvider for LocalGit {
             .filter_map(|entry| {
                 let tab = entry.iter().position(|byte| *byte == b'\t')?;
                 let (meta, path) = (&entry[..tab], &entry[tab + 1..]);
-                let is_blob = meta.split(|byte| *byte == b' ').nth(1) == Some(b"blob".as_slice());
-                is_blob.then(|| String::from_utf8(path.to_vec()).ok())?
+                let mut fields = meta.split(|byte| *byte == b' ');
+                let _mode = fields.next()?;
+                let kind = match fields.next()? {
+                    b"blob" => RepositoryEntryKind::Blob,
+                    b"commit" => RepositoryEntryKind::Gitlink,
+                    _ => return None,
+                };
+                let id = String::from_utf8(fields.next()?.to_vec()).ok();
+                let size = fields
+                    .next()
+                    .and_then(|size| std::str::from_utf8(size).ok())
+                    .and_then(|size| size.parse().ok());
+                Some(RepositoryEntry {
+                    path: String::from_utf8(path.to_vec()).ok()?,
+                    id,
+                    kind,
+                    size,
+                })
             })
             .collect())
     }
 
-    async fn fetch_file_at_ref(&self, path: &str, revision: &str) -> anyhow::Result<String> {
+    async fn fetch_repository_blob(
+        &self,
+        entry: &RepositoryEntry,
+        revision: &str,
+        max_bytes: usize,
+    ) -> anyhow::Result<BlobContent> {
         Self::valid_revision(revision)?;
-        anyhow::ensure!(Self::valid_path(path), "invalid repository path");
-        let object = format!("{revision}:{path}");
-        let size: usize = String::from_utf8(
-            self.git(&["cat-file", "-s", &object], MAX_METADATA_BYTES)
-                .await?,
-        )?
-        .trim()
-        .parse()
-        .context("invalid git object size")?;
-        if size > MAX_CONTEXT_FILE_BYTES {
-            return Err(UnreadableFile::TooLarge.into());
+        anyhow::ensure!(Self::valid_path(&entry.path), "invalid repository path");
+        if entry
+            .size
+            .is_some_and(|size| size > u64::try_from(max_bytes).unwrap_or(u64::MAX))
+        {
+            return Ok(BlobContent::TooLarge);
         }
-        String::from_utf8(
-            self.git(&["cat-file", "blob", &object], MAX_CONTEXT_FILE_BYTES)
-                .await?,
-        )
-        .map_err(|_| UnreadableFile::NotText.into())
+        let object = entry
+            .id
+            .as_ref()
+            .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .cloned()
+            .unwrap_or_else(|| format!("{revision}:{}", entry.path));
+        let Some(bytes) = self
+            .git_bounded(&["cat-file", "blob", &object], max_bytes)
+            .await?
+        else {
+            return Ok(BlobContent::TooLarge);
+        };
+        Ok(String::from_utf8(bytes).map_or(BlobContent::NotText, BlobContent::Text))
+    }
+
+    async fn fetch_file_at_ref(&self, path: &str, revision: &str) -> anyhow::Result<String> {
+        let entry = RepositoryEntry {
+            path: path.to_owned(),
+            id: None,
+            kind: RepositoryEntryKind::Blob,
+            size: None,
+        };
+        match self
+            .fetch_repository_blob(&entry, revision, MAX_CONTEXT_FILE_BYTES)
+            .await?
+        {
+            BlobContent::Text(content) => Ok(content),
+            BlobContent::TooLarge => Err(UnreadableFile::TooLarge.into()),
+            BlobContent::NotText => Err(UnreadableFile::NotText.into()),
+        }
     }
 }
 
@@ -254,6 +322,15 @@ mod tests {
                 .await
                 .unwrap(),
             ["src/lib.rs"]
+        );
+        assert!(
+            local
+                .list_repository_entries_at_revision(&head)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| entry.path == "vendor/sub"
+                    && entry.kind == RepositoryEntryKind::Gitlink)
         );
         assert_eq!(
             local.fetch_file_at_ref("src/lib.rs", &head).await.unwrap(),

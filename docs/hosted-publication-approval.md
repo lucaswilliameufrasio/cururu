@@ -9,9 +9,11 @@ configuration (the base revision's `.cururu.toml` or the shared base), off by
 default. Some organizations find approving every review tedious, so the v5 rule
 became a choice. When it is off, the Action and the App publish a review as
 soon as it completes and record it as a completed `Cururu review` check that
-carries its usage, so PR cost totals still count it. When it is on, everything
-below applies. The setting is read from the base revision, so a pull request
-cannot turn it off for itself.
+carries its usage, so PR cost totals still count it. The run is also persisted
+per PR (the App store or a hidden marker comment), so a rebase or force-push
+cannot erase it from the totals. When it is on, everything below applies. The
+setting is read from the base revision, so a pull request cannot turn it off for
+itself.
 
 Enable it per repository or for an organization's shared base:
 

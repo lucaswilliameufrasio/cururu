@@ -17,10 +17,12 @@ selection.
 - **Selection:** every tracked file, or the files matching `--path` globs
   (repeatable), minus `review.ignore`.
 - **Limit:** `[codebase] max_bytes` (default 1000000) bounds the collected file
-  content. A larger selection fails before anything is sent and suggests
-  narrowing it with `--path`. `prepare-review --codebase` shows the files and
+  content. Each blob is read within the budget that remains, so a large file is
+  never downloaded whole; a text file that does not fit is listed as not
+  reviewed with the other coverage gaps, not as a binary file and not as a
+  failure of the whole review. `prepare-review --codebase` shows the files and
   chunks, so the size can be checked before `--confirm-send`.
-- **At most 5000 files** are read; a larger selection fails and suggests
+- **At most 5000 entries** are read; a larger selection fails and suggests
   `--path`, since empty and binary files cost a read without counting toward
   `max_bytes`.
 - **Binary files and files Cururu cannot read as text** are listed as not
@@ -28,6 +30,9 @@ selection.
   replacement characters, so a file containing U+FFFD is treated as binary
   there; legitimate text with that character is rare and is reported, not
   hidden.
+- **Submodule gitlinks** are not files and are never read. Each selected
+  gitlink is listed as not reviewed, so a repository whose code lives in
+  submodules shows that gap instead of silently omitting it from coverage.
 - **GitHub size limit:** a report longer than 60000 characters fails and
   suggests narrowing the selection or lowering `policy.max_findings`, since
   GitHub rejects longer issues and comments.

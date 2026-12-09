@@ -88,6 +88,19 @@ impl DeliveryStore {
         .execute(&pool)
         .await
         .context("failed to initialize GitHub mention rate limits")?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS review_usage_runs (
+                repository TEXT NOT NULL,
+                pr_number BIGINT NOT NULL,
+                run TEXT NOT NULL,
+                record TEXT NOT NULL,
+                recorded_at BIGINT NOT NULL,
+                PRIMARY KEY (repository, pr_number, run)
+            )",
+        )
+        .execute(&pool)
+        .await
+        .context("failed to initialize review usage records")?;
 
         initialize_candidates(&pool, sqlite).await?;
 
@@ -235,6 +248,54 @@ impl DeliveryStore {
         .await
         .context("failed to prune old hosted candidates")?;
         Ok(result.rows_affected())
+    }
+
+    /// Persist one paid review run for a change request. The run id is unique,
+    /// so a retried write updates the same row instead of counting twice.
+    pub async fn record_review_usage(
+        &self,
+        repository: &str,
+        pr_number: u64,
+        record: &crate::review_usage::UsageRecord,
+    ) -> anyhow::Result<()> {
+        let encoded = serde_json::to_string(record).context("failed to encode review usage")?;
+        sqlx::query(self.sql(
+            "INSERT INTO review_usage_runs (repository, pr_number, run, record, recorded_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(repository, pr_number, run) DO UPDATE SET record = excluded.record, recorded_at = excluded.recorded_at",
+            "INSERT INTO review_usage_runs (repository, pr_number, run, record, recorded_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT(repository, pr_number, run) DO UPDATE SET record = excluded.record, recorded_at = excluded.recorded_at",
+        ))
+        .bind(repository)
+        .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
+        .bind(&record.run)
+        .bind(encoded)
+        .bind(epoch_seconds())
+        .execute(&self.pool)
+        .await
+        .context("failed to record review usage")?;
+        Ok(())
+    }
+
+    /// Every review run persisted for one change request, oldest first.
+    pub async fn review_usage_records(
+        &self,
+        repository: &str,
+        pr_number: u64,
+    ) -> anyhow::Result<Vec<crate::review_usage::UsageRecord>> {
+        let rows = sqlx::query(self.sql(
+            "SELECT record FROM review_usage_runs WHERE repository = ? AND pr_number = ? ORDER BY recorded_at, run",
+            "SELECT record FROM review_usage_runs WHERE repository = $1 AND pr_number = $2 ORDER BY recorded_at, run",
+        ))
+        .bind(repository)
+        .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to read recorded review usage")?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let encoded: String = sqlx::Row::try_get(&row, "record").ok()?;
+                serde_json::from_str(&encoded).ok()
+            })
+            .collect())
     }
 
     /// Store a new pending candidate and supersede earlier pending ones for
@@ -589,6 +650,44 @@ mod tests {
         assert!(store.claim_next().await.unwrap().is_none());
         store.finish(&first.id).await.unwrap();
         assert!(store.claim_next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn sqlite_review_usage_is_scoped_per_pr_and_deduplicated_by_run() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("cururu.db");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let store = DeliveryStore::connect(&url).await.unwrap();
+        let mut first = crate::review_usage::UsageRecord::new("r1", "old-head", None);
+        first.pr = 1;
+        first.total = 10;
+        let mut second = crate::review_usage::UsageRecord::new("r2", "new-head", None);
+        second.pr = 1;
+        let mut other = crate::review_usage::UsageRecord::new("r1", "old-head", None);
+        other.pr = 2;
+
+        store.record_review_usage("o/r", 1, &first).await.unwrap();
+        store.record_review_usage("o/r", 1, &second).await.unwrap();
+        store.record_review_usage("o/r", 2, &other).await.unwrap();
+        // The same run is updated, never counted twice.
+        first.total = 20;
+        store.record_review_usage("o/r", 1, &first).await.unwrap();
+
+        let records = store.review_usage_records("o/r", 1).await.unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records
+                .iter()
+                .find(|record| record.run == "r1")
+                .unwrap()
+                .total,
+            20
+        );
+        assert_eq!(store.review_usage_records("o/r", 2).await.unwrap().len(), 1);
+        assert_eq!(
+            store.review_usage_records("o/other", 1).await.unwrap(),
+            Vec::new()
+        );
     }
 
     #[tokio::test]
