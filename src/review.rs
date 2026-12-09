@@ -289,16 +289,6 @@ pub async fn run_review_tracked(
 }
 
 #[allow(clippy::too_many_lines)]
-pub async fn run_review_with_evaluator(
-    config: &AppConfig,
-    source_control: &dyn ScmProvider,
-    evaluator_override: Option<&dyn evaluation::ReviewEvaluator>,
-) -> anyhow::Result<ReviewOutput> {
-    let tracker = crate::review_usage::ReviewUsageTracker::new();
-    run_review_with_evaluator_tracked(config, source_control, evaluator_override, &tracker).await
-}
-
-#[allow(clippy::too_many_lines)]
 pub async fn run_review_with_evaluator_tracked(
     config: &AppConfig,
     source_control: &dyn ScmProvider,
@@ -926,7 +916,10 @@ mod tests {
             config.evaluator.repository_allowed = true;
             config.trusted_config_snapshot =
                 Some(("base".into(), Some(super::trusted_config_hash("original"))));
-            let result = super::run_review_with_evaluator(&config, &scm, Some(&evaluator)).await;
+            let tracker = crate::review_usage::ReviewUsageTracker::new();
+            let result =
+                super::run_review_with_evaluator_tracked(&config, &scm, Some(&evaluator), &tracker)
+                    .await;
             if mutate {
                 assert!(
                     result

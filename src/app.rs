@@ -430,6 +430,7 @@ async fn persist_review_usage(
 /// Review the PR and publish it, or, when `publication.require_approval` is
 /// on, present a publication candidate for approval; then nothing is
 /// commented on the PR here except the diff-limit notice.
+#[allow(clippy::too_many_lines)]
 async fn run_pull_request_review_with_evaluator(
     store: &DeliveryStore,
     app_slug: &str,

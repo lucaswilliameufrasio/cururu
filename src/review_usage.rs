@@ -210,6 +210,7 @@ impl ReviewUsageTracker {
         }
         let usage = merge_attempt_usage(&state.attempts);
         let mut record = UsageRecord::new(&state.run_id, &state.head, usage.as_ref());
+        drop(state);
         record.no_model_call = false;
         Some(record)
     }
@@ -343,7 +344,7 @@ mod tests {
         assert_eq!(record.total, 0);
 
         let history = UsageHistory {
-            records: vec![record.clone()],
+            records: vec![record],
             complete: true,
         };
         assert_eq!(paid_reviews(&history), 1);
