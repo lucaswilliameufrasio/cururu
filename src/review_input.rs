@@ -256,7 +256,15 @@ pub async fn review_chunks_checked(
                 chunk = chunk.index,
                 "chunk review was invalid or inconsistent; retrying once"
             );
-            result = review_chunk_or_retry_cut_off(agent, chunk).await?;
+            let first = result;
+            let retried = review_chunk_or_retry_cut_off(agent, chunk).await?;
+            // The provider billed both calls, so the chunk reports their sum;
+            // if either response lacks metrics the usage stays incomplete.
+            let usage = cururu_engine::merge_usage(&[first, retried.clone()]);
+            result = cururu_engine::ChunkResult {
+                review: retried.review,
+                usage,
+            };
         }
         // A finding still on a line outside the diff after the retry is
         // dropped and counted; any other invalid finding stays fatal.
@@ -299,25 +307,35 @@ pub async fn review_chunks_checked(
     Ok(checked)
 }
 
-/// Remove findings whose line is outside the diff of their file, and return
-/// how many were removed. Findings with other problems are kept, so their
-/// validation still fails.
+/// Remove findings that fail *only* because their line is outside the diff of
+/// their file, and return how many were removed. Findings with any other
+/// problem, such as an unknown severity, are kept so their validation still
+/// fails: a misplaced anchor must not launder a malformed finding.
 fn drop_findings_outside_diff(
     prepared: &PreparedReview,
     review: &mut cururu_core::ReviewResult,
 ) -> usize {
     let before = review.findings.len();
-    review.findings.retain(|finding| {
-        let Some(line) = finding.line else {
-            return true;
-        };
-        prepared
-            .files
-            .iter()
-            .find(|file| file.path == finding.path)
-            .is_none_or(|file| file.right_lines.contains(&line))
-    });
+    review
+        .findings
+        .retain(|finding| !fails_only_on_anchor(prepared, finding));
     before - review.findings.len()
+}
+
+/// Whether the only thing wrong with `finding` is a line outside the diff.
+fn fails_only_on_anchor(prepared: &PreparedReview, finding: &cururu_core::ReviewFinding) -> bool {
+    let Some(line) = finding.line else {
+        return false;
+    };
+    let Some(file) = prepared.files.iter().find(|file| file.path == finding.path) else {
+        return false;
+    };
+    if file.right_lines.contains(&line) {
+        return false;
+    }
+    let mut anchored = finding.clone();
+    anchored.line = None;
+    validate_finding(prepared, &anchored).is_ok()
 }
 
 /// Review a chunk; when the response was cut off at the output limit (often
@@ -338,7 +356,12 @@ async fn review_chunk_or_retry_cut_off(
                 chunk = chunk.index,
                 "review was cut off at the output limit; retrying once with a larger limit"
             );
-            agent.review_chunk_with_more_output(chunk).await
+            let mut retried = agent.review_chunk_with_more_output(chunk).await?;
+            // The cut-off attempt was billed too, but the failure carries no
+            // usage. Mark the chunk's usage as incomplete instead of showing
+            // the retry alone as the total.
+            retried.usage = None;
+            Ok(retried)
         }
         other => other,
     }
@@ -485,6 +508,15 @@ pub async fn prepare_codebase(
     let mut prepared = prepare(&codebase_config, &raw, revision, "codebase")?;
     prepared.unreviewable_paths.extend(skipped);
     prepared.ignored_paths = ignored;
+    // Collection can leave out paths that never reach the diff (empty files
+    // and paths unsafe in a diff header), so bind the final exclusions to the
+    // snapshot: the same diff with a different reported scope is another input.
+    let bytes = serde_json::to_vec(&(
+        &prepared.snapshot_sha256,
+        &prepared.ignored_paths,
+        &prepared.unreviewable_paths,
+    ))?;
+    prepared.snapshot_sha256 = hex::encode(Sha256::digest(bytes));
     let context_configured = config.context.auto.enabled
         || !(config.context.conventions.is_empty()
             && config.context.specifications.is_empty()
@@ -607,9 +639,22 @@ pub fn build_chunks(config: &AppConfig, files: &[ChangedFile]) -> (Vec<DiffChunk
     } else {
         0
     };
-    let mut chunks = diff::chunk_files(files, chunk_bytes - reserve, config.review.max_diff_bytes);
+    let reduced = chunk_bytes - reserve;
+    let truncated_paths = diff::truncated_paths(files, reduced);
+    if !truncated_paths.is_empty() && reserve > 0 {
+        // Cross-reference notes are optional; reviewing a line in full is
+        // not. When the reserve would cut a line that fits the configured
+        // chunk, prefer the complete layout without notes.
+        let complete_truncated = diff::truncated_paths(files, chunk_bytes);
+        if complete_truncated.len() < truncated_paths.len() {
+            return (
+                diff::chunk_files(files, chunk_bytes, config.review.max_diff_bytes),
+                complete_truncated,
+            );
+        }
+    }
+    let mut chunks = diff::chunk_files(files, reduced, config.review.max_diff_bytes);
     cururu_core::annotate_cross_references(&mut chunks, reserve);
-    let truncated_paths = diff::truncated_paths(files, chunk_bytes - reserve);
     (chunks, truncated_paths)
 }
 
@@ -838,8 +883,11 @@ pub fn resolve_local_range(
 
 /// Prepare local changes and, when configured, the same repository context
 /// (explicit files and automatic related files) as a hosted review, read
-/// from the committed `HEAD` of the checkout, or from the merge base of a
-/// commit range.
+/// from the committed `HEAD` of the checkout, or from the target branch tip
+/// of a commit range (the diff itself still runs from its merge base, the way
+/// a hosted change request shows it). Both are pinned to the revision
+/// captured while preparing the diff, so a later `HEAD` move cannot mix
+/// context from another commit into the review.
 pub async fn prepare_local_with_context(
     config: &AppConfig,
     root: &Path,
@@ -854,10 +902,7 @@ pub async fn prepare_local_with_context(
     if !context_configured {
         return Ok(prepared);
     }
-    let local = range.map_or_else(
-        || crate::local_git::LocalGit::new(root),
-        |range| crate::local_git::LocalGit::with_base(root, range.merge_base.clone()),
-    );
+    let local = crate::local_git::LocalGit::with_base(root, context_revision(&prepared, range));
     let mut context = review::fetch_repo_context(config, &local).await?;
     if config.context.auto.enabled {
         review::append_auto_context(config, &local, &mut context, &prepared.files).await?;
@@ -866,6 +911,13 @@ pub async fn prepare_local_with_context(
     prepared.snapshot_sha256 = hex::encode(Sha256::digest(bytes));
     prepared.repository_context = Some(context);
     Ok(prepared)
+}
+
+/// Revision whose committed files supply context: the target branch tip of a
+/// range, or the revision `prepare_local` already captured. Pinning it keeps
+/// the context on the reviewed commit even if `HEAD` moves afterwards.
+fn context_revision(prepared: &PreparedReview, range: Option<&LocalRange>) -> String {
+    range.map_or_else(|| prepared.revision.clone(), |range| range.base.clone())
 }
 
 /// Tracked staged and unstaged changes against `HEAD`, or with `range` the
@@ -1216,6 +1268,7 @@ mod tests {
                 title: Some("Tool".into()),
                 message: self.0.into(),
                 details: None,
+                check_failed: false,
             }])
         }
     }
@@ -1709,6 +1762,322 @@ mod tests {
         assert!(context.contains("Use checked arithmetic."), "{context}");
         assert!(!context.contains("uncommitted change"));
         assert_ne!(with.snapshot_sha256, without.snapshot_sha256);
+    }
+
+    #[tokio::test]
+    async fn local_range_context_comes_from_the_base_tip_not_the_merge_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+            output
+        };
+        let commit = |message: &str| {
+            git(&["add", "."]);
+            git(&[
+                "-c",
+                "user.name=Cururu Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                message,
+            ]);
+            String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join("AGENTS.md"), "old rules\n").unwrap();
+        std::fs::write(dir.path().join("a.rs"), "old\n").unwrap();
+        let merge_base = commit("base");
+        std::fs::write(dir.path().join("a.rs"), "new\n").unwrap();
+        let head = commit("feature change");
+        // The target branch moves on after the divergence: its tip holds
+        // instructions the feature branch never had.
+        std::fs::write(dir.path().join("AGENTS.md"), "new rules\n").unwrap();
+        let base = commit("target update");
+        let range = LocalRange {
+            base,
+            merge_base,
+            head,
+        };
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.review.max_diff_bytes = 10_000;
+        config.review.chunk_bytes = 10_000;
+        config.context.conventions = vec!["AGENTS.md".into()];
+        let prepared = prepare_local_with_context(&config, dir.path(), Some(&range))
+            .await
+            .unwrap();
+        let context = serde_json::to_string(&prepared.repository_context).unwrap();
+        assert!(context.contains("new rules"), "{context}");
+        assert!(!context.contains("old rules"), "{context}");
+    }
+
+    #[test]
+    fn only_findings_failing_exclusively_on_the_anchor_are_dropped() {
+        let config = AppConfig::from_local_env().unwrap();
+        let prepared = prepare(
+            &config,
+            "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n",
+            "head".into(),
+            "local",
+        )
+        .unwrap();
+        let finding = |severity: &str, line: Option<u32>| cururu_core::ReviewFinding {
+            severity: severity.into(),
+            path: "a".into(),
+            line,
+            title: "issue".into(),
+            message: "evidence".into(),
+            suggestion: String::new(),
+            confidence: 0.9,
+            suggested_change: None,
+            source: None,
+            rule: None,
+        };
+        let mut review = cururu_core::ReviewResult {
+            model: "fixture".into(),
+            files_reviewed: 1,
+            summary: String::new(),
+            findings: vec![
+                finding("high", Some(99)),
+                finding("bogus", Some(99)),
+                finding("high", Some(1)),
+            ],
+        };
+        let dropped = drop_findings_outside_diff(&prepared, &mut review);
+        assert_eq!(dropped, 1);
+        assert_eq!(review.findings.len(), 2);
+        let error = format!(
+            "{:#}",
+            validate_chunk_findings(&prepared, &prepared.chunks[0], &review).unwrap_err()
+        );
+        assert!(error.contains("severity"), "{error}");
+    }
+
+    struct CodebaseScm;
+
+    #[async_trait::async_trait]
+    impl ScmProvider for CodebaseScm {
+        async fn fetch_head_sha(&self) -> anyhow::Result<String> {
+            Ok("head".into())
+        }
+        async fn fetch_base_sha(&self) -> anyhow::Result<String> {
+            Ok("head".into())
+        }
+        async fn fetch_diff_with_limit(&self, _: usize) -> anyhow::Result<(String, bool)> {
+            anyhow::bail!("a codebase review has no change-request diff")
+        }
+        async fn list_repository_paths_at_revision(&self, _: &str) -> anyhow::Result<Vec<String>> {
+            Ok(vec!["a.txt".into(), "empty.txt".into(), "odd\nname".into()])
+        }
+        async fn fetch_file_at_ref(&self, path: &str, _: &str) -> anyhow::Result<String> {
+            Ok(if path == "a.txt" {
+                "text\n".into()
+            } else {
+                String::new()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn codebase_snapshot_includes_paths_left_out_by_collection() {
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.review.max_diff_bytes = 10_000;
+        config.review.chunk_bytes = 10_000;
+        let revision = "a".repeat(40);
+        let first = prepare_codebase(&config, &CodebaseScm, revision.clone(), &[])
+            .await
+            .unwrap();
+        assert_eq!(first.ignored_paths, Vec::<String>::new());
+        assert_eq!(first.unreviewable_paths, ["odd\nname"]);
+        // Ignoring an empty file changes the reported scope even though the
+        // file produces no diff, so the snapshot must change too.
+        let mut ignore = globset::GlobSetBuilder::new();
+        ignore.add(globset::Glob::new("empty.txt").unwrap());
+        config.review.ignore = ignore.build().unwrap();
+        let second = prepare_codebase(&config, &CodebaseScm, revision, &[])
+            .await
+            .unwrap();
+        assert_eq!(second.ignored_paths, ["empty.txt"]);
+        assert_eq!(second.unreviewable_paths, ["odd\nname"]);
+        assert_ne!(first.snapshot_sha256, second.snapshot_sha256);
+    }
+
+    struct RetryAgent {
+        calls: AtomicUsize,
+        usage: cururu_engine::ReviewUsage,
+    }
+
+    #[async_trait::async_trait]
+    impl cururu_engine::ReviewAgent for RetryAgent {
+        async fn review_chunk(
+            &self,
+            chunk: &cururu_core::DiffChunk,
+        ) -> anyhow::Result<cururu_engine::ChunkResult> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(cururu_engine::ChunkResult {
+                review: cururu_core::ReviewResult {
+                    model: "fixture".into(),
+                    files_reviewed: if call == 0 { 0 } else { chunk.files.len() },
+                    summary: String::new(),
+                    findings: Vec::new(),
+                },
+                usage: Some(self.usage.clone()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_retry_adds_both_attempts_usage() {
+        let config = AppConfig::from_local_env().unwrap();
+        let prepared = prepare(
+            &config,
+            "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n",
+            "head".into(),
+            "local",
+        )
+        .unwrap();
+        let agent = RetryAgent {
+            calls: AtomicUsize::new(0),
+            usage: cururu_engine::ReviewUsage {
+                prompt_tokens: 7,
+                completion_tokens: 5,
+                total_tokens: 12,
+                cached_tokens: 1,
+                reasoning_tokens: 2,
+                cost: Some(0.25),
+            },
+        };
+        let checked = review_chunks_checked(&agent, &prepared, &prepared.chunks, &[])
+            .await
+            .unwrap();
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 2);
+        let usage = checked[0].result.usage.as_ref().unwrap();
+        assert_eq!(usage.prompt_tokens, 14);
+        assert_eq!(usage.completion_tokens, 10);
+        assert_eq!(usage.total_tokens, 24);
+        assert_eq!(usage.cached_tokens, 2);
+        assert_eq!(usage.reasoning_tokens, 4);
+        assert_eq!(usage.cost, Some(0.5));
+    }
+
+    struct CutOffAgent {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl cururu_engine::ReviewAgent for CutOffAgent {
+        async fn review_chunk(
+            &self,
+            chunk: &cururu_core::DiffChunk,
+        ) -> anyhow::Result<cururu_engine::ChunkResult> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(cururu_engine::InvalidReviewOutput {
+                    finish_reason: "length".into(),
+                }
+                .into());
+            }
+            Ok(cururu_engine::ChunkResult {
+                review: cururu_core::ReviewResult {
+                    model: "fixture".into(),
+                    files_reviewed: chunk.files.len(),
+                    summary: String::new(),
+                    findings: Vec::new(),
+                },
+                usage: Some(cururu_engine::ReviewUsage {
+                    prompt_tokens: 7,
+                    completion_tokens: 5,
+                    total_tokens: 12,
+                    cached_tokens: 0,
+                    reasoning_tokens: 0,
+                    cost: Some(0.25),
+                }),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cut_off_retry_reports_usage_as_incomplete() {
+        let config = AppConfig::from_local_env().unwrap();
+        let prepared = prepare(
+            &config,
+            "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n",
+            "head".into(),
+            "local",
+        )
+        .unwrap();
+        let agent = CutOffAgent {
+            calls: AtomicUsize::new(0),
+        };
+        let checked = review_chunks_checked(&agent, &prepared, &prepared.chunks, &[])
+            .await
+            .unwrap();
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 2);
+        // The cut-off attempt was billed too, so the retry alone is not the
+        // chunk's total.
+        assert!(checked[0].result.usage.is_none());
+    }
+
+    #[test]
+    fn cross_reference_reserve_does_not_cut_a_line_that_fits_the_chunk() {
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.review.chunk_bytes = 1000;
+        config.review.max_diff_bytes = 100_000;
+        let long_line = "x".repeat(900);
+        let files = [
+            ChangedFile {
+                path: "big.json".into(),
+                patch: format!(
+                    "diff --git a/big.json b/big.json\n@@ -1 +1 @@\n-old\n+{long_line}\n"
+                ),
+                right_lines: vec![1],
+            },
+            ChangedFile {
+                path: "small.rs".into(),
+                patch: "diff --git a/small.rs b/small.rs\n@@ -1 +1 @@\n-old\n+new\n".into(),
+                right_lines: vec![1],
+            },
+        ];
+        let reduced = 1000 - cururu_core::cross_reference_reserve(1000);
+        assert!(
+            files.iter().map(|file| file.patch.len() + 1).sum::<usize>() > 1000,
+            "the reserve only applies to a multi-chunk change"
+        );
+        assert!(files[0].patch.len() > reduced && files[0].patch.len() <= 1000);
+        let (chunks, truncated) = build_chunks(&config, &files);
+        assert!(truncated.is_empty(), "{truncated:?}");
+        let text: String = chunks.iter().map(|chunk| chunk.text.as_str()).collect();
+        assert!(text.contains(&long_line), "the line was cut");
+    }
+
+    #[test]
+    fn local_context_is_pinned_to_the_prepared_revision() {
+        let config = AppConfig::from_local_env().unwrap();
+        let prepared = prepare(
+            &config,
+            "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n",
+            "0123456789abcdef0123456789abcdef01234567".into(),
+            "local",
+        )
+        .unwrap();
+        assert_eq!(
+            context_revision(&prepared, None),
+            "0123456789abcdef0123456789abcdef01234567"
+        );
+        let range = LocalRange {
+            base: "b".repeat(40),
+            merge_base: "m".repeat(40),
+            head: "h".repeat(40),
+        };
+        assert_eq!(context_revision(&prepared, Some(&range)), range.base);
     }
 
     #[test]

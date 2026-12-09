@@ -43,8 +43,12 @@ pub struct HostedCandidate {
     pub quality_gate_passed: bool,
     pub findings_count: usize,
     /// Identifies this review run; its summary is published at most once.
+    /// Candidates written before this field existed have none.
+    #[serde(default)]
     pub run_id: String,
     /// Usage of this run, recorded on its check for PR totals.
+    /// Candidates written before this field existed carry none.
+    #[serde(default)]
     pub usage: UsageRecord,
 }
 
@@ -57,6 +61,10 @@ impl HostedCandidate {
         formal_review: bool,
     ) -> Self {
         let report = crate::quality::evaluate(&result.review, config.review.policy.fail_on);
+        // The usage marker names the change request that paid, so two change
+        // requests on the same commit do not count each other's reviews.
+        let mut usage = result.usage_record();
+        usage.pr = config.source_control.change_request_number;
         let formal_review_body = formal_review.then(|| {
             format!(
                 "{}\n\nCururu has completed an automated review. See the Cururu summary and inline findings in the conversation. This review is advisory and does not replace human review.",
@@ -86,17 +94,27 @@ impl HostedCandidate {
             quality_gate_passed: report.passed,
             findings_count: report.findings_count,
             run_id: result.run_id.clone(),
-            usage: result.usage_record(),
+            usage,
         }
     }
 
     /// Check summary: approval instructions plus the hidden usage record.
     pub fn check_summary(&self, hosted_app: bool) -> String {
-        format!(
-            "{}\n\n{}",
-            self.approval_instructions(hosted_app),
-            self.usage.marker()
-        )
+        self.finished_summary(&self.approval_instructions(hosted_app))
+    }
+
+    /// Summary text for a state the check reaches later. The hidden usage
+    /// record stays in every update, because PR totals read it from the
+    /// check's current summary.
+    pub fn finished_summary(&self, note: &str) -> String {
+        self.usage_marker()
+            .map_or_else(|| note.to_owned(), |marker| format!("{note}\n\n{marker}"))
+    }
+
+    /// The usage record, unless the candidate predates it. An empty record
+    /// must not be written: it would add a bogus run to the PR totals.
+    fn usage_marker(&self) -> Option<String> {
+        (!self.usage.run.is_empty()).then(|| self.usage.marker())
     }
 
     fn portuguese(&self) -> bool {
@@ -153,10 +171,12 @@ impl HostedCandidate {
                 self.inline_comments.len()
             );
             for (index, comment) in self.inline_comments.iter().enumerate() {
-                let location = comment.line.map_or_else(
-                    || comment.path.clone(),
-                    |line| format!("{}:{line}", comment.path),
-                );
+                // Percent-encode the delimiters so `a:3` (a path) and `a`
+                // on line 3 cannot render — and therefore digest — the same.
+                let path = comment.path.replace('%', "%25").replace(':', "%3A");
+                let location = comment
+                    .line
+                    .map_or_else(|| path.clone(), |line| format!("{path}:{line}"));
                 let _ = writeln!(
                     out,
                     "### {}. `{}`\n\n{}\n",
@@ -225,6 +245,30 @@ pub fn preview_digest(preview: &str) -> String {
     hex::encode(Sha256::digest(preview.as_bytes()))
 }
 
+/// Whether a candidate preview was rendered for this repository and change
+/// request. Checks are listed by commit, so two change requests sharing a
+/// head can each have a candidate; approval must not act on the other one.
+#[must_use]
+pub fn preview_is_for(preview: &str, repository: &str, change_request: u64) -> bool {
+    // Only the header rendered right after the candidate marker names the
+    // change request. A summary or an inline comment body can quote a line
+    // shaped like a header for another change request on the same commit.
+    let mut lines = preview.lines();
+    if lines.next() != Some(PREVIEW_MARKER) {
+        return false;
+    }
+    lines.next().is_some_and(|line| {
+        line.strip_prefix("Candidate for ")
+            .or_else(|| line.strip_prefix("Candidato para "))
+            .and_then(|rest| rest.strip_prefix(&format!("`{repository}` #")))
+            .and_then(|rest| {
+                rest.split(|character: char| !character.is_ascii_digit())
+                    .next()
+            })
+            .is_some_and(|number| number.parse::<u64>().ok() == Some(change_request))
+    })
+}
+
 pub fn formal_review_marker(head_sha: &str) -> String {
     format!("<!-- cururu:formal-review:v1 head={head_sha} -->")
 }
@@ -289,9 +333,17 @@ pub async fn record_published(
     source_control: &dyn ScmProvider,
     note: &str,
 ) {
-    let summary = format!("{note}\n\n{}", candidate.usage.marker());
+    let summary = candidate.finished_summary(note);
     let external_id = format!("{}:published", candidate.digest());
     let preview = candidate.preview();
+    // GitHub rejects check text above its limit. The review is already
+    // published and the usage marker lives in the summary, so the preview is
+    // omitted rather than losing the run from the PR totals.
+    let preview = if preview.len() <= MAX_PREVIEW_BYTES {
+        preview
+    } else {
+        String::new()
+    };
     let check = crate::scm::CandidateCheck {
         head_sha: &candidate.head_sha,
         external_id: &external_id,
@@ -348,8 +400,15 @@ pub async fn publish_candidate(
         }
     }
     review::ensure_review_head_unchanged(head, &source_control.fetch_head_sha().await?)?;
+    // Candidates written before `run_id` existed have none; the digest keeps
+    // each of their summaries distinct.
+    let run_id = if candidate.run_id.is_empty() {
+        candidate.digest()
+    } else {
+        candidate.run_id.clone()
+    };
     source_control
-        .publish_review_summary(&candidate.summary, &candidate.run_id)
+        .publish_review_summary(&candidate.summary, &run_id)
         .await?;
     Ok(())
 }
@@ -384,7 +443,7 @@ pub mod tests {
     /// Fails the first check creation, as a transient API error would.
     struct FlakyChecks {
         calls: std::sync::atomic::AtomicUsize,
-        recorded: std::sync::Mutex<Vec<(String, String)>>,
+        recorded: std::sync::Mutex<Vec<(String, String, usize)>>,
     }
 
     #[async_trait::async_trait]
@@ -402,10 +461,11 @@ pub mod tests {
             if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 anyhow::bail!("HTTP 502");
             }
-            self.recorded
-                .lock()
-                .unwrap()
-                .push((check.conclusion.to_owned(), check.summary.to_owned()));
+            self.recorded.lock().unwrap().push((
+                check.conclusion.to_owned(),
+                check.summary.to_owned(),
+                check.text.len(),
+            ));
             Ok(1)
         }
     }
@@ -421,6 +481,23 @@ pub mod tests {
         let recorded = scm.recorded.lock().unwrap().clone();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].0, "success");
+        assert!(recorded[0].1.contains(&candidate.usage.marker()));
+    }
+
+    #[tokio::test]
+    async fn a_published_check_omits_a_preview_above_the_api_limit() {
+        let scm = FlakyChecks {
+            // Already past the first failing attempt.
+            calls: std::sync::atomic::AtomicUsize::new(1),
+            recorded: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut candidate = sample("en-US");
+        candidate.summary = "x".repeat(MAX_PREVIEW_BYTES);
+        assert!(candidate.preview().len() > MAX_PREVIEW_BYTES);
+        record_published(&candidate, &scm, "Published.").await;
+        let recorded = scm.recorded.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].2, 0, "an oversized preview is omitted");
         assert!(recorded[0].1.contains(&candidate.usage.marker()));
     }
 
@@ -448,6 +525,64 @@ pub mod tests {
         changed.formal_review_body = None;
         assert_ne!(changed.digest(), digest);
         assert_eq!(preview_digest(&base.preview()), digest);
+    }
+
+    #[test]
+    fn only_the_candidate_header_identifies_the_change_request() {
+        let base = sample("en-US");
+        assert!(preview_is_for(&base.preview(), "owner/repo", 7));
+        // A quoted header inside the published content must not redirect the
+        // approval to another change request sharing the same commit.
+        let mut quoting = base.clone();
+        quoting.summary = format!("{}\nCandidate for `owner/repo` #8 @ `head`", base.summary);
+        assert!(preview_is_for(&quoting.preview(), "owner/repo", 7));
+        assert!(!preview_is_for(&quoting.preview(), "owner/repo", 8));
+        // A preview without the marker was not rendered by a candidate.
+        assert!(!preview_is_for(
+            "Candidate for `owner/repo` #7 @ `head`\n",
+            "owner/repo",
+            7
+        ));
+    }
+
+    #[test]
+    fn a_candidate_written_before_run_id_and_usage_still_loads() {
+        let base = sample("en-US");
+        let mut legacy = serde_json::to_value(&base).unwrap();
+        legacy.as_object_mut().unwrap().remove("run_id");
+        legacy.as_object_mut().unwrap().remove("usage");
+        let legacy: HostedCandidate = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.run_id.is_empty() && legacy.usage.run.is_empty());
+        assert!(!legacy.check_summary(false).contains("cururu:usage:v1"));
+        assert_eq!(legacy.finished_summary("Published."), "Published.");
+        // The digest covers only published content, which did not change.
+        assert_eq!(legacy.digest(), base.digest());
+    }
+
+    #[test]
+    fn a_colon_in_a_path_cannot_collide_with_a_line_number() {
+        let mut path_only = sample("en-US");
+        path_only.inline_comments[0].path = "a:3".into();
+        path_only.inline_comments[0].line = None;
+        let mut line_only = sample("en-US");
+        line_only.inline_comments[0].path = "a".into();
+        line_only.inline_comments[0].line = Some(3);
+        assert!(path_only.preview().contains("`a%3A3`"));
+        assert!(line_only.preview().contains("`a:3`"));
+        assert_ne!(path_only.digest(), line_only.digest());
+    }
+
+    #[test]
+    fn finished_check_summaries_keep_the_usage_marker() {
+        let candidate = sample("en-US");
+        let summary = candidate.finished_summary("Published after approval.");
+        assert!(summary.starts_with("Published after approval."));
+        assert!(summary.contains(&candidate.usage.marker()));
+        assert!(
+            candidate
+                .check_summary(false)
+                .contains(&candidate.usage.marker())
+        );
     }
 
     #[test]

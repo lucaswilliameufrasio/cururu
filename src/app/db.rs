@@ -262,6 +262,20 @@ impl DeliveryStore {
         .execute(&mut *transaction)
         .await
         .context("failed to supersede earlier candidates")?;
+        // A pending candidate past its approval deadline can never be claimed:
+        // expire it so this preparation presents a fresh instance with a
+        // renewed deadline instead of reusing an unapprovable row.
+        sqlx::query(self.sql(
+            "UPDATE hosted_candidates SET state = 'invalidated', updated_at = ? WHERE repository = ? AND digest = ? AND state = 'pending' AND created_at < ?",
+            "UPDATE hosted_candidates SET state = 'invalidated', updated_at = $1 WHERE repository = $2 AND digest = $3 AND state = 'pending' AND created_at < $4",
+        ))
+        .bind(now)
+        .bind(repository)
+        .bind(digest)
+        .bind(now - CANDIDATE_APPROVAL_TTL_SECS)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to expire an old pending candidate")?;
         sqlx::query(self.sql(
             "INSERT INTO hosted_candidates (repository, pr_number, digest, head_sha, candidate, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?) ON CONFLICT(repository, digest) DO UPDATE SET state = 'pending', check_run_id = NULL, created_at = excluded.created_at, updated_at = excluded.updated_at WHERE hosted_candidates.state IN ('superseded', 'invalidated')",
             "INSERT INTO hosted_candidates (repository, pr_number, digest, head_sha, candidate, state, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7) ON CONFLICT(repository, digest) DO UPDATE SET state = 'pending', check_run_id = NULL, created_at = excluded.created_at, updated_at = excluded.updated_at WHERE hosted_candidates.state IN ('superseded', 'invalidated')",
@@ -303,15 +317,19 @@ impl DeliveryStore {
         Ok(())
     }
 
-    pub async fn has_pending_candidate_for_head(
+    /// Whether `head_sha` already has a pending candidate that was actually
+    /// presented. A candidate stored just before its check creation failed
+    /// has no `check_run_id`; it is not considered presented, so the next
+    /// attempt re-runs the review and presents it again instead of skipping.
+    pub async fn has_presented_candidate_for_head(
         &self,
         repository: &str,
         pr_number: u64,
         head_sha: &str,
     ) -> anyhow::Result<bool> {
         let row = sqlx::query(self.sql(
-            "SELECT digest FROM hosted_candidates WHERE repository = ? AND pr_number = ? AND head_sha = ? AND state IN ('pending', 'publishing') AND created_at >= ? LIMIT 1",
-            "SELECT digest FROM hosted_candidates WHERE repository = $1 AND pr_number = $2 AND head_sha = $3 AND state IN ('pending', 'publishing') AND created_at >= $4 LIMIT 1",
+            "SELECT digest FROM hosted_candidates WHERE repository = ? AND pr_number = ? AND head_sha = ? AND state IN ('pending', 'publishing') AND check_run_id IS NOT NULL AND created_at >= ? LIMIT 1",
+            "SELECT digest FROM hosted_candidates WHERE repository = $1 AND pr_number = $2 AND head_sha = $3 AND state IN ('pending', 'publishing') AND check_run_id IS NOT NULL AND created_at >= $4 LIMIT 1",
         ))
         .bind(repository)
         .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
@@ -574,6 +592,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn sqlite_candidates_supersede_claim_once_expire_and_recover_as_uncertain() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("cururu.db");
@@ -584,6 +603,13 @@ mod tests {
                 .store_candidate("o/r", 1, "d1", "h1", "{}")
                 .await
                 .unwrap()
+        );
+        assert!(
+            !store
+                .has_presented_candidate_for_head("o/r", 1, "h1")
+                .await
+                .unwrap(),
+            "a candidate whose check was never created was not presented"
         );
         store
             .set_candidate_check_run("o/r", "d1", 77)
@@ -600,7 +626,7 @@ mod tests {
         );
         assert!(
             store
-                .has_pending_candidate_for_head("o/r", 1, "h1")
+                .has_presented_candidate_for_head("o/r", 1, "h1")
                 .await
                 .unwrap()
         );
@@ -648,7 +674,26 @@ mod tests {
                 .await
                 .unwrap()
         );
-
+        // Age the pending row past the TTL: it can no longer be claimed.
+        sqlx::query(store.sql(
+            "UPDATE hosted_candidates SET created_at = ? WHERE repository = ? AND digest = ?",
+            "UPDATE hosted_candidates SET created_at = $1 WHERE repository = $2 AND digest = $3",
+        ))
+        .bind(epoch_seconds() - CANDIDATE_APPROVAL_TTL_SECS - 60)
+        .bind("o/r")
+        .bind("d3")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        assert!(!store.claim_candidate("o/r", "d3", "alice").await.unwrap());
+        // Preparing the same review again renews the deadline instead of
+        // leaving an unapprovable pending row behind.
+        assert!(
+            store
+                .store_candidate("o/r", 1, "d3", "h3", "{}")
+                .await
+                .unwrap()
+        );
         assert!(store.claim_candidate("o/r", "d3", "alice").await.unwrap());
         drop(store);
         let store = DeliveryStore::connect(&url).await.unwrap();

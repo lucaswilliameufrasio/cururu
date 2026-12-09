@@ -317,10 +317,16 @@ fn render_not_reviewed(output: &ReviewOutput, out: &mut String) {
             .take(20)
             .map(|path| format!("`{}`", path.replace('`', "'")))
             .collect();
+        let more = output.truncated_paths.len().saturating_sub(paths.len());
         let _ = write!(
             out,
-            "**Partially reviewed:** {} — a diff line longer than `review.chunk_bytes` was cut before review, so part of these changes was not seen.\n\n",
-            paths.join(", ")
+            "**Partially reviewed:** {}{} — a diff line longer than `review.chunk_bytes` was cut before review, so part of these changes was not seen.\n\n",
+            paths.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
         );
     }
     if !output.unconfirmed_paths.is_empty() {
@@ -330,10 +336,16 @@ fn render_not_reviewed(output: &ReviewOutput, out: &mut String) {
             .take(20)
             .map(|path| format!("`{}`", path.replace('`', "'")))
             .collect();
+        let more = output.unconfirmed_paths.len().saturating_sub(paths.len());
         let _ = write!(
             out,
-            "**Coverage not confirmed by the model:** {} — findings for these files were checked, but the model did not report reviewing all of them.\n\n",
-            paths.join(", ")
+            "**Coverage not confirmed by the model:** {}{} — findings for these files were checked, but the model did not report reviewing all of them.\n\n",
+            paths.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
         );
     }
     if output.unreviewable_paths.is_empty() {
@@ -808,6 +820,19 @@ mod tests {
         // A partial review never reads as a clean full review.
         assert!(!partial.contains("No issues found.\n"), "{partial}");
         assert!(partial.contains("files listed above were not fully reviewed"));
+        output.truncated_paths = (0..21).map(|index| format!("data/{index}.json")).collect();
+        output.unconfirmed_paths = (0..21).map(|index| format!("src/{index}.rs")).collect();
+        let partial = render_summary_comment(&output);
+        assert!(
+            partial.contains("`data/19.json` and 1 more"),
+            "the abbreviated truncated list hides the remainder: {partial}"
+        );
+        assert!(
+            partial.contains("`src/19.rs` and 1 more"),
+            "the abbreviated unconfirmed list hides the remainder: {partial}"
+        );
+        output.truncated_paths = vec!["data/blob.json".into()];
+        output.unconfirmed_paths.clear();
         output.unreviewable_paths = vec!["assets/logo.png".into()];
         assert!(
             render_summary_comment(&output).contains(

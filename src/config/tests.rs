@@ -201,6 +201,37 @@ fn evaluator_repository_permission_requires_an_exact_local_allowlist_match() {
 }
 
 #[test]
+fn evaluator_repository_permission_uses_the_effective_scm_host_for_bare_identities() {
+    let _guard = super::test_env::write();
+    let bare = crate::repository::RepositoryIdentity::parse("owner/repo").unwrap();
+    temp_env::with_var(
+        "CURURU_SCM_SERVER_URL",
+        Some("https://github.example"),
+        || {
+            temp_env::with_var("GITHUB_SERVER_URL", None::<&str>, || {
+                // A bare entry means the server this deployment talks to.
+                assert!(evaluator_repository_is_allowed(Some(&bare), Some("owner/repo")).unwrap());
+                assert!(
+                    evaluator_repository_is_allowed(
+                        Some(&bare),
+                        Some("https://github.example/owner/repo")
+                    )
+                    .unwrap()
+                );
+                // An explicit github.com entry must not authorize Enterprise code.
+                assert!(
+                    !evaluator_repository_is_allowed(
+                        Some(&bare),
+                        Some("https://github.com/owner/repo")
+                    )
+                    .unwrap()
+                );
+            });
+        },
+    );
+}
+
+#[test]
 fn evaluator_repository_permission_rejects_malformed_allowlist_entries() {
     let identity = crate::repository::RepositoryIdentity::parse("owner/repo").unwrap();
 

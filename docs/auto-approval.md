@@ -100,8 +100,8 @@ Auto-approval decides on the whole PR at the current head, so by default every
 push whose patches changed pays a complete review. Two things lower that:
 
 - **Pushes that change no patch** (merging the base branch, a rebase) carry the
-  last verified review over without a model call; see *New commits* below.
-  This is always on.
+  last verified review over without a model call when the review context is
+  also unchanged; see *New commits* below. This is always on.
 - **Verification re-reviews** (opt-in): after the author fixes what Cururu
   asked for, only the files whose patch changed are sent again.
 
@@ -181,12 +181,14 @@ meets every rule.
   neutral.
 - **New commits:** Cururu dismisses its own earlier approval and decides again.
   When no file's patch on the PR diff changed since the last review (a push
-  that only merged the base branch, or a rebase), that review is carried over
-  without a model call: the rules are evaluated again at the new head and the
-  approval is renewed or the notice repeated. Only a review recorded for the
-  same policy is carried over, and files that had a blocking finding are
-  always reviewed again. The new base code is not reviewed with the PR, so
-  this relies on required CI (see *Before you enable it*). Comment
+  that only merged the base branch, or a rebase) and the repository context
+  the model saw is unchanged, that review is carried over without a model
+  call: the rules are evaluated again at the new head and the approval is
+  renewed or the notice repeated. Only a review recorded for the same policy
+  is carried over, files that had a blocking finding are always reviewed
+  again, and a file that leaves the diff or a context file that changed at the
+  base forces a complete review. The new base code is not reviewed with the
+  PR, so this relies on required CI (see *Before you enable it*). Comment
   `/cururu review --full` to review everything.
 - **Approval refused by GitHub:** for example when GitHub Actions may not
   approve pull requests. The decision becomes "needs human review" and the

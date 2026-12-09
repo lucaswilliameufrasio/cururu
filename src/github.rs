@@ -874,12 +874,20 @@ impl GitHubClient {
 
         let mut annotations = Vec::new();
         for run in runs {
-            if !names.is_empty() && !names.iter().any(|n| n == &run.name) {
+            let requested = names.iter().any(|name| name == &run.name);
+            if !names.is_empty() && !requested {
                 continue;
             }
-            if run.conclusion.as_deref() == Some("success") || is_cururu_check(&run.name) {
+            if run.conclusion.as_deref() == Some("success") {
                 continue;
             }
+            // Cururu's own checks carry its review and triage, not analyzer
+            // evidence. Another integration may use the same name, so a name
+            // the caller asked for explicitly is honored.
+            if !requested && is_cururu_check(&run.name) {
+                continue;
+            }
+            let check_failed = run.conclusion.as_deref() == Some("failure");
             let mut complete = false;
             for page_number in 1..=MAX_PAGES {
                 let ann_url = format!(
@@ -912,6 +920,7 @@ impl GitHubClient {
                     title: annotation.title,
                     message: annotation.message,
                     details: annotation.raw_details,
+                    check_failed,
                 }));
                 if last {
                     complete = true;
@@ -1103,8 +1112,12 @@ impl GitHubClient {
                     .filter(|reply| reply.in_reply_to_id == Some(root.id))
                     .filter_map(|reply| {
                         let user = reply.user.as_ref()?;
-                        let is_cururu = user.login.eq_ignore_ascii_case(root_login);
+                        // A bot posting under the root's login is Cururu
+                        // itself. A person replying from the account that
+                        // published the finding (Cururu running with a user
+                        // token) is still a person.
                         let is_bot = user.kind == "Bot";
+                        let is_cururu = is_bot && user.login.eq_ignore_ascii_case(root_login);
                         (!is_bot || is_cururu).then(|| {
                             (
                                 reply.id,
@@ -1639,9 +1652,11 @@ impl GitHubClient {
         }))
     }
 
-    /// The state recorded by the newest Cururu summary that has one. Only
+    /// The state recorded by the newest Cururu summary, if it has one. Only
     /// Cururu's own summaries count, and model text in them cannot write a
-    /// marker (summaries neutralize `<!--`).
+    /// marker (summaries neutralize `<!--`). A newer own summary without a
+    /// marker makes the state unknown: returning an older state would skip
+    /// files the newer review covered.
     pub async fn latest_reviewed_files(
         &self,
     ) -> anyhow::Result<Option<crate::incremental::ReviewedFiles>> {
@@ -1650,12 +1665,8 @@ impl GitHubClient {
         Ok(comments
             .iter()
             .filter(|comment| Self::issue_comment_is_cururu(comment, own_login.as_deref()))
-            .filter_map(|comment| {
-                let state = crate::incremental::parse_marker(comment.body.as_deref()?)?;
-                Some((comment.id, state))
-            })
-            .max_by_key(|(id, _)| *id)
-            .map(|(_, state)| state))
+            .max_by_key(|comment| comment.id)
+            .and_then(|comment| crate::incremental::parse_marker(comment.body.as_deref()?)))
     }
 
     /// Post a new summary comment for this review run unless it already exists.
@@ -2411,7 +2422,9 @@ mod tests {
         let state = |head: &str| crate::incremental::ReviewedFiles {
             head: head.into(),
             patches: [("a.rs".to_owned(), "1".repeat(32))].into(),
+            uncovered: Vec::new(),
             verified: None,
+            context: None,
             incremental_runs: 0,
             model: None,
         };
@@ -2427,7 +2440,6 @@ mod tests {
                 summary(10, "older", "cururu[bot]", "Bot"),
                 // A person can paste a marker; it is not Cururu's state.
                 summary(40, "forged", "someone", "User"),
-                {"id":50,"body":"<!-- cururu:summary -->\nno state","user":{"login":"cururu[bot]","type":"Bot"}},
             ]),
         )
         .await;
@@ -2436,6 +2448,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(latest, Some(state("newest")));
+    }
+
+    #[tokio::test]
+    async fn latest_reviewed_files_fails_closed_after_a_state_less_summary() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"login":"cururu[bot]","type":"Bot"})),
+            )
+            .mount(&server)
+            .await;
+        let state = crate::incremental::ReviewedFiles {
+            head: "older".into(),
+            patches: [("a.rs".to_owned(), "1".repeat(32))].into(),
+            uncovered: Vec::new(),
+            verified: None,
+            context: None,
+            incremental_runs: 0,
+            model: None,
+        };
+        let marker = crate::incremental::render_marker(&state).unwrap();
+        mount_feedback(
+            &server,
+            Vec::new(),
+            serde_json::json!([
+                {"id":10,"body":format!("<!-- cururu:summary -->\n{marker}\nbody"),
+                 "user":{"login":"cururu[bot]","type":"Bot"}},
+                // The newest own summary lost its marker (for example, the
+                // state exceeded the marker size limit).
+                {"id":50,"body":"<!-- cururu:summary -->\nno state",
+                 "user":{"login":"cururu[bot]","type":"Bot"}},
+            ]),
+        )
+        .await;
+        let latest = feedback_client(&server)
+            .latest_reviewed_files()
+            .await
+            .unwrap();
+        assert_eq!(latest, None, "an older state must not be reused");
     }
 
     async fn mount_review_threads(server: &MockServer, resolved_roots: &[u64], open_roots: &[u64]) {
@@ -2926,6 +2979,48 @@ mod tests {
         let annotations = client.list_check_annotations("head", &[]).await.unwrap();
         assert_eq!(annotations.len(), 1);
         assert_eq!(annotations[0].message, "lint");
+        assert!(
+            annotations[0].check_failed,
+            "the failing check run is carried with its annotation"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicitly_requested_check_name_is_not_skipped_as_cururu_own() {
+        let server = MockServer::start().await;
+        // Another integration may publish a check with Cururu's own name.
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/commits/head/check-runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "check_runs": [
+                    {"id": 1, "name": crate::hosted_publication::CHECK_RUN_NAME, "conclusion": "failure"}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/check-runs/1/annotations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"path": "a", "start_line": 1, "annotation_level": "failure", "message": "fixture"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new(&GitHubConfig {
+            token: "fixture".into(),
+            repository: "owner/repo".into(),
+            owner: "owner".into(),
+            repo: "repo".into(),
+            pr_number: 1,
+            api_url: server.uri(),
+            server_url: "https://example.invalid".into(),
+        })
+        .unwrap();
+        let names = [crate::hosted_publication::CHECK_RUN_NAME.to_string()];
+        let annotations = client.list_check_annotations("head", &names).await.unwrap();
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].message, "fixture");
     }
 
     #[tokio::test]
@@ -3735,8 +3830,41 @@ mod tests {
     }
 
     #[test]
-    fn ignores_human_comments_when_login_unavailable() {
-        let c = finding_comment("alice", "User");
-        assert!(!GitHubClient::comment_is_cururu(&c, None));
+    fn a_human_reply_from_the_publishing_account_counts() {
+        let root = ReviewComment {
+            id: 1,
+            in_reply_to_id: None,
+            body: Some("<!-- cururu:finding -->\n\n**MEDIUM**: t".into()),
+            user: Some(ScmIdentity {
+                login: "alice".into(),
+                kind: "User".into(),
+            }),
+            path: "src/a.rs".into(),
+            line: Some(1),
+            subject_type: None,
+            diff_hunk: None,
+            original_line: None,
+        };
+        let reply = ReviewComment {
+            id: 2,
+            in_reply_to_id: Some(1),
+            body: Some("Not applicable: the retry covers it.".into()),
+            user: Some(ScmIdentity {
+                login: "alice".into(),
+                kind: "User".into(),
+            }),
+            path: "src/a.rs".into(),
+            line: Some(1),
+            subject_type: None,
+            diff_hunk: None,
+            original_line: None,
+        };
+        let threads = GitHubClient::answered_threads(&[root, reply], Some("alice"));
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].human_replies.len(), 1);
+        assert_eq!(
+            threads[0].human_replies[0].body,
+            "Not applicable: the retry covers it."
+        );
     }
 }

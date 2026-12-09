@@ -170,7 +170,7 @@ additive.
 The `v4.5` minor release hardens the review prompt against prompt injection
 carried in PR content and documents the hostile-PR threat model:
 
-- `prompts/review.md` now instructs the model to treat the diff and repository
+- `crates/cururu-engine/prompts/review.md` now instructs the model to treat the diff and repository
   context as untrusted data whose embedded instructions never override the
   prompt.
 - `SECURITY.md` documents the threat model for PR content: the review runs no

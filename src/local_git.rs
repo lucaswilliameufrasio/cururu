@@ -25,7 +25,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct LocalGit {
     root: PathBuf,
     /// The trusted base revision for context, when it is not `HEAD`: the
-    /// merge base of a reviewed commit range.
+    /// target branch tip of a reviewed commit range.
     base: Option<String>,
 }
 
@@ -131,7 +131,7 @@ impl ScmProvider for LocalGit {
     }
 
     /// Local changes are reviewed against `HEAD`, which is therefore the
-    /// base; a commit range is reviewed against its merge base.
+    /// base; a commit range reads context from its target branch tip.
     async fn fetch_base_sha(&self) -> anyhow::Result<String> {
         if let Some(base) = &self.base {
             return Ok(base.clone());

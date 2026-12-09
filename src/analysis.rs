@@ -77,12 +77,14 @@ pub async fn load_evidence(
         findings.extend(check_findings);
         // A notice is informational (GitHub's lowest level, also used by
         // workflow `::notice::` lines): it is evidence on a changed file, but
-        // does not make the check runs count as failed.
+        // does not make the check runs count as failed. A check that concluded
+        // in failure does, even when it only published notices.
         let reported = annotations
             .iter()
             .filter(|annotation| annotation.severity != "notice")
             .count();
-        if reported > 0
+        let failed_check = annotations.iter().any(|annotation| annotation.check_failed);
+        if (reported > 0 || failed_check)
             && tools.iter().all(|tool| tool.status != "failed")
             && tools.iter().all(|tool| tool.status != "not_run")
         {
@@ -90,7 +92,11 @@ pub async fn load_evidence(
                 name: "check-runs".into(),
                 status: "failed".into(),
                 exit_code: None,
-                message: Some(format!("{reported} annotation(s) reported")),
+                message: Some(if reported > 0 {
+                    format!("{reported} annotation(s) reported")
+                } else {
+                    "a check run concluded in failure".into()
+                }),
             });
         }
     }
@@ -253,11 +259,14 @@ mod tests {
                 message: "annotation".into(),
                 title: Some("fixture".into()),
                 details: None,
+                check_failed: false,
             }])
         }
     }
 
-    struct NoticeScm;
+    struct NoticeScm {
+        failed: bool,
+    }
 
     #[async_trait::async_trait]
     impl ScmProvider for NoticeScm {
@@ -283,6 +292,7 @@ mod tests {
                 message: "Reviewing with some/model".into(),
                 title: None,
                 details: None,
+                check_failed: self.failed,
             }])
         }
     }
@@ -296,7 +306,7 @@ mod tests {
             patch: String::new(),
             right_lines: vec![7],
         }];
-        let notices = load_evidence(&config, &changed, "head", &NoticeScm)
+        let notices = load_evidence(&config, &changed, "head", &NoticeScm { failed: false })
             .await
             .unwrap();
         assert!(notices.tools.is_empty(), "{:?}", notices.tools);
@@ -306,6 +316,23 @@ mod tests {
             .unwrap();
         assert_eq!(warnings.tools.len(), 1);
         assert_eq!(warnings.tools[0].status, "failed");
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_with_only_notices_marks_analysis_failed() {
+        let mut config = base_config();
+        config.check_runs = true;
+        let changed = vec![ChangedFile {
+            path: "src/main.rs".into(),
+            patch: String::new(),
+            right_lines: vec![7],
+        }];
+        let report = load_evidence(&config, &changed, "head", &NoticeScm { failed: true })
+            .await
+            .unwrap();
+        assert_eq!(report.status, "failed");
+        assert_eq!(report.tools.len(), 1);
+        assert_eq!(report.tools[0].status, "failed");
     }
 
     #[tokio::test]
@@ -427,6 +454,7 @@ mod tests {
                 message: "panic".into(),
                 title: Some("unwrap".into()),
                 details: None,
+                check_failed: false,
             },
             crate::scm::FindingAnnotation {
                 path: "src/other.rs".into(),
@@ -435,6 +463,7 @@ mod tests {
                 message: "x".into(),
                 title: Some("clippy".into()),
                 details: None,
+                check_failed: false,
             },
         ];
         let changed = vec![ChangedFile {

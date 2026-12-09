@@ -908,8 +908,25 @@ fn evaluator_repository_key(
     identity: &crate::repository::RepositoryIdentity,
 ) -> anyhow::Result<String> {
     let (owner, repository) = identity.owner_and_repository()?;
-    let host = identity.host.as_deref().unwrap_or("github.com");
+    // A bare `owner/repo` says nothing about the host. Use the host the SCM
+    // client actually talks to, so a listing meant for github.com cannot
+    // authorize the same path on an Enterprise server.
+    let host = identity.host.clone().or_else(scm_environment_host);
+    let host = host.as_deref().unwrap_or("github.com");
     Ok(format!("{host}/{owner}/{repository}"))
+}
+
+/// Host of the configured SCM server, when the environment sets one.
+fn scm_environment_host() -> Option<String> {
+    ["CURURU_SCM_SERVER_URL", "GITHUB_SERVER_URL"]
+        .iter()
+        .find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .and_then(|url| url::Url::parse(&url).ok())
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
 }
 
 use cururu_engine::config::validate_choice;

@@ -38,7 +38,8 @@ jobs:
   gate:
     # Validates comment commands without joining the concurrency group, so
     # unrelated, mis-cased or unauthorized comments never cancel a review.
-    # Cururu still checks the commenter's write permission itself.
+    # The review checks write access itself; the gate checks it here too so
+    # a read-only member's command cannot cancel a running review.
     if: >-
       github.actor != 'dependabot[bot]' &&
       (
@@ -47,7 +48,9 @@ jobs:
       )
     runs-on: ubuntu-latest
     timeout-minutes: 2
-    permissions: {}
+    # Read the commenter's effective permission before cancelling a review.
+    permissions:
+      pull-requests: read
     outputs:
       run: ${{ steps.command.outputs.run }}
     steps:
@@ -72,6 +75,27 @@ jobs:
             esac
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
+      - name: Require write access for the commenter
+        if: github.event_name == 'issue_comment' && steps.command.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          LOGIN: ${{ github.event.comment.user.login }}
+        run: |
+          # A member or collaborator may have read-only access; without this
+          # check their command would cancel an active review before Cururu
+          # rejects them.
+          if permission="$(gh api "repos/$REPOSITORY/collaborators/$LOGIN/permission" --jq .permission 2>/dev/null)"; then
+            case "$permission" in
+              admin|maintain|write) ;;
+              *)
+                echo "::notice::$LOGIN does not have write access; ignoring the command."
+                echo "run=false" >> "$GITHUB_OUTPUT"
+                ;;
+            esac
+          else
+            echo "::warning::could not read $LOGIN's permission; keeping the association check."
+          fi
 
   discard-pending:
     # A closed or merged PR has nothing left to publish. Joining the review
@@ -110,6 +134,20 @@ jobs:
       human_review_paths: ${{ steps.review.outputs.human_review_paths }}
       pr_url: ${{ steps.review.outputs.pr_url }}
     steps:
+      - name: Skip a closed pull request
+        id: open
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          state="$(gh api "repos/$REPOSITORY/pulls/$PR" --jq .state || true)"
+          if [ "$state" != "open" ]; then
+            echo "::notice::PR #$PR is ${state:-unreadable}; skipping Cururu work."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Check LLM API key
         id: llm_key
         env:
@@ -123,7 +161,7 @@ jobs:
           fi
       - name: Review PR
         id: review
-        if: steps.llm_key.outputs.skip == 'false'
+        if: steps.llm_key.outputs.skip == 'false' && steps.open.outputs.skip != 'true'
         uses: lucaswilliameufrasio/cururu@e54dc39023185ff844b08f82d40e58ef0073bbf2 # v6.5.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -151,17 +189,35 @@ jobs:
           needs.review.outputs.candidate_uploaded == 'success' }}
     # Required reviewers on this environment approve the exact candidate.
     environment: cururu-publish
-    # A newer review supersedes a publication still waiting for approval.
+    # A newer review supersedes a publication still waiting for approval. A
+    # publication never cancels a review that already started: with
+    # cancel-in-progress off, a delayed publish waits instead of preempting it.
     concurrency:
       group: cururu-${{ github.event.pull_request.number || github.event.issue.number }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Skip a closed pull request
+        id: open
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          state="$(gh api "repos/$REPOSITORY/pulls/$PR" --jq .state || true)"
+          if [ "$state" != "open" ]; then
+            echo "::notice::PR #$PR is ${state:-unreadable}; skipping Cururu work."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.open.outputs.skip != 'true'
         with:
           name: cururu-candidate
       - name: Publish approved review
+        if: steps.open.outputs.skip != 'true'
         uses: lucaswilliameufrasio/cururu@e54dc39023185ff844b08f82d40e58ef0073bbf2 # v6.5.0
         with:
           mode: publish

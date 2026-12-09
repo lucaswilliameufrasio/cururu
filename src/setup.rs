@@ -17,7 +17,15 @@ enabled = true
 # for a week or two, then switch to "enforce".
 mode = "observe"
 # Every changed file must match one of these globs (an empty list allows any path).
-allowed_paths = ["docs/**", "**/*.md", "**/*.mdx", "**/locales/**", "**/i18n/**"]
+# Only data formats a locale loader reads: scripts in these directories still
+# need a human, because they can run in the application or its build.
+allowed_paths = [
+  "docs/**",
+  "**/*.md",
+  "**/*.mdx",
+  "**/locales/**/*.{json,yml,yaml,po,pot,properties}",
+  "**/i18n/**/*.{json,yml,yaml,po,pot,properties}",
+]
 # Any change in these paths always needs a human reviewer.
 blocked_paths = [
   ".github/**",
@@ -140,11 +148,55 @@ pub fn suggest_limits(
     }
 }
 
+/// The GitHub pull request list returns at most 100 entries per page and this
+/// command does not page, so a larger sample would silently analyze fewer PRs
+/// than requested. Reject it instead.
+fn checked_sample(sample: usize) -> anyhow::Result<usize> {
+    anyhow::ensure!(
+        (1..=100).contains(&sample),
+        "--sample must be between 1 and 100; the pull request list returns at most 100 per page and this command does not page"
+    );
+    Ok(sample)
+}
+
+/// Why no increase was suggested, without claiming more than the sample shows.
+fn no_increase_summary(suggestion: &LimitSuggestion) -> String {
+    if suggestion.sampled == 0 {
+        return "No PRs were sampled; no increase suggested.".into();
+    }
+    let diff = if suggestion.over_diff_limit > 0 {
+        format!(
+            "{} of {} sampled PR(s) still exceed the current diff limit; no single percentile increase covers them.",
+            suggestion.over_diff_limit, suggestion.sampled
+        )
+    } else {
+        format!(
+            "The current diff limit fits the {} sampled PR(s).",
+            suggestion.sampled
+        )
+    };
+    let output = if suggestion.runs_with_usage == 0 {
+        "No Cururu review usage was recorded on the sample, so the output limit was not compared."
+    } else {
+        "The current output limit covers the recorded reviews."
+    };
+    format!(
+        "No increase suggested. {diff} {output} Reviews that stopped at the output limit record no usage, so also check for \"Review could not complete\" checks."
+    )
+}
+
 /// Sample recent PRs and print suggested limits with a TOML snippet.
 pub async fn limits(path: &Path, sample: usize) -> anyhow::Result<()> {
+    let sample = checked_sample(sample)?;
     let mut config = AppConfig::from_local_env()?;
     match std::fs::read_to_string(path) {
-        Ok(raw) => config.merge_toml_str(&raw)?,
+        // Compose the shared base exactly as a review does, so current values
+        // are compared against the effective limits, not the local defaults.
+        Ok(raw) => {
+            crate::merge_review_config(&mut config, &raw, None)
+                .await
+                .context("failed to load the effective configuration")?;
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(error).with_context(|| format!("failed to read {}", path.display()));
@@ -193,9 +245,7 @@ pub async fn limits(path: &Path, sample: usize) -> anyhow::Result<()> {
         let _ = writeln!(snippet, "[review]\nmax_diff_bytes = {bytes}");
     }
     if snippet.is_empty() {
-        println!(
-            "\nThe current limits fit the sampled PRs; no increase suggested. Reviews that stopped at the output limit record no usage, so also check for \"Review could not complete\" checks."
-        );
+        println!("\n{}", no_increase_summary(&suggestion));
     } else {
         println!(
             "\nSuggested values for .cururu.toml (or the organization's shared configuration):\n\n{snippet}"
@@ -334,7 +384,7 @@ const fn on_off(value: bool) -> &'static str {
 }
 
 /// Print which Cururu features the local configuration enables.
-fn print_auto_approval(config: &AppConfig) {
+fn print_auto_approval(config: &AppConfig, shared_base: bool) {
     let approval = &config.auto_approval;
     if approval.enabled {
         println!(
@@ -347,6 +397,12 @@ fn print_auto_approval(config: &AppConfig) {
             approval.max_changed_files,
             approval.max_changed_lines,
             approval.block_on.as_str()
+        );
+    } else if shared_base {
+        // The shared base is not loaded here, so the effective policy may
+        // still enable auto-approval; do not present it as disabled.
+        println!(
+            "  Auto-approval: not enabled in this file; the shared configuration is not loaded here, so check `cururu print-config` for the effective policy"
         );
     } else {
         println!("  Auto-approval: disabled (enable with `cururu setup auto-approval`)");
@@ -405,7 +461,7 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
             "  Hosted publication: reviews are published as soon as they complete (opt in to a separate approval per review with `[publication] require_approval = true`)"
         );
     }
-    print_auto_approval(&config);
+    print_auto_approval(&config, shared.is_some());
     println!("  Analyzer evidence: {}", on_off(config.analysis.enabled));
     println!(
         "  Automatic context: {}",
@@ -465,6 +521,14 @@ mod tests {
                 .blocked_paths
                 .contains(&"**/payments/**".to_string())
         );
+        for pattern in config
+            .auto_approval
+            .allowed_paths
+            .iter()
+            .chain(&config.auto_approval.blocked_paths)
+        {
+            globset::Glob::new(pattern).unwrap();
+        }
         assert!(!has_section(base, "auto_approval").unwrap());
         assert!(has_section(&format!("{base}{AUTO_APPROVAL_TEMPLATE}"), "auto_approval").unwrap());
     }
@@ -492,10 +556,28 @@ mod tests {
         assert_eq!(suggestion.over_diff_limit, 1);
         // A single outlier among ten PRs does not raise the diff limit.
         assert_eq!(suggestion.max_diff_bytes, None);
+        let message = no_increase_summary(&suggestion);
+        assert!(
+            message.contains("1 of 10 sampled PR(s) still exceed"),
+            "{message}"
+        );
+        assert!(!message.contains("fits the 10"), "{message}");
 
         // Nothing recorded and small PRs: no change.
         let quiet = suggest_limits(&[sample(100, None)], &config);
         assert_eq!((quiet.output_tokens, quiet.max_diff_bytes), (None, None));
+        let message = no_increase_summary(&quiet);
+        assert!(
+            message.contains("output limit was not compared"),
+            "{message}"
+        );
+        let empty = suggest_limits(&[], &config);
+        assert_eq!(empty.sampled, 0);
+        assert!(
+            no_increase_summary(&empty).contains("No PRs were sampled"),
+            "{}",
+            no_increase_summary(&empty)
+        );
         // Low recorded usage never lowers the limit.
         let low = suggest_limits(&[sample(100, Some(900))], &config);
         assert_eq!(low.output_tokens, None);
@@ -540,6 +622,16 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    #[test]
+    fn limits_reject_samples_that_need_pagination() {
+        assert_eq!(checked_sample(1).unwrap(), 1);
+        assert_eq!(checked_sample(100).unwrap(), 100);
+        for sample in [0, 101, 10_000] {
+            let error = checked_sample(sample).unwrap_err().to_string();
+            assert!(error.contains("between 1 and 100"), "{error}");
+        }
     }
 
     #[tokio::test]

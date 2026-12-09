@@ -22,12 +22,31 @@ pub struct CodebaseCandidate {
     pub revision: String,
     pub title: String,
     pub body: String,
+    /// Where the report will be published: `issue:<number>` for the GitHub
+    /// App, empty for the Action's own new issue. It is part of the digest so
+    /// two issues asking for identical reports cannot share a candidate.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub destination: String,
 }
 
 impl CodebaseCandidate {
-    /// SHA-256 of exactly what would be published.
+    /// Exactly the text shown for inspection; its SHA-256 is the digest.
+    pub fn check_text(&self) -> String {
+        if self.destination.is_empty() {
+            format!("{}\n\n{}", self.title, self.body)
+        } else {
+            format!(
+                "{}\n\n{}\n\nDestination: {}",
+                self.title, self.body, self.destination
+            )
+        }
+    }
+
+    /// SHA-256 of exactly what would be inspected and published, plus the
+    /// destination when one is set. Candidates written before the field
+    /// existed hash as before.
     pub fn digest(&self) -> String {
-        hex::encode(Sha256::digest(format!("{}\n\n{}", self.title, self.body)))
+        hex::encode(Sha256::digest(self.check_text()))
     }
 }
 
@@ -124,6 +143,7 @@ pub async fn build_report(
         body: format!(
             "{report}\nSelection: {selection}.\n\n<!-- cururu:codebase-review:v1 revision={revision} -->\n"
         ),
+        destination: String::new(),
     };
     anyhow::ensure!(
         fits_github_body(&candidate.body),
@@ -224,6 +244,40 @@ pub async fn publish_approved(
 
 #[cfg(test)]
 mod tests {
+    use super::{CodebaseCandidate, KIND};
+    use sha2::{Digest, Sha256};
+
+    fn candidate(destination: &str) -> CodebaseCandidate {
+        CodebaseCandidate {
+            version: 1,
+            kind: KIND.into(),
+            repository: "owner/repo".into(),
+            revision: "a".repeat(40),
+            title: "A report".into(),
+            body: "Findings.".into(),
+            destination: destination.into(),
+        }
+    }
+
+    #[test]
+    fn the_digest_distinguishes_the_issue_a_report_answers() {
+        let action = candidate("");
+        let first = candidate("issue:1");
+        let second = candidate("issue:2");
+        assert_ne!(first.digest(), second.digest());
+        assert_ne!(first.digest(), action.digest());
+        assert_eq!(
+            first.digest(),
+            hex::encode(Sha256::digest(first.check_text()))
+        );
+        assert!(first.check_text().contains("Destination: issue:1"));
+        // Candidates written before the field existed hash the same content.
+        assert_eq!(
+            action.digest(),
+            hex::encode(Sha256::digest("A report\n\nFindings."))
+        );
+    }
+
     #[test]
     fn the_size_limit_counts_characters_not_bytes() {
         // 50000 two-byte characters: 100000 bytes, within the limit.
