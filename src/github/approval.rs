@@ -155,8 +155,14 @@ impl GitHubClient {
         let complete = commits.len() < MAX_PR_COMMITS;
         let mut records = Vec::new();
         // Marker comments survive a rebase or force-push, unlike the checks
-        // that GitHub drops with the rewritten commits.
+        // that GitHub drops with the rewritten commits. Only Cururu's own
+        // comments count: any commenter can write a marker, and a forged run
+        // would consume the review limit and skew the totals.
+        let own_login = self.current_login().await;
         for comment in self.list_issue_comments().await? {
+            if !Self::user_is_cururu(comment.user.as_ref(), own_login.as_deref()) {
+                continue;
+            }
             if let Some(body) = comment.body.as_deref() {
                 records.extend(
                     crate::review_usage::parse_markers(body)
@@ -611,6 +617,46 @@ mod tests {
         let history = client(&server).review_usage_history().await.unwrap();
         assert_eq!(history.records, [record]);
         assert!(history.complete);
+    }
+
+    #[tokio::test]
+    async fn usage_history_ignores_markers_from_other_commenters() {
+        let server = MockServer::start().await;
+        let mut trusted = crate::review_usage::UsageRecord::new("trusted", "head", None);
+        trusted.pr = 7;
+        let mut forged = crate::review_usage::UsageRecord::new("forged", "head", None);
+        forged.pr = 7;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/pulls/7/commits"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"login": "cururu[bot]"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/issues/7/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 1,
+                    "body": forged.marker(),
+                    "user": {"login": "someone", "type": "User"}
+                },
+                {
+                    "id": 2,
+                    "body": trusted.marker(),
+                    "user": {"login": "cururu[bot]", "type": "Bot"}
+                }
+            ])))
+            .mount(&server)
+            .await;
+        let history = client(&server).review_usage_history().await.unwrap();
+        assert_eq!(history.records, [trusted]);
     }
 
     #[tokio::test]
