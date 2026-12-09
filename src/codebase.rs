@@ -73,9 +73,9 @@ pub struct Selection {
     pub files: Vec<CodebaseFile>,
     pub ignored: Vec<String>,
     /// Paths that cannot be reviewed as text and have no diff entry: paths
-    /// unsafe in a diff header and blobs that do not fit the remaining
-    /// `codebase.max_bytes` budget. They are reported, never silently
-    /// classified as binary.
+    /// unsafe in a diff header, gitlinks and blobs that do not fit the
+    /// remaining `codebase.max_bytes` budget. They are reported, never
+    /// silently classified as binary or left out of the coverage.
     pub not_reviewed: Vec<String>,
 }
 
@@ -122,6 +122,12 @@ pub async fn collect(
     let mut files = Vec::with_capacity(entries.len());
     let mut not_reviewed = Vec::new();
     for entry in entries {
+        // A gitlink is a submodule commit, not a file: nothing to read, but
+        // it must appear in the coverage report instead of being dropped.
+        if entry.kind == crate::scm::RepositoryEntryKind::Gitlink {
+            not_reviewed.push(entry.path);
+            continue;
+        }
         if !header_safe(&entry.path) {
             not_reviewed.push(entry.path);
             continue;
@@ -259,6 +265,22 @@ mod tests {
         }
         git(dir.path(), &["add", "."]);
         git(dir.path(), &["commit", "-q", "-m", "init"]);
+        // A submodule is a gitlink in the tree, not a file.
+        let commit = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let gitlink = format!("160000,{},vendor/sub", commit.trim());
+        git(
+            dir.path(),
+            &["update-index", "--add", "--cacheinfo", &gitlink],
+        );
+        git(dir.path(), &["commit", "-q", "-m", "submodule"]);
         // Uncommitted content is never part of the review.
         std::fs::write(dir.path().join("src/lib.rs"), "uncommitted\n").unwrap();
         let local = crate::local_git::LocalGit::new(dir.path());
@@ -282,7 +304,7 @@ mod tests {
 
         let selection = collect(&local, &head, &[], &ignore, 1000).await.unwrap();
         assert_eq!(selection.ignored, ["src/gen/out.rs"]);
-        assert_eq!(selection.not_reviewed, ["odd\nname.txt"]);
+        assert_eq!(selection.not_reviewed, ["odd\nname.txt", "vendor/sub"]);
         let all = selection.files;
         assert_eq!(
             names(&all),
@@ -308,7 +330,7 @@ mod tests {
         let tight = collect(&local, &head, &[], &ignore, 20).await.unwrap();
         assert_eq!(
             tight.not_reviewed,
-            ["big.txt", "odd\nname.txt", "src/lib.rs"]
+            ["big.txt", "odd\nname.txt", "src/lib.rs", "vendor/sub"]
         );
         assert_eq!(
             names(&tight.files),

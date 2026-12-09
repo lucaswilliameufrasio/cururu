@@ -763,13 +763,15 @@ impl GitHubClient {
             .tree
             .into_iter()
             .filter_map(|entry| {
-                if entry.kind != "blob" {
-                    return None;
-                }
+                let kind = match entry.kind.as_str() {
+                    "blob" => RepositoryEntryKind::Blob,
+                    "commit" => RepositoryEntryKind::Gitlink,
+                    _ => return None,
+                };
                 Some(RepositoryEntry {
                     path: entry.path,
                     id: (!entry.sha.is_empty()).then_some(entry.sha),
-                    kind: RepositoryEntryKind::Blob,
+                    kind,
                     size: entry.size,
                 })
             })
@@ -2332,7 +2334,8 @@ mod tests {
                 "truncated": false,
                 "tree": [
                     {"path": "big.txt", "type": "blob", "sha": "b1", "size": 40},
-                    {"path": "small.txt", "type": "blob", "sha": "b2", "size": 4}
+                    {"path": "small.txt", "type": "blob", "sha": "b2", "size": 4},
+                    {"path": "vendor/sub", "type": "commit", "sha": "c1"}
                 ]
             })))
             .expect(1)
@@ -2379,6 +2382,12 @@ mod tests {
                     id: Some("b2".into()),
                     kind: RepositoryEntryKind::Blob,
                     size: Some(4),
+                },
+                RepositoryEntry {
+                    path: "vendor/sub".into(),
+                    id: Some("c1".into()),
+                    kind: RepositoryEntryKind::Gitlink,
+                    size: None,
                 },
             ]
         );

@@ -27,6 +27,8 @@ pub struct RepositoryEntry {
 pub enum RepositoryEntryKind {
     /// A regular file whose content can be read as text.
     Blob,
+    /// A gitlink: a submodule commit, not a file.
+    Gitlink,
 }
 
 /// Result of reading one repository blob within a byte budget.
@@ -77,8 +79,9 @@ pub trait ScmProvider: Send + Sync {
         let _ = revision;
         anyhow::bail!("SCM adapter does not support repository tree access")
     }
-    /// Every committed blob at `revision` a review can consider. Adapters
-    /// that only list file paths report blobs without an object id.
+    /// Every committed entry at `revision` a review can consider, including
+    /// gitlinks. Adapters that only list file paths report blobs without an
+    /// object id.
     async fn list_repository_entries_at_revision(
         &self,
         revision: &str,

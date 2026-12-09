@@ -194,10 +194,11 @@ impl ScmProvider for LocalGit {
                 let (meta, path) = (&entry[..tab], &entry[tab + 1..]);
                 let mut fields = meta.split(|byte| *byte == b' ');
                 let _mode = fields.next()?;
-                if fields.next()? != b"blob" {
-                    return None;
-                }
-                let kind = RepositoryEntryKind::Blob;
+                let kind = match fields.next()? {
+                    b"blob" => RepositoryEntryKind::Blob,
+                    b"commit" => RepositoryEntryKind::Gitlink,
+                    _ => return None,
+                };
                 let id = String::from_utf8(fields.next()?.to_vec()).ok();
                 let size = fields
                     .next()
@@ -321,6 +322,15 @@ mod tests {
                 .await
                 .unwrap(),
             ["src/lib.rs"]
+        );
+        assert!(
+            local
+                .list_repository_entries_at_revision(&head)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| entry.path == "vendor/sub"
+                    && entry.kind == RepositoryEntryKind::Gitlink)
         );
         assert_eq!(
             local.fetch_file_at_ref("src/lib.rs", &head).await.unwrap(),

@@ -30,6 +30,9 @@ selection.
   replacement characters, so a file containing U+FFFD is treated as binary
   there; legitimate text with that character is rare and is reported, not
   hidden.
+- **Submodule gitlinks** are not files and are never read. Each selected
+  gitlink is listed as not reviewed, so a repository whose code lives in
+  submodules shows that gap instead of silently omitting it from coverage.
 - **GitHub size limit:** a report longer than 60000 characters fails and
   suggests narrowing the selection or lowering `policy.max_findings`, since
   GitHub rejects longer issues and comments.
