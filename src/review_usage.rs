@@ -75,6 +75,14 @@ pub const fn belongs_to(record: &UsageRecord, pr_number: u64) -> bool {
     record.pr == 0 || record.pr == pr_number
 }
 
+/// Whether a comment is nothing but one usage marker, so it is bookkeeping
+/// and not discussion for the next review.
+#[must_use]
+pub fn is_usage_only(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with(MARKER_PREFIX) && trimmed.ends_with(MARKER_SUFFIX)
+}
+
 /// Parse every usage marker in a check summary. Malformed markers are ignored.
 pub fn parse_markers(text: &str) -> Vec<UsageRecord> {
     let mut records = Vec::new();

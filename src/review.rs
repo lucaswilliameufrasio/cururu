@@ -118,13 +118,24 @@ impl ReviewOutput {
     /// Add the PR's accumulated usage. History failures are logged and shown
     /// as incomplete rather than blocking the review.
     pub async fn attach_pr_usage(&mut self, source_control: &dyn ScmProvider) {
-        let history = match source_control.review_usage_history().await {
+        self.attach_pr_usage_with(source_control, &[]).await;
+    }
+
+    /// Like [`Self::attach_pr_usage`], also counting runs the App persisted
+    /// in its store; a force-push cannot erase them.
+    pub async fn attach_pr_usage_with(
+        &mut self,
+        source_control: &dyn ScmProvider,
+        persisted: &[crate::review_usage::UsageRecord],
+    ) {
+        let mut history = match source_control.review_usage_history().await {
             Ok(history) => history,
             Err(error) => {
                 tracing::warn!(%error, "could not read earlier Cururu review usage");
                 crate::review_usage::UsageHistory::default()
             }
         };
+        history.records.extend_from_slice(persisted);
         self.pr_usage = Some(crate::review_usage::pr_total(
             &history,
             &self.usage_record(),

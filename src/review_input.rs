@@ -56,6 +56,8 @@ pub fn ensure_reviewable(prepared: &PreparedReview) -> anyhow::Result<()> {
         !prepared.chunks.is_empty(),
         if prepared.unreviewable_paths.is_empty() {
             "no changes available for review"
+        } else if prepared.source == "codebase" {
+            "no selected file could be reviewed as text: binary files, submodule changes, files larger than the remaining codebase.max_bytes, or unsafe paths were found"
         } else {
             "no file could be reviewed as text: binary files, submodule changes, oversized files or unsafe paths were found"
         }

@@ -104,6 +104,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.reply(state["approval_status"], {"message": "Unprocessable Entity",
                                                       "errors": ["GitHub Actions is not permitted to approve pull requests."]})
         else:
+            # Hidden usage bookkeeping is not part of the published review
+            # content this test inspects.
+            if "cururu:usage:v1" in body.get("body", ""):
+                self.reply(201, {"id": 5})
+                return
             state["posts"].append((self.path, body))
             self.reply(201, {"id": 5})
 

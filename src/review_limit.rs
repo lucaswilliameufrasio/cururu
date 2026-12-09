@@ -15,6 +15,16 @@ pub async fn reached(
     config: &AppConfig,
     source_control: &dyn ScmProvider,
 ) -> anyhow::Result<Option<Veto>> {
+    reached_with(config, source_control, &[]).await
+}
+
+/// Like [`reached`], also counting runs persisted outside the checks API (the
+/// App store) so a rebase or force-push does not reset the count.
+pub async fn reached_with(
+    config: &AppConfig,
+    source_control: &dyn ScmProvider,
+    persisted: &[crate::review_usage::UsageRecord],
+) -> anyhow::Result<Option<Veto>> {
     let max = config.review.max_reviews_per_pr;
     if max == 0 {
         return Ok(None);
@@ -28,6 +38,8 @@ pub async fn reached(
             }));
         }
     };
+    let mut history = history;
+    history.records.extend_from_slice(persisted);
     let count = crate::review_usage::paid_reviews(&history);
     if count >= max {
         return Ok(Some(Veto::ReviewLimitReached { count, max }));
@@ -171,6 +183,31 @@ mod tests {
         let mut record = UsageRecord::new(run, "h", None);
         record.no_model_call = no_model_call;
         record
+    }
+
+    #[tokio::test]
+    async fn persisted_runs_count_even_when_the_checks_are_gone() {
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.review.max_reviews_per_pr = 2;
+        let scm = LimitScm::default();
+        let one = [record("persisted-1", false)];
+        assert_eq!(
+            reached_with(&config, &scm, &one).await.unwrap(),
+            None,
+            "one persisted run is below the limit"
+        );
+        let two = [record("persisted-1", false), record("persisted-2", false)];
+        assert!(matches!(
+            reached_with(&config, &scm, &two).await.unwrap(),
+            Some(Veto::ReviewLimitReached { count: 2, max: 2 })
+        ));
+        // A carried-over run did not call the model and does not count.
+        let carried = [
+            record("persisted-1", false),
+            record("carried", true),
+            record("carried", true),
+        ];
+        assert_eq!(reached_with(&config, &scm, &carried).await.unwrap(), None);
     }
 
     #[tokio::test]

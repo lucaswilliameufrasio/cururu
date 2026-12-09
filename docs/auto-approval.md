@@ -133,10 +133,14 @@ To cap a PR that keeps going around a fix-and-review loop, set
 the model, a push is not reviewed. Cururu withdraws its own earlier approval,
 posts the "needs human review" notice with reason `review_limit_reached`, and
 reports it in the outputs (`review_status=skipped_review_limit`,
-`auto_approval=needs_human`), so your notification step can ask a person. When
-the earlier reviews cannot be counted (the checks API fails, or the PR has more
-commits than GitHub lists), the limit holds too, with reason
-`review_history_unavailable`. This favors the budget over coverage: a
+`auto_approval=needs_human`), so your notification step can ask a person. A
+rebase or force-push rewrites the commits and drops their checks, so each paid
+run is also persisted per PR: the App keeps it in its store and the Action posts
+a hidden marker comment. Checks remain the fallback for runs recorded before
+this. When the earlier reviews cannot be counted at all (the checks API fails
+and there is no persisted marker, or the PR has more commits than GitHub lists
+and no marker), the limit holds too, with reason `review_history_unavailable`.
+This favors the budget over coverage: a
 transient GitHub API failure (an error or an exhausted rate limit) also turns
 that push into a "needs human review" notice instead of a review. A collaborator
 with write access can comment `/cururu review` to force one; it skips the

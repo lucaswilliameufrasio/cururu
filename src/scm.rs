@@ -214,6 +214,14 @@ pub trait ScmProvider: Send + Sync {
     async fn review_usage_history(&self) -> anyhow::Result<crate::review_usage::UsageHistory> {
         Ok(crate::review_usage::UsageHistory::default())
     }
+    /// Persist one review run where a force-push cannot erase it. The GitHub
+    /// Action posts a hidden marker comment; the App keeps its own store.
+    async fn record_review_usage(
+        &self,
+        _record: &crate::review_usage::UsageRecord,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Publish one review run's summary as its own comment, at most once.
     async fn publish_review_summary(&self, body: &str, _run_id: &str) -> anyhow::Result<()> {
         self.upsert_summary_comment(body).await

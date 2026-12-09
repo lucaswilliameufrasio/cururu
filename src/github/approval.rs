@@ -154,6 +154,19 @@ impl GitHubClient {
         }
         let complete = commits.len() < MAX_PR_COMMITS;
         let mut records = Vec::new();
+        // Marker comments survive a rebase or force-push, unlike the checks
+        // that GitHub drops with the rewritten commits.
+        for comment in self.list_issue_comments().await? {
+            if let Some(body) = comment.body.as_deref() {
+                records.extend(
+                    crate::review_usage::parse_markers(body)
+                        .into_iter()
+                        .filter(|record| {
+                            crate::review_usage::belongs_to(record, self.cfg.pr_number)
+                        }),
+                );
+            }
+        }
         for chunk in commits.chunks(8) {
             let mut tasks = tokio::task::JoinSet::new();
             for commit in chunk {
@@ -176,6 +189,15 @@ impl GitHubClient {
             }
         }
         Ok(crate::review_usage::UsageHistory { records, complete })
+    }
+
+    /// Persist one run as a hidden marker comment on the change request. A
+    /// comment is not tied to a commit, so it survives a rebase or force-push.
+    pub async fn record_review_usage(
+        &self,
+        record: &crate::review_usage::UsageRecord,
+    ) -> anyhow::Result<()> {
+        self.create_confirmed_comment_once(&record.marker()).await
     }
 
     pub(super) fn api(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
@@ -397,7 +419,7 @@ impl GitHubClient {
 mod tests {
     use super::*;
     use crate::config::GitHubConfig;
-    use wiremock::matchers::{body_partial_json, method, path, query_param};
+    use wiremock::matchers::{body_json, body_partial_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn client(server: &MockServer) -> GitHubClient {
@@ -539,6 +561,11 @@ mod tests {
                 .mount(&server)
                 .await;
         }
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/issues/7/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
         let history = client(&server).review_usage_history().await.unwrap();
         assert!(history.complete);
         let mut runs: Vec<_> = history
@@ -548,6 +575,57 @@ mod tests {
             .collect();
         runs.sort();
         assert_eq!(runs, ["r1", "r2"]);
+    }
+
+    #[tokio::test]
+    async fn usage_history_keeps_a_marker_comment_after_a_force_push() {
+        let server = MockServer::start().await;
+        let mut record = crate::review_usage::UsageRecord::new("kept", "old-head", None);
+        record.pr = 7;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/pulls/7/commits"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([{"sha": "rewritten-head"}])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/commits/rewritten-head/check-runs"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"check_runs": []})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/issues/7/comments"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "id": 1,
+                    "body": record.marker(),
+                    "user": {"login": "cururu[bot]", "type": "Bot"}
+                }])),
+            )
+            .mount(&server)
+            .await;
+        let history = client(&server).review_usage_history().await.unwrap();
+        assert_eq!(history.records, [record]);
+        assert!(history.complete);
+    }
+
+    #[tokio::test]
+    async fn recording_usage_posts_the_marker_as_an_issue_comment() {
+        let server = MockServer::start().await;
+        let mut record = crate::review_usage::UsageRecord::new("run1", "head", None);
+        record.pr = 7;
+        Mock::given(method("POST"))
+            .and(path("/repos/owner/repo/issues/7/comments"))
+            .and(body_json(serde_json::json!({"body": record.marker()})))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+        client(&server).record_review_usage(&record).await.unwrap();
     }
 
     #[tokio::test]

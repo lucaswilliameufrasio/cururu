@@ -1354,6 +1354,13 @@ impl GitHubClient {
             .filter(|comment| comment.id > summary.id)
             // A summary posted concurrently is Cururu output, not discussion.
             .filter(|comment| !Self::issue_comment_is_cururu(comment, own_login))
+            // Hidden usage bookkeeping is not something a person wrote.
+            .filter(|comment| {
+                !comment
+                    .body
+                    .as_deref()
+                    .is_some_and(crate::review_usage::is_usage_only)
+            })
             .filter_map(|comment| {
                 let user = comment.user.as_ref()?;
                 let is_cururu =
@@ -2010,6 +2017,13 @@ impl ScmProvider for GitHubClient {
     async fn review_usage_history(&self) -> anyhow::Result<crate::review_usage::UsageHistory> {
         Self::review_usage_history(self).await
     }
+
+    async fn record_review_usage(
+        &self,
+        record: &crate::review_usage::UsageRecord,
+    ) -> anyhow::Result<()> {
+        Self::record_review_usage(self, record).await
+    }
     async fn publish_review_summary(&self, body: &str, run_id: &str) -> anyhow::Result<()> {
         Self::publish_review_summary(self, body, run_id).await
     }
@@ -2500,11 +2514,13 @@ mod tests {
         // newer (long) summaries in as discussion and block the review.
         let server = MockServer::start().await;
         let long_summary = format!("{}{}", output::marker(), "x".repeat(8_000));
+        let usage = crate::review_usage::UsageRecord::new("r", "h", None).marker();
         let comments = serde_json::json!([
             {"id":1,"body":long_summary,"user":{"login":"cururu[bot]","type":"Bot"}},
             {"id":2,"body":"old reply","user":{"login":"human","type":"User"}},
             {"id":3,"body":long_summary,"user":{"login":"cururu[bot]","type":"Bot"}},
-            {"id":4,"body":"/cururu review","user":{"login":"human","type":"User"}},
+            {"id":4,"body":usage,"user":{"login":"cururu[bot]","type":"Bot"}},
+            {"id":5,"body":"/cururu review","user":{"login":"human","type":"User"}},
         ]);
         Mock::given(method("GET"))
             .and(path("/repos/owner/repo/issues/1/comments"))

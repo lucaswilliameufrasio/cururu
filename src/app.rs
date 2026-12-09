@@ -368,12 +368,55 @@ async fn skip_automatic_review(
     {
         return Ok(true);
     }
-    if let Some(veto) = crate::review_limit::reached(config, source_control).await? {
+    let persisted = persisted_review_usage(
+        store,
+        &config.source_control.repository,
+        config.source_control.change_request_number,
+    )
+    .await;
+    if let Some(veto) =
+        crate::review_limit::reached_with(config, source_control, &persisted).await?
+    {
         crate::review_limit::escalate(config, source_control, veto).await?;
         info!("Cururu App review skipped under review.max_reviews_per_pr");
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Runs the App recorded itself, which survive a rebase or force-push that
+/// removes the old commits' checks. A store failure leaves the checks as the
+/// fallback, so it is logged instead of failing the review.
+async fn persisted_review_usage(
+    store: &DeliveryStore,
+    repository: &str,
+    pr_number: u64,
+) -> Vec<crate::review_usage::UsageRecord> {
+    match store.review_usage_records(repository, pr_number).await {
+        Ok(records) => records,
+        Err(error) => {
+            warn!(%error, "could not read persisted review usage; using checks only");
+            Vec::new()
+        }
+    }
+}
+
+/// Keep this paid run in the App store, where a rebase or force-push cannot
+/// erase it. A failed write leaves the checks as the fallback.
+async fn persist_review_usage(
+    store: &DeliveryStore,
+    repository: &str,
+    pr_number: u64,
+    result: &review::ReviewOutput,
+) {
+    let mut usage = result.usage_record();
+    usage.pr = pr_number;
+    if let Err(error) = store
+        .record_review_usage(repository, pr_number, &usage)
+        .await
+    {
+        warn!(%error, "could not persist this review run for PR usage totals");
+    }
 }
 
 /// Review the PR and publish it, or, when `publication.require_approval` is
@@ -411,11 +454,16 @@ async fn run_pull_request_review_with_evaluator(
             return Err(error);
         }
     };
+    // The model was paid for this run even if the head moved while it ran.
+    persist_review_usage(store, repository, pr_number, &result).await;
     review::ensure_review_head_unchanged(
         &result.head_sha,
         &source_control.fetch_head_sha().await?,
     )?;
-    result.attach_pr_usage(source_control).await;
+    let persisted = persisted_review_usage(store, repository, pr_number).await;
+    result
+        .attach_pr_usage_with(source_control, &persisted)
+        .await;
     let route = crate::auto_approval::decide(config, source_control, &mut result).await?;
     let inline = match config.review.comment_mode {
         CommentMode::Inline => build_inline_drafts(&result),

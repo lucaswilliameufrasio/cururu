@@ -984,6 +984,13 @@ async fn main() -> anyhow::Result<()> {
                     return Err(error);
                 }
             };
+            // The model was paid for this run even if the head moved while it
+            // ran, so record it before rejecting a stale head.
+            let mut usage = result.usage_record();
+            usage.pr = config.source_control.change_request_number;
+            if let Err(error) = source_control.record_review_usage(&usage).await {
+                tracing::warn!(%error, "could not record this review run as a marker comment");
+            }
             if let Some(expected) = &expected_head_sha {
                 review::ensure_review_head_unchanged(expected, &result.head_sha)?;
             }
