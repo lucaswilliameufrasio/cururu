@@ -64,10 +64,14 @@ and unstaged changes relative to HEAD. It excludes untracked files and lists
 paths ignored by Cururu. `cururu prepare-review --pr` uses the configured GitHub
 change request and checks that its head did not change during collection.
 Both commands only prepare input: they do not call an agent or publish. Their
-output contains source code; treat it as sensitive. When `[config] base` is
-configured, local preparation resolves and merges it with the same rules as
-hosted review. Set `CURURU_SHARED_CONFIG_TOKEN` or a source-control token
-with read access to the shared repository.
+output contains source code; treat it as sensitive. Non-PR sources never
+require a GitHub token, network or the `origin` remote; only `source: "pr"`
+reads GitHub. When `[config] base` is configured in `.cururu.toml`, local
+preparation loads it only if `CURURU_SHARED_CONFIG_TOKEN` is explicitly set; if
+the token is absent or the base cannot be loaded, Cururu proceeds with the
+local `.cururu.toml` alone and reports that in the snapshot's `warnings`.
+Hosted context (prior feedback, resolved threads and repository URL) is not
+loaded for non-PR sources and is likewise reported in `warnings`.
 
 `cururu mcp` offers the same read-only `prepare_review` tool to MCP hosts over
 stdio, plus `validate_review` to check finding shape and anchors against a
@@ -278,6 +282,33 @@ requirements, and `cururu status` to see which features are enabled. See
 [auto-approval](docs/auto-approval.md), including workflow outputs for your own
 chat notifications.
 
+### Standalone files and snippets
+
+Source `files` reviews explicit files, directories or globs from disk as
+existing code, with or without a Git repository and whether tracked or not:
+
+```bash
+cururu prepare-review --files src/lib.rs /tmp/repro.rs 'docs/**/*.md'
+cat snippet.rs | cururu prepare-review --stdin
+```
+
+MCP clients use `"source": "files"` with `paths` (absolute paths, directories
+or globs) and/or `content: {"name": "snippet.rs", "content": "..."}` (a string
+`content` plus optional top-level `name` is also accepted). The pasted snippet
+is shown under `name`. Files are added to an empty tree like `codebase`, so
+`line` in findings is the file line; `validate_review` and `assemble_review`
+accept the same `source`, `paths`/`content` and `snapshot_sha256`. Limits and
+chunking are the same as the other sources: `review.max_diff_bytes` (180000 by
+default) and `review.chunk_bytes` (45000). A binary file or one above that
+limit is skipped and reported in `warnings` (and `unreviewable_paths`). A path
+named literally is never dropped by `.gitignore` or `review.ignore`; a
+directory/glob selection respects `.gitignore` only inside a Git repository.
+No token, network or `origin` remote is needed: hosted context (prior
+feedback, resolved threads and repository URL) is skipped with a warning.
+Only `source: "pr"` requires a GitHub token; `cururu status` shows this and,
+outside a GitHub workflow, names the local checkout path and its `origin`
+remote when no repository setting is configured.
+
 ### Codebase review
 
 To audit existing code rather than a change, review the committed files at
@@ -478,8 +509,11 @@ commit SHA.**
   configuration content changed since the candidate was made, publication is
   refused and a fresh review is needed.
 
-`cururu status` shows which mode is in use and `cururu print-config` prints
-the commit a branch or tag resolved to.
+`cururu status` shows which mode is in use (and, outside a GitHub workflow,
+the local checkout path and `origin` remote when no repository is configured),
+and `cururu print-config` prints the commit a branch or tag resolved to. Only
+`source: pr` requires a GitHub token or network; local, codebase and files
+sources read disk or local Git without either.
 
 Scalars in the local file override the base. Review ignore patterns, policy
 focus, context paths, and automatic-context include/exclude patterns append

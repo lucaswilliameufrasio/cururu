@@ -409,6 +409,33 @@ fn print_auto_approval(config: &AppConfig, shared_base: bool) {
     }
 }
 
+/// Where `status` runs when no hosted repository is configured: the local
+/// Git checkout path and its `origin` remote, if any; otherwise the directory.
+fn repository_location(dir: &Path) -> String {
+    let git = |args: &[&str]| -> Option<String> {
+        let output = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    if let Some(root) = git(&["rev-parse", "--show-toplevel"]) {
+        return git(&["remote", "get-url", "origin"]).map_or_else(
+            || format!("{root} (local Git checkout)"),
+            |origin| format!("{root} (origin: {origin})"),
+        );
+    }
+    format!("{} (not a Git repository)", dir.display())
+}
+
 pub fn status(path: &Path) -> anyhow::Result<()> {
     let mut config = AppConfig::from_local_env()?;
     let raw = match std::fs::read_to_string(path) {
@@ -424,9 +451,10 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
         None => None,
     };
     let repository = if config.source_control.repository.is_empty() {
-        "(unknown repository)"
+        let cwd = std::env::current_dir().context("failed to determine current directory")?;
+        repository_location(&cwd)
     } else {
-        config.source_control.repository.as_str()
+        config.source_control.repository.clone()
     };
     println!("Cururu status for {repository}");
     match (&raw, &shared) {
@@ -443,6 +471,9 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
         ),
         (Some(_), None) => println!("  Configuration: {}", path.display()),
     }
+    println!(
+        "  Review sources: local, codebase and files read disk or local Git without a token or network; only source pr needs a GitHub token"
+    );
     let review = &config.review;
     println!(
         "  Review: language {}, profile {}, {:?} comments, fail_on {:?}, suggested changes {}",
@@ -632,6 +663,44 @@ mod tests {
             let error = checked_sample(sample).unwrap_err().to_string();
             assert!(error.contains("between 1 and 100"), "{error}");
         }
+    }
+
+    #[test]
+    fn status_names_the_local_checkout_and_origin_outside_github() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(dir.path())
+                    .args(args)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?}"
+            );
+        };
+        run(&["init", "-q"]);
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let location = super::repository_location(&root);
+        assert!(location.contains(&root.display().to_string()), "{location}");
+        assert!(location.contains("local Git checkout"), "{location}");
+        run(&["remote", "add", "origin", "git@github.com:owner/demo.git"]);
+        let location = super::repository_location(&root);
+        assert!(
+            location.contains("origin: git@github.com:owner/demo.git"),
+            "{location}"
+        );
+        let plain = tempfile::tempdir().unwrap();
+        let location = super::repository_location(plain.path());
+        assert!(
+            location.contains(&plain.path().display().to_string()),
+            "{location}"
+        );
+        assert!(location.contains("not a Git repository"), "{location}");
     }
 
     #[tokio::test]

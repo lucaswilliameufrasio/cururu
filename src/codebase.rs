@@ -26,7 +26,7 @@ pub enum CodebaseFile {
 }
 
 /// Whether `path` can be written into a `diff --git` header unambiguously.
-fn header_safe(path: &str) -> bool {
+pub fn header_safe(path: &str) -> bool {
     !path.chars().any(char::is_control) && !path.contains(" b/")
 }
 
