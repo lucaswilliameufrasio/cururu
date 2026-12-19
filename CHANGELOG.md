@@ -42,6 +42,15 @@ All notable changes to this project will be documented in this file.
   `CURURU_SCM_SERVER_URL` or `LLM_BASE_URL` and redirect tokens and diffs to
   another host; pass environment variables explicitly.
 
+## [Unreleased]
+
+### Bug Fixes
+
+- Hosted publication rechecks the PR head before reconciling inline comments
+  (not only before the summary), and `formal_review_exists` paginates all
+  review pages (failing closed if the pagination limit is exceeded) instead of
+  checking only the first 100 reviews.
+
 ## [6.7.0] - 2026-12-19
 
 ### Upgrade notes

@@ -369,6 +369,9 @@ pub async fn publish_candidate(
     bot_login: Option<&str>,
 ) -> anyhow::Result<()> {
     let head = candidate.head_sha.as_str();
+    // Verify the head before the first write, including inline comments; the
+    // final check before the summary still guards the rest of the sequence.
+    review::ensure_review_head_unchanged(head, &source_control.fetch_head_sha().await?)?;
     if candidate.reconcile_inline {
         source_control
             .reconcile_review_comments(head, &candidate.inline_comments)
@@ -437,6 +440,39 @@ pub mod tests {
             run_id: "run".into(),
             usage: UsageRecord::new("run", "head", None),
         }
+    }
+
+    struct MovedHead {
+        reconciled: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ScmProvider for MovedHead {
+        async fn fetch_head_sha(&self) -> anyhow::Result<String> {
+            Ok("other-head".into())
+        }
+        async fn fetch_diff_with_limit(&self, _: usize) -> anyhow::Result<(String, bool)> {
+            Ok((String::new(), false))
+        }
+        async fn reconcile_review_comments(
+            &self,
+            _head: &str,
+            _desired: &[ReviewCommentDraft],
+        ) -> anyhow::Result<()> {
+            self.reconciled
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_moved_head_blocks_publication_before_inline_comments() {
+        let scm = MovedHead {
+            reconciled: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let candidate = sample("en-US");
+        assert!(publish_candidate(&candidate, &scm, None).await.is_err());
+        assert_eq!(scm.reconciled.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// Fails the first check creation, as a transient API error would.

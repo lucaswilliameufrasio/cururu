@@ -1594,35 +1594,45 @@ impl GitHubClient {
         marker: &str,
         bot_login: &str,
     ) -> anyhow::Result<bool> {
-        let url = format!(
-            "{}/repos/{}/{}/pulls/{}/reviews?per_page=100",
-            self.cfg.api_url, self.cfg.owner, self.cfg.repo, self.cfg.pr_number
-        );
-        let reviews: Vec<PullRequestReview> = self
-            .client
-            .get(&url)
-            .timeout(Duration::from_secs(15))
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2026-03-10")
-            .bearer_auth(&self.cfg.token)
-            .send()
-            .await
-            .context("failed to list pull request reviews")?
-            .error_for_status()
-            .context("GitHub rejected pull request review listing")?
-            .json()
-            .await
-            .context("invalid pull request review list")?;
-        Ok(reviews.iter().any(|review| {
-            review
-                .body
-                .as_deref()
-                .is_some_and(|body| body.contains(marker))
-                && review
-                    .user
-                    .as_ref()
-                    .is_some_and(|user| user.login.eq_ignore_ascii_case(bot_login))
-        }))
+        const PAGE_SIZE: usize = 100;
+        const MAX_PAGES: usize = 100;
+        for page in 1..=MAX_PAGES {
+            let url = format!(
+                "{}/repos/{}/{}/pulls/{}/reviews?per_page={PAGE_SIZE}&page={page}",
+                self.cfg.api_url, self.cfg.owner, self.cfg.repo, self.cfg.pr_number
+            );
+            let reviews: Vec<PullRequestReview> = self
+                .client
+                .get(&url)
+                .timeout(Duration::from_secs(15))
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2026-03-10")
+                .bearer_auth(&self.cfg.token)
+                .send()
+                .await
+                .context("failed to list pull request reviews")?
+                .error_for_status()
+                .context("GitHub rejected pull request review listing")?
+                .json()
+                .await
+                .context("invalid pull request review list")?;
+            if reviews.iter().any(|review| {
+                review
+                    .body
+                    .as_deref()
+                    .is_some_and(|body| output::contains_marker_line(body, marker))
+                    && review
+                        .user
+                        .as_ref()
+                        .is_some_and(|user| user.login.eq_ignore_ascii_case(bot_login))
+            }) {
+                return Ok(true);
+            }
+            if reviews.len() < PAGE_SIZE {
+                return Ok(false);
+            }
+        }
+        anyhow::bail!("pull request reviews exceed the supported pagination limit")
     }
 
     /// Attempt to request the Cururu App bot as a reviewer. GitHub documents
@@ -4020,6 +4030,47 @@ mod tests {
             .await
             .unwrap();
         client.submit_formal_review(review_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn formal_review_exists_reads_later_pages() {
+        let server = MockServer::start().await;
+        let first_page: Vec<_> = (0..100)
+            .map(|_| serde_json::json!({"body":"other", "user":{"login":"someone","type":"User"}}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/pulls/1/reviews"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(first_page)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/pulls/1/reviews"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"body":"<!-- cururu:formal-review:v1 head=abc -->\nCururu", "user":{"login":"cururu[bot]","type":"Bot"}}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new(&GitHubConfig {
+            token: "token".into(),
+            repository: "owner/repo".into(),
+            owner: "owner".into(),
+            repo: "repo".into(),
+            pr_number: 1,
+            api_url: server.uri(),
+            server_url: "https://example.invalid".into(),
+        })
+        .unwrap();
+        assert!(
+            client
+                .formal_review_exists("<!-- cururu:formal-review:v1 head=abc -->", "cururu[bot]")
+                .await
+                .unwrap()
+        );
+        server.verify().await;
     }
 
     #[tokio::test]
