@@ -70,6 +70,15 @@ All notable changes to this project will be documented in this file.
   process is killed on overflow; the last complete review JSON object wins over
   earlier drafts/quoted objects.
 
+## [Unreleased]
+
+### Bug Fixes
+
+- Directory walks for `files` and analyzer evidence are bounded by entry count
+  and depth and never follow symlinks (literal symlinks are ignored with a
+  warning in `files`); file reads are capped with `take(limit + 1)` so a huge
+  or changing file cannot exhaust memory.
+
 ## [6.7.0] - 2026-12-19
 
 ### Upgrade notes
