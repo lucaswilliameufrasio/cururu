@@ -78,6 +78,9 @@ with read access to the shared repository.
 stdio, plus `validate_review` to check finding shape and anchors against a
 fresh matching effective snapshot hash. `assemble_review` combines exactly one
 validated result for each chunk; incomplete, duplicated or stale results fail.
+The assembled result preserves the model reported by the chunk results: one
+model is kept, distinct models yield `model: "mixed"` with the per-chunk models
+in the summary, and only results that report no model use `external-agent`.
 It strips agent-supplied analyzer provenance and follows the configured policy
 for executable suggestions.
 Validation does not establish correctness or approve

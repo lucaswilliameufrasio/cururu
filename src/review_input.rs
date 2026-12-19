@@ -193,8 +193,28 @@ pub fn assemble_review_with_unconfirmed(
         }
         results.push(item.review);
     }
+    // Preserve the model each chunk reported: one model is kept verbatim;
+    // distinct models become "mixed" with the per-chunk detail in the
+    // summary. "external-agent" is only the fallback when none informs one.
+    let mut models: Vec<String> = Vec::new();
+    let mut per_chunk: Vec<(usize, String)> = Vec::new();
+    for (chunk, review) in prepared.chunks.iter().zip(&results) {
+        let model = review.model.trim();
+        if model.is_empty() {
+            continue;
+        }
+        if !models.iter().any(|known| known == model) {
+            models.push(model.to_owned());
+        }
+        per_chunk.push((chunk.index, model.to_owned()));
+    }
+    let model = match models.as_slice() {
+        [] => "external-agent".to_owned(),
+        [only] => only.clone(),
+        _ => "mixed".to_owned(),
+    };
     let candidates = cururu_core::collect_review_candidates(
-        "external-agent".into(),
+        model.clone(),
         prepared.files.len(),
         results,
         prepared.analyzer_evidence.clone(),
@@ -203,7 +223,17 @@ pub fn assemble_review_with_unconfirmed(
             synthesize: prepared.policy.synthesis,
         },
     );
-    Ok(crate::agent::apply_policy(candidates, &prepared.policy))
+    let mut result = crate::agent::apply_policy(candidates, &prepared.policy);
+    result.model = model;
+    if models.len() > 1 {
+        let detail = per_chunk
+            .iter()
+            .map(|(index, model)| format!("chunk {index}: {model}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        result.summary = format!("{} Model per chunk: {detail}.", result.summary);
+    }
+    Ok(result)
 }
 
 /// Validate a model result against both the full diff and its specific chunk.
@@ -2254,6 +2284,117 @@ mod incremental_chunk_tests {
             chunks.is_empty() && cut.is_empty(),
             "a carry-over builds no chunks"
         );
+    }
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+
+    fn prepared_with_two_chunks() -> PreparedReview {
+        let config = AppConfig::from_local_env().unwrap();
+        let diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n\
+diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let mut prepared = prepare(&config, diff, "head".into(), "local").unwrap();
+        assert_eq!(prepared.chunks.len(), 1);
+        let mut second = prepared.chunks[0].clone();
+        second.index = 1;
+        second.files = vec!["b.rs".into()];
+        prepared.chunks[0].files = vec!["a.rs".into()];
+        prepared.chunks.push(second);
+        prepared
+    }
+
+    fn review(model: &str, path: &str) -> cururu_core::ReviewResult {
+        cururu_core::ReviewResult {
+            model: model.into(),
+            files_reviewed: 1,
+            summary: "ok".into(),
+            findings: vec![cururu_core::ReviewFinding {
+                severity: "high".into(),
+                path: path.into(),
+                line: Some(1),
+                title: "issue".into(),
+                message: "evidence".into(),
+                suggestion: "guidance".into(),
+                confidence: 0.99,
+                suggested_change: None,
+                source: None,
+                rule: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn one_chunk_keeps_the_reported_model() {
+        let prepared = prepared_with_two_chunks();
+        let result = assemble_review(
+            &prepared,
+            &prepared.snapshot_sha256,
+            vec![
+                ChunkReview {
+                    chunk_index: 0,
+                    review: review("opencode-go/deepseek-v4.1-flash", "a.rs"),
+                },
+                ChunkReview {
+                    chunk_index: 1,
+                    review: review("opencode-go/deepseek-v4.1-flash", "b.rs"),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(result.model, "opencode-go/deepseek-v4.1-flash");
+        assert!(!result.summary.contains("Model per chunk"));
+    }
+
+    #[test]
+    fn distinct_chunk_models_report_mixed_with_per_chunk_detail() {
+        let prepared = prepared_with_two_chunks();
+        let result = assemble_review(
+            &prepared,
+            &prepared.snapshot_sha256,
+            vec![
+                ChunkReview {
+                    chunk_index: 0,
+                    review: review("provider/one", "a.rs"),
+                },
+                ChunkReview {
+                    chunk_index: 1,
+                    review: review("provider/two", "b.rs"),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(result.model, "mixed");
+        assert!(
+            result
+                .summary
+                .contains("chunk 0: provider/one; chunk 1: provider/two"),
+            "{}",
+            result.summary
+        );
+        assert_eq!(result.findings.len(), 2);
+    }
+
+    #[test]
+    fn a_missing_model_falls_back_to_external_agent() {
+        let prepared = prepared_with_two_chunks();
+        let result = assemble_review(
+            &prepared,
+            &prepared.snapshot_sha256,
+            vec![
+                ChunkReview {
+                    chunk_index: 0,
+                    review: review("  ", "a.rs"),
+                },
+                ChunkReview {
+                    chunk_index: 1,
+                    review: review("", "b.rs"),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(result.model, "external-agent");
     }
 }
 
