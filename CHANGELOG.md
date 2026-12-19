@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- `assemble_review` overwrote the model reported by chunk results with
+  `external-agent`. It now keeps a single reported model, returns
+  `model: "mixed"` with the per-chunk models in the summary when chunks report
+  different models, and uses `external-agent` only when none is reported.
+
 ## [6.6.0] - 2026-12-04
 
 ### Upgrade notes
