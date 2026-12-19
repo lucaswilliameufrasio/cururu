@@ -2,23 +2,32 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [6.9.0] - 2026-12-19
+
+### Upgrade notes
+
+- New global `--base-file <FILE>` flag and `CURURU_SHARED_CONFIG_FILE` let
+  `print-config`, `status`, `prepare-review`, `review-local` and local
+  `api-review` compose and validate a shared configuration TOML from a local
+  checkout, without a token or network. `cururu status` also loads and
+  validates the shared base when a token is available, reporting when it was
+  not loaded.
 
 ### Bug Fixes
 
-- `cururu status` now loads the shared base when a token (or `--base-file`) is
-  available and validates the composed configuration against `allowed_models`
-  and model routing as a review does; without a token it keeps validating the
-  local layer and says the shared base was not loaded.
+- *(status)* Validate shared base models when available
 
-### Added
+### Chores
 
-- `--base-file <FILE>` (global CLI flag) and `CURURU_SHARED_CONFIG_FILE` let
-  `print-config`, `status`, `prepare-review`, `review-local` and local
-  `api-review` test a reusable shared configuration TOML from disk, composed
-  with `.cururu.toml`, without a token or network access. The base file is
-  validated as a layer and the composed configuration gets the same
-  `allowed_models` and model-routing checks as a review.
+- Pin v6.8.0 OCI digest
+
+### Features
+
+- *(config)* Test a local shared base file without tokens
+
+### Testing
+
+- *(review-input)* Cover a single chunk model in assemble_review
 
 ## [6.8.0] - 2026-12-19
 
