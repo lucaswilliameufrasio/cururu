@@ -75,7 +75,10 @@ pub struct ReviewToml {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelRoutingToml {
-    pub allowed_models: Vec<String>,
+    /// Optional in each file: a repository file may inherit the list from its
+    /// shared base. It is required in the composed configuration.
+    #[serde(default)]
+    pub allowed_models: Option<Vec<String>>,
     pub rules: Option<Vec<ModelRuleToml>>,
 }
 
