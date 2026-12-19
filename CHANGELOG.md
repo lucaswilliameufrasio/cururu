@@ -19,6 +19,10 @@ All notable changes to this project will be documented in this file.
   helpers now refuse a disallowed default/override before contacting a
   provider. Advisory `api-review` also applies allowed routing rules; codebase
   reviews enforce the list without rule rewrites.
+- Creating comments and published check runs is attempted once instead of
+  retrying blindly, because a lost response can mean the comment/check was
+  already created (duplicates). Create failures now read a bounded, sanitized
+  error detail instead of embedding an unbounded response body.
 
 ## [6.7.0] - 2026-12-19
 

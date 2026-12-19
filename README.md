@@ -250,7 +250,9 @@ receipt is not cryptographic proof that an agent performed the work: read the pr
 The GitHub comment API cannot atomically condition posting on a PR revision, so
 a change between the final check and the POST can still make the comment stale.
 Submission is never automatically retried; on an uncertain result, check the PR
-before retrying. The
+before retrying. Review comments, summary/issue comments and published check
+runs are also created once: a transport error may mean GitHub already created
+the comment or check, and failures include only a bounded, sanitized detail. The
 MCP process uses its working directory and explicit environment, and does not
 automatically load `.env`.
 

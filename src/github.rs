@@ -1474,32 +1474,36 @@ impl GitHubClient {
             line,
             subject_type,
         };
-        retry_with_backoff(
-            || async {
-                let resp = self
-                    .client
-                    .post(&url)
-                    .timeout(Duration::from_secs(15))
-                    .header("Accept", "application/vnd.github+json")
-                    .header("X-GitHub-Api-Version", "2026-03-10")
-                    .bearer_auth(&self.cfg.token)
-                    .json(&payload)
-                    .send()
-                    .await
-                    .context("failed to send create review comment request")?;
-                let status = resp.status();
-                if !status.is_success() {
-                    let detail = resp
-                        .text()
-                        .await
-                        .unwrap_or_else(|_| "(unreadable body)".to_string());
-                    anyhow::bail!("failed to create review comment ({status}): {detail}");
+        // Not retried: a lost response may already have created the comment.
+        let mut resp = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(15))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2026-03-10")
+            .bearer_auth(&self.cfg.token)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "review comment submission outcome is unknown; check the PR before retrying"
+                )
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = read_response_prefix(&mut resp, 4096).await;
+            let detail = self.safe_provider_detail(&String::from_utf8_lossy(&body));
+            anyhow::bail!(
+                "failed to create review comment ({status}){}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
                 }
-                Ok(())
-            },
-            3,
-        )
-        .await
+            );
+        }
+        Ok(())
     }
 
     pub async fn create_pending_formal_review(
@@ -1928,34 +1932,36 @@ impl GitHubClient {
             "{}/repos/{}/{}/issues/{}/comments",
             self.cfg.api_url, self.cfg.owner, self.cfg.repo, self.cfg.pr_number
         );
-        retry_with_backoff(
-            || async {
-                let resp = self
-                    .client
-                    .post(&url)
-                    .timeout(Duration::from_secs(15))
-                    .header("Accept", "application/vnd.github+json")
-                    .header("X-GitHub-Api-Version", "2026-03-10")
-                    .bearer_auth(&self.cfg.token)
-                    .json(&CreateIssueComment { body })
-                    .send()
-                    .await
-                    .context("failed to send create comment request")?;
-                let status = resp.status();
-                if !status.is_success() {
-                    let detail = resp
-                        .text()
-                        .await
-                        .unwrap_or_else(|_| "(unreadable body)".to_string());
-                    anyhow::bail!(
-                        "failed to create GitHub PR summary comment ({status}): {detail}"
-                    );
+        // Not retried: a lost response may already have created the comment.
+        let mut resp = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(15))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2026-03-10")
+            .bearer_auth(&self.cfg.token)
+            .json(&CreateIssueComment { body })
+            .send()
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "comment submission outcome is unknown; check the PR before retrying"
+                )
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = read_response_prefix(&mut resp, 4096).await;
+            let detail = self.safe_provider_detail(&String::from_utf8_lossy(&body));
+            anyhow::bail!(
+                "failed to create GitHub PR summary comment ({status}){}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
                 }
-                Ok(())
-            },
-            3,
-        )
-        .await
+            );
+        }
+        Ok(())
     }
 
     /// Never retry: a lost response can mean the comment was already created.
@@ -3404,6 +3410,50 @@ mod tests {
                 .to_string()
                 .contains("pagination limit")
         );
+    }
+
+    #[tokio::test]
+    async fn summary_and_inline_comment_creation_fail_once_without_retrying() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/repos/owner/repo/issues/1/comments"))
+            .respond_with(ResponseTemplate::new(500).set_body_string(format!(
+                "{{\"message\":\"upstream failed for token {}\"}}",
+                "fixture-token"
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/repos/owner/repo/pulls/1/comments"))
+            .respond_with(ResponseTemplate::new(502).set_body_string("bad gateway"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new(&GitHubConfig {
+            token: "fixture-token".into(),
+            repository: "owner/repo".into(),
+            owner: "owner".into(),
+            repo: "repo".into(),
+            pr_number: 1,
+            api_url: server.uri(),
+            server_url: "https://github.com".into(),
+        })
+        .unwrap();
+        let issue = client
+            .create_issue_comment("body")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(issue.contains("500"), "{issue}");
+        assert!(!issue.contains("fixture-token"), "{issue}");
+        let inline = client
+            .create_review_comment("head", "a.rs", Some(1), "body")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(inline.contains("502"), "{inline}");
+        server.verify().await;
     }
 
     #[tokio::test]
