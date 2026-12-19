@@ -121,10 +121,12 @@ cururu review-local --runner opencode --model opencode-go/deepseek-v4.1-flash \
 `review-local` prepares the same local snapshot as `prepare-review --local`,
 then invokes `opencode run -m <model> --auto` for each chunk with Cururu's
 `review_instructions` and the chunk `text` (plus the files list and the strict
-JSON contract). It extracts the review JSON from the runner's reply (plain,
-fenced or prose-wrapped), revalidates every finding and coverage count against
-the chunk, assembles the result with `assemble_review`, preserves the model
-given in `--model`, and prints the JSON. Nothing is published. A malformed or
+JSON contract), passed as a private temporary file attached to the runner
+rather than in argv. Runner output is capped at 1 MiB (the process is killed on
+overflow). It extracts the last complete review JSON object from the runner's
+reply (plain, fenced or prose-wrapped), revalidates every finding and coverage
+count against the chunk, assembles the result with `assemble_review`, preserves
+the model given in `--model`, and prints the JSON. Nothing is published. A malformed or
 truncated JSON reply fails with the chunk index and a clear message, without
 assembling partial chunks. If `[review.model_routing]` is configured, `--model`
 must be in `allowed_models`.

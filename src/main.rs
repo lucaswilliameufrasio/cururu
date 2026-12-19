@@ -472,7 +472,13 @@ async fn main() -> anyhow::Result<()> {
             base,
             head,
         } => {
-            return review_local::run_local(*runner, model, base.as_deref(), head.as_deref()).await;
+            return Box::pin(review_local::run_local(
+                *runner,
+                model,
+                base.as_deref(),
+                head.as_deref(),
+            ))
+            .await;
         }
         Command::ReviewCodebase => return codebase_action::review().await,
         // A codebase report has no change request, so it is published before

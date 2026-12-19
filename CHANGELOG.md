@@ -60,6 +60,16 @@ All notable changes to this project will be documented in this file.
   no longer inject usage records, consume `review.max_reviews_per_pr`, or offer
   a forged candidate check.
 
+## [Unreleased]
+
+### Bug Fixes
+
+- `review-local` hardening: the chunk prompt goes through a private temporary
+  file attached to `opencode` instead of the process command line (no source
+  code in `ps` or argv size limits); runner stdout is capped at 1 MiB and the
+  process is killed on overflow; the last complete review JSON object wins over
+  earlier drafts/quoted objects.
+
 ## [6.7.0] - 2026-12-19
 
 ### Upgrade notes
