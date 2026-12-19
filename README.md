@@ -104,6 +104,27 @@ fails without contacting the server, even when `--confirm-send` is supplied.
 Use `api-review` with your own configured API credentials, or ask your agent to
 use Cururu's MCP tools with the agent's own authentication and permissions.
 
+To run a local review with a chosen agent model without configuring
+`LLM_API_KEY`, use `cururu review-local`:
+
+```sh
+cururu review-local --runner opencode --model opencode-go/deepseek-v4.1-flash
+# optional commit range, like a PR into the base branch:
+cururu review-local --runner opencode --model opencode-go/deepseek-v4.1-flash \
+  --base main --head HEAD
+```
+
+`review-local` prepares the same local snapshot as `prepare-review --local`,
+then invokes `opencode run -m <model> --auto` for each chunk with Cururu's
+`review_instructions` and the chunk `text` (plus the files list and the strict
+JSON contract). It extracts the review JSON from the runner's reply (plain,
+fenced or prose-wrapped), revalidates every finding and coverage count against
+the chunk, assembles the result with `assemble_review`, preserves the model
+given in `--model`, and prints the JSON. Nothing is published. A malformed or
+truncated JSON reply fails with the chunk index and a clear message, without
+assembling partial chunks. If `[review.model_routing]` is configured, `--model`
+must be in `allowed_models`.
+
 The existing API review pipeline uses `CURURU_PROVIDER` (`openrouter`, `openai`,
 `groq`, `deepseek`, `zai`, or `anthropic`) and `LLM_API_KEY`; `LLM_MODEL` and `LLM_BASE_URL`
 can override the selected defaults. Treat the key as a secret and configure it

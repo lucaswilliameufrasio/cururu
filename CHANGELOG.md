@@ -32,6 +32,13 @@ All notable changes to this project will be documented in this file.
   `external-agent`. It now keeps a single reported model, returns
   `model: "mixed"` with the per-chunk models in the summary when chunks report
   different models, and uses `external-agent` only when none is reported.
+### Added
+
+- `cururu review-local --runner opencode --model <provider/model> [--base X
+  --head Y]` prepares the local snapshot, runs each chunk through `opencode run
+  -m <model> --auto`, extracts the review JSON (failing clearly on malformed or
+  cut output), validates it, assembles with `assemble_review` and prints the
+  result without publishing. The requested model is preserved.
 
 ## [6.6.0] - 2026-12-04
 
