@@ -356,7 +356,8 @@ mod tests {
 
         let error = result.unwrap_err();
         let message = format!("{error:#}");
-        assert!(message.contains("No endpoints found for this model"));
+        assert!(message.contains("provider returned an error without choices"));
+        assert!(!message.contains("No endpoints found for this model"));
         assert!(!message.contains("missing field `choices`"));
     }
 

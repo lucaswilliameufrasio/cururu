@@ -6,6 +6,7 @@
 use crate::auto_approval::{self, Decision, Veto};
 use crate::config::AppConfig;
 use crate::scm::ScmProvider;
+use anyhow::Context;
 use std::fmt::Write as _;
 
 /// Why an automatic review must not run, when the limit applies: it was
@@ -13,6 +14,16 @@ use std::fmt::Write as _;
 pub async fn reached(
     config: &AppConfig,
     source_control: &dyn ScmProvider,
+) -> anyhow::Result<Option<Veto>> {
+    reached_with(config, source_control, &[]).await
+}
+
+/// Like [`reached`], also counting runs persisted outside the checks API (the
+/// App store) so a rebase or force-push does not reset the count.
+pub async fn reached_with(
+    config: &AppConfig,
+    source_control: &dyn ScmProvider,
+    persisted: &[crate::review_usage::UsageRecord],
 ) -> anyhow::Result<Option<Veto>> {
     let max = config.review.max_reviews_per_pr;
     if max == 0 {
@@ -27,6 +38,8 @@ pub async fn reached(
             }));
         }
     };
+    let mut history = history;
+    history.records.extend_from_slice(persisted);
     let count = crate::review_usage::paid_reviews(&history);
     if count >= max {
         return Ok(Some(Veto::ReviewLimitReached { count, max }));
@@ -64,6 +77,13 @@ pub async fn escalate(
         .await
     {
         tracing::warn!(%error, "could not post the review-limit notice");
+        // Without auto-approval there is no triage check either: failing here
+        // is the only way a person learns that this push was not reviewed.
+        if !config.auto_approval.enabled {
+            return Err(error).context(
+                "could not post the review-limit notice and no other channel would notify a human",
+            );
+        }
     }
     if !config.auto_approval.enabled {
         return Ok(None);
@@ -116,6 +136,7 @@ mod tests {
         records: Vec<UsageRecord>,
         incomplete: bool,
         history_fails: bool,
+        notices_fail: bool,
         notices: Mutex<Vec<String>>,
         dismissed: Mutex<Vec<String>>,
         checks: Mutex<Vec<String>>,
@@ -141,6 +162,7 @@ mod tests {
             Ok(1)
         }
         async fn upsert_auto_approval_notice(&self, body: &str) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.notices_fail, "notice API unavailable");
             self.notices.lock().unwrap().push(body.into());
             Ok(())
         }
@@ -161,6 +183,31 @@ mod tests {
         let mut record = UsageRecord::new(run, "h", None);
         record.no_model_call = no_model_call;
         record
+    }
+
+    #[tokio::test]
+    async fn persisted_runs_count_even_when_the_checks_are_gone() {
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.review.max_reviews_per_pr = 2;
+        let scm = LimitScm::default();
+        let one = [record("persisted-1", false)];
+        assert_eq!(
+            reached_with(&config, &scm, &one).await.unwrap(),
+            None,
+            "one persisted run is below the limit"
+        );
+        let two = [record("persisted-1", false), record("persisted-2", false)];
+        assert!(matches!(
+            reached_with(&config, &scm, &two).await.unwrap(),
+            Some(Veto::ReviewLimitReached { count: 2, max: 2 })
+        ));
+        // A carried-over run did not call the model and does not count.
+        let carried = [
+            record("persisted-1", false),
+            record("carried", true),
+            record("carried", true),
+        ];
+        assert_eq!(reached_with(&config, &scm, &carried).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -226,6 +273,31 @@ mod tests {
         assert!(
             notice.contains("Commit `new-head` was not reviewed"),
             "{notice}"
+        );
+        assert_eq!(*scm.checks.lock().unwrap(), ["Needs human review"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_notice_fails_the_escalation_without_auto_approval() {
+        let mut config = AppConfig::from_local_env().unwrap();
+        config.review.language = "en".into();
+        let scm = LimitScm {
+            notices_fail: true,
+            ..LimitScm::default()
+        };
+        let error = escalate(&config, &scm, Veto::ReviewLimitReached { count: 2, max: 2 })
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("could not post the review-limit notice"),
+            "{error:#}"
+        );
+        // With auto-approval, the triage check is a second confirmed channel.
+        config.auto_approval.enabled = true;
+        assert!(
+            escalate(&config, &scm, Veto::ReviewLimitReached { count: 2, max: 2 })
+                .await
+                .is_ok()
         );
         assert_eq!(*scm.checks.lock().unwrap(), ["Needs human review"]);
     }

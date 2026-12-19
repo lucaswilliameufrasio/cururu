@@ -2,7 +2,7 @@
 
 Cururu's review comments should help the author fix the problem without
 inventing context or imposing a single solution. The rules live in one place,
-the canonical prompt `prompts/review.md`, which every mode uses (Action, App,
+the canonical prompt `crates/cururu-engine/prompts/review.md`, which every mode uses (Action, App,
 `api-review` and MCP). For each supported finding it asks for:
 
 1. the concrete scenario in which the problem happens and its consequence;

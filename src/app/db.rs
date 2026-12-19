@@ -88,6 +88,19 @@ impl DeliveryStore {
         .execute(&pool)
         .await
         .context("failed to initialize GitHub mention rate limits")?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS review_usage_runs (
+                repository TEXT NOT NULL,
+                pr_number BIGINT NOT NULL,
+                run TEXT NOT NULL,
+                record TEXT NOT NULL,
+                recorded_at BIGINT NOT NULL,
+                PRIMARY KEY (repository, pr_number, run)
+            )",
+        )
+        .execute(&pool)
+        .await
+        .context("failed to initialize review usage records")?;
 
         initialize_candidates(&pool, sqlite).await?;
 
@@ -237,6 +250,54 @@ impl DeliveryStore {
         Ok(result.rows_affected())
     }
 
+    /// Persist one paid review run for a change request. The run id is unique,
+    /// so a retried write updates the same row instead of counting twice.
+    pub async fn record_review_usage(
+        &self,
+        repository: &str,
+        pr_number: u64,
+        record: &crate::review_usage::UsageRecord,
+    ) -> anyhow::Result<()> {
+        let encoded = serde_json::to_string(record).context("failed to encode review usage")?;
+        sqlx::query(self.sql(
+            "INSERT INTO review_usage_runs (repository, pr_number, run, record, recorded_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(repository, pr_number, run) DO UPDATE SET record = excluded.record, recorded_at = excluded.recorded_at",
+            "INSERT INTO review_usage_runs (repository, pr_number, run, record, recorded_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT(repository, pr_number, run) DO UPDATE SET record = excluded.record, recorded_at = excluded.recorded_at",
+        ))
+        .bind(repository)
+        .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
+        .bind(&record.run)
+        .bind(encoded)
+        .bind(epoch_seconds())
+        .execute(&self.pool)
+        .await
+        .context("failed to record review usage")?;
+        Ok(())
+    }
+
+    /// Every review run persisted for one change request, oldest first.
+    pub async fn review_usage_records(
+        &self,
+        repository: &str,
+        pr_number: u64,
+    ) -> anyhow::Result<Vec<crate::review_usage::UsageRecord>> {
+        let rows = sqlx::query(self.sql(
+            "SELECT record FROM review_usage_runs WHERE repository = ? AND pr_number = ? ORDER BY recorded_at, run",
+            "SELECT record FROM review_usage_runs WHERE repository = $1 AND pr_number = $2 ORDER BY recorded_at, run",
+        ))
+        .bind(repository)
+        .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to read recorded review usage")?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let encoded: String = sqlx::Row::try_get(&row, "record").ok()?;
+                serde_json::from_str(&encoded).ok()
+            })
+            .collect())
+    }
+
     /// Store a new pending candidate and supersede earlier pending ones for
     /// the same PR. A candidate that was already claimed or published keeps
     /// its state. Returns whether the candidate is pending.
@@ -262,6 +323,20 @@ impl DeliveryStore {
         .execute(&mut *transaction)
         .await
         .context("failed to supersede earlier candidates")?;
+        // A pending candidate past its approval deadline can never be claimed:
+        // expire it so this preparation presents a fresh instance with a
+        // renewed deadline instead of reusing an unapprovable row.
+        sqlx::query(self.sql(
+            "UPDATE hosted_candidates SET state = 'invalidated', updated_at = ? WHERE repository = ? AND digest = ? AND state = 'pending' AND created_at < ?",
+            "UPDATE hosted_candidates SET state = 'invalidated', updated_at = $1 WHERE repository = $2 AND digest = $3 AND state = 'pending' AND created_at < $4",
+        ))
+        .bind(now)
+        .bind(repository)
+        .bind(digest)
+        .bind(now - CANDIDATE_APPROVAL_TTL_SECS)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to expire an old pending candidate")?;
         sqlx::query(self.sql(
             "INSERT INTO hosted_candidates (repository, pr_number, digest, head_sha, candidate, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?) ON CONFLICT(repository, digest) DO UPDATE SET state = 'pending', check_run_id = NULL, created_at = excluded.created_at, updated_at = excluded.updated_at WHERE hosted_candidates.state IN ('superseded', 'invalidated')",
             "INSERT INTO hosted_candidates (repository, pr_number, digest, head_sha, candidate, state, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7) ON CONFLICT(repository, digest) DO UPDATE SET state = 'pending', check_run_id = NULL, created_at = excluded.created_at, updated_at = excluded.updated_at WHERE hosted_candidates.state IN ('superseded', 'invalidated')",
@@ -303,15 +378,19 @@ impl DeliveryStore {
         Ok(())
     }
 
-    pub async fn has_pending_candidate_for_head(
+    /// Whether `head_sha` already has a pending candidate that was actually
+    /// presented. A candidate stored just before its check creation failed
+    /// has no `check_run_id`; it is not considered presented, so the next
+    /// attempt re-runs the review and presents it again instead of skipping.
+    pub async fn has_presented_candidate_for_head(
         &self,
         repository: &str,
         pr_number: u64,
         head_sha: &str,
     ) -> anyhow::Result<bool> {
         let row = sqlx::query(self.sql(
-            "SELECT digest FROM hosted_candidates WHERE repository = ? AND pr_number = ? AND head_sha = ? AND state IN ('pending', 'publishing') AND created_at >= ? LIMIT 1",
-            "SELECT digest FROM hosted_candidates WHERE repository = $1 AND pr_number = $2 AND head_sha = $3 AND state IN ('pending', 'publishing') AND created_at >= $4 LIMIT 1",
+            "SELECT digest FROM hosted_candidates WHERE repository = ? AND pr_number = ? AND head_sha = ? AND state IN ('pending', 'publishing') AND check_run_id IS NOT NULL AND created_at >= ? LIMIT 1",
+            "SELECT digest FROM hosted_candidates WHERE repository = $1 AND pr_number = $2 AND head_sha = $3 AND state IN ('pending', 'publishing') AND check_run_id IS NOT NULL AND created_at >= $4 LIMIT 1",
         ))
         .bind(repository)
         .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
@@ -574,6 +653,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sqlite_review_usage_is_scoped_per_pr_and_deduplicated_by_run() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("cururu.db");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let store = DeliveryStore::connect(&url).await.unwrap();
+        let mut first = crate::review_usage::UsageRecord::new("r1", "old-head", None);
+        first.pr = 1;
+        first.total = 10;
+        let mut second = crate::review_usage::UsageRecord::new("r2", "new-head", None);
+        second.pr = 1;
+        let mut other = crate::review_usage::UsageRecord::new("r1", "old-head", None);
+        other.pr = 2;
+
+        store.record_review_usage("o/r", 1, &first).await.unwrap();
+        store.record_review_usage("o/r", 1, &second).await.unwrap();
+        store.record_review_usage("o/r", 2, &other).await.unwrap();
+        // The same run is updated, never counted twice.
+        first.total = 20;
+        store.record_review_usage("o/r", 1, &first).await.unwrap();
+
+        let records = store.review_usage_records("o/r", 1).await.unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records
+                .iter()
+                .find(|record| record.run == "r1")
+                .unwrap()
+                .total,
+            20
+        );
+        assert_eq!(store.review_usage_records("o/r", 2).await.unwrap().len(), 1);
+        assert_eq!(
+            store.review_usage_records("o/other", 1).await.unwrap(),
+            Vec::new()
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn sqlite_candidates_supersede_claim_once_expire_and_recover_as_uncertain() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("cururu.db");
@@ -584,6 +702,13 @@ mod tests {
                 .store_candidate("o/r", 1, "d1", "h1", "{}")
                 .await
                 .unwrap()
+        );
+        assert!(
+            !store
+                .has_presented_candidate_for_head("o/r", 1, "h1")
+                .await
+                .unwrap(),
+            "a candidate whose check was never created was not presented"
         );
         store
             .set_candidate_check_run("o/r", "d1", 77)
@@ -600,7 +725,7 @@ mod tests {
         );
         assert!(
             store
-                .has_pending_candidate_for_head("o/r", 1, "h1")
+                .has_presented_candidate_for_head("o/r", 1, "h1")
                 .await
                 .unwrap()
         );
@@ -648,7 +773,26 @@ mod tests {
                 .await
                 .unwrap()
         );
-
+        // Age the pending row past the TTL: it can no longer be claimed.
+        sqlx::query(store.sql(
+            "UPDATE hosted_candidates SET created_at = ? WHERE repository = ? AND digest = ?",
+            "UPDATE hosted_candidates SET created_at = $1 WHERE repository = $2 AND digest = $3",
+        ))
+        .bind(epoch_seconds() - CANDIDATE_APPROVAL_TTL_SECS - 60)
+        .bind("o/r")
+        .bind("d3")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        assert!(!store.claim_candidate("o/r", "d3", "alice").await.unwrap());
+        // Preparing the same review again renews the deadline instead of
+        // leaving an unapprovable pending row behind.
+        assert!(
+            store
+                .store_candidate("o/r", 1, "d3", "h3", "{}")
+                .await
+                .unwrap()
+        );
         assert!(store.claim_candidate("o/r", "d3", "alice").await.unwrap());
         drop(store);
         let store = DeliveryStore::connect(&url).await.unwrap();

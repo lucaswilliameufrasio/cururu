@@ -90,6 +90,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             state["checks"].append(json.loads(body))
             self.reply(201, {"id": 77})
         else:
+            # Hidden usage bookkeeping is not a published review.
+            if b"cururu:usage:v1" in body:
+                self.reply(201, {})
+                return
             state["posts"].append((self.path, body))
             self.reply(201, {})
 

@@ -100,8 +100,8 @@ Auto-approval decides on the whole PR at the current head, so by default every
 push whose patches changed pays a complete review. Two things lower that:
 
 - **Pushes that change no patch** (merging the base branch, a rebase) carry the
-  last verified review over without a model call; see *New commits* below.
-  This is always on.
+  last verified review over without a model call when the review context is
+  also unchanged; see *New commits* below. This is always on.
 - **Verification re-reviews** (opt-in): after the author fixes what Cururu
   asked for, only the files whose patch changed are sent again.
 
@@ -133,10 +133,14 @@ To cap a PR that keeps going around a fix-and-review loop, set
 the model, a push is not reviewed. Cururu withdraws its own earlier approval,
 posts the "needs human review" notice with reason `review_limit_reached`, and
 reports it in the outputs (`review_status=skipped_review_limit`,
-`auto_approval=needs_human`), so your notification step can ask a person. When
-the earlier reviews cannot be counted (the checks API fails, or the PR has more
-commits than GitHub lists), the limit holds too, with reason
-`review_history_unavailable`. This favors the budget over coverage: a
+`auto_approval=needs_human`), so your notification step can ask a person. A
+rebase or force-push rewrites the commits and drops their checks, so each paid
+run is also persisted per PR: the App keeps it in its store and the Action posts
+a hidden marker comment. Checks remain the fallback for runs recorded before
+this. When the earlier reviews cannot be counted at all (the checks API fails
+and there is no persisted marker, or the PR has more commits than GitHub lists
+and no marker), the limit holds too, with reason `review_history_unavailable`.
+This favors the budget over coverage: a
 transient GitHub API failure (an error or an exhausted rate limit) also turns
 that push into a "needs human review" notice instead of a review. A collaborator
 with write access can comment `/cururu review` to force one; it skips the
@@ -181,12 +185,14 @@ meets every rule.
   neutral.
 - **New commits:** Cururu dismisses its own earlier approval and decides again.
   When no file's patch on the PR diff changed since the last review (a push
-  that only merged the base branch, or a rebase), that review is carried over
-  without a model call: the rules are evaluated again at the new head and the
-  approval is renewed or the notice repeated. Only a review recorded for the
-  same policy is carried over, and files that had a blocking finding are
-  always reviewed again. The new base code is not reviewed with the PR, so
-  this relies on required CI (see *Before you enable it*). Comment
+  that only merged the base branch, or a rebase) and the repository context
+  the model saw is unchanged, that review is carried over without a model
+  call: the rules are evaluated again at the new head and the approval is
+  renewed or the notice repeated. Only a review recorded for the same policy
+  is carried over, files that had a blocking finding are always reviewed
+  again, and a file that leaves the diff or a context file that changed at the
+  base forces a complete review. The new base code is not reviewed with the
+  PR, so this relies on required CI (see *Before you enable it*). Comment
   `/cururu review --full` to review everything.
 - **Approval refused by GitHub:** for example when GitHub Actions may not
   approve pull requests. The decision becomes "needs human review" and the

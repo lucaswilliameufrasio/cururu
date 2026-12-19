@@ -227,6 +227,17 @@ impl AppConfig {
     }
 
     pub fn from_local_env() -> anyhow::Result<Self> {
+        Self::from_local_env_inner(true)
+    }
+
+    /// Environment configuration for a non-PR source: unlike
+    /// [`Self::from_local_env`], never reads the Git `origin` remote.
+    pub fn from_local_env_without_origin() -> anyhow::Result<Self> {
+        Self::from_local_env_inner(false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn from_local_env_inner(inspect_origin: bool) -> anyhow::Result<Self> {
         // Tests that change the environment hold the write side.
         #[cfg(test)]
         let _env = test_env::read();
@@ -263,7 +274,11 @@ impl AppConfig {
 
         let scm_provider =
             std::env::var("CURURU_SCM_PROVIDER").unwrap_or_else(|_| "github".to_string());
-        let identity = crate::repository::github_identity_from_environment()?;
+        let identity = if inspect_origin {
+            crate::repository::github_identity_from_environment()?
+        } else {
+            crate::repository::github_identity_from_env_vars()?
+        };
         if let Some(identity) = &identity {
             crate::repository::validate_github_adapter(identity, &scm_provider)?;
         }
@@ -486,8 +501,20 @@ impl AppConfig {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     pub fn merge_toml_str(&mut self, raw: &str) -> anyhow::Result<()> {
+        self.merge_toml(raw, false)
+    }
+
+    /// Validate one layer of a composed configuration (a repository file that
+    /// extends a shared base, or the base itself): fields that may come from
+    /// the other layer, such as `review.model_routing.allowed_models`, are
+    /// checked only once the layers are composed with [`Self::merge_toml_str`].
+    pub fn merge_toml_layer(&mut self, raw: &str) -> anyhow::Result<()> {
+        self.merge_toml(raw, true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn merge_toml(&mut self, raw: &str, layer: bool) -> anyhow::Result<()> {
         // Environment variables take precedence over the file.
         #[cfg(test)]
         let _env = test_env::read();
@@ -538,7 +565,9 @@ impl AppConfig {
         }
 
         if let Some(tr) = parsed.review {
-            if let Some(routing) = tr.model_routing {
+            if let Some(routing) = tr.model_routing
+                && !(layer && routing.allowed_models.is_none())
+            {
                 self.review.model_routing = Some(
                     crate::model_routing::ModelRouting::from_toml(routing)
                         .context("invalid [review.model_routing]")?,
@@ -912,8 +941,25 @@ fn evaluator_repository_key(
     identity: &crate::repository::RepositoryIdentity,
 ) -> anyhow::Result<String> {
     let (owner, repository) = identity.owner_and_repository()?;
-    let host = identity.host.as_deref().unwrap_or("github.com");
+    // A bare `owner/repo` says nothing about the host. Use the host the SCM
+    // client actually talks to, so a listing meant for github.com cannot
+    // authorize the same path on an Enterprise server.
+    let host = identity.host.clone().or_else(scm_environment_host);
+    let host = host.as_deref().unwrap_or("github.com");
     Ok(format!("{host}/{owner}/{repository}"))
+}
+
+/// Host of the configured SCM server, when the environment sets one.
+fn scm_environment_host() -> Option<String> {
+    ["CURURU_SCM_SERVER_URL", "GITHUB_SERVER_URL"]
+        .iter()
+        .find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .and_then(|url| url::Url::parse(&url).ok())
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
 }
 
 use cururu_engine::config::validate_choice;

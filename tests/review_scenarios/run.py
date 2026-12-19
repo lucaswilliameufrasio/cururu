@@ -725,6 +725,9 @@ def scenario_mcp_assemble_errors(ctx, workdir):
         prepared = json.loads(text)
         chunks = prepared["chunks"]
         snapshot = prepared["snapshot_sha256"]
+        expect(len(chunks) > 1,
+               f"the fixture did not split into multiple chunks (got {len(chunks)}); "
+               "the missing-chunk case would not be exercised")
 
         def chunk_review(index):
             return {"model": "fixture", "files_reviewed": len(chunks[index]["files"]), "summary": "ok", "findings": []}
@@ -732,8 +735,7 @@ def scenario_mcp_assemble_errors(ctx, workdir):
         error, text = mcp.call("assemble_review", {"source": "local", "snapshot_sha256": snapshot, "reviews": good})
         expect(not error, f"a complete, valid set was refused: {text!r}")
         cases = []
-        if len(chunks) > 1:
-            cases.append(("missing chunk", good[:-1], snapshot, [str(len(chunks) - 1), "missing"]))
+        cases.append(("missing chunk", good[:-1], snapshot, [str(len(chunks) - 1), "missing"]))
         bad_field = json.loads(json.dumps(good))
         bad_field[0]["review"]["findings"] = [{"severity": "urgent", "path": chunks[0]["files"][0], "line": 2,
                                                "title": "t", "message": "m", "suggestion": "s", "confidence": 0.5}]
@@ -785,9 +787,11 @@ def scenario_mcp_agent(ctx, workdir):
     expect(any(c["tool"] and c["tool"].endswith("prepare_review") and not c["error"]
                and "Unable to prepare" not in c["output"] for c in summary),
            f"opencode could not prepare the review: {summary}")
-    expect(assembled and "invalid" not in assembled[-1]["output"].lower()
-           and "nothing was published" not in assembled[-1]["output"].lower(),
-           f"assemble_review was refused or never called: {assembled}")
+    expect(bool(assembled), f"assemble_review was never called: {summary}")
+    last = assembled[-1]
+    expect(not last["error"], f"assemble_review failed: {last['output']}")
+    expect('"files_reviewed"' in last["output"] and '"findings"' in last["output"],
+           f"assemble_review did not return an assembled review: {last['output']}")
     return f"opencode made {len(calls)} tool call(s); assemble_review accepted"
 
 
@@ -894,6 +898,13 @@ def main():
     parser.add_argument("--only", action="append", help="run only these scenarios")
     parser.add_argument("--out", help="write per-scenario evidence JSON here")
     args = parser.parse_args()
+    if args.only:
+        unknown = [name for name in args.only if name not in SCENARIOS]
+        if unknown:
+            parser.error(
+                f"unknown scenario(s) for --only: {', '.join(unknown)}; "
+                f"choose from {', '.join(SCENARIOS)}"
+            )
     if (args.model.startswith("opencode:") or args.agent) and not shutil.which("opencode"):
         parser.error("opencode is not on PATH")
     server, url = start_fake()

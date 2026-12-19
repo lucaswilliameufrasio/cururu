@@ -118,13 +118,24 @@ impl ReviewOutput {
     /// Add the PR's accumulated usage. History failures are logged and shown
     /// as incomplete rather than blocking the review.
     pub async fn attach_pr_usage(&mut self, source_control: &dyn ScmProvider) {
-        let history = match source_control.review_usage_history().await {
+        self.attach_pr_usage_with(source_control, &[]).await;
+    }
+
+    /// Like [`Self::attach_pr_usage`], also counting runs the App persisted
+    /// in its store; a force-push cannot erase them.
+    pub async fn attach_pr_usage_with(
+        &mut self,
+        source_control: &dyn ScmProvider,
+        persisted: &[crate::review_usage::UsageRecord],
+    ) {
+        let mut history = match source_control.review_usage_history().await {
             Ok(history) => history,
             Err(error) => {
                 tracing::warn!(%error, "could not read earlier Cururu review usage");
                 crate::review_usage::UsageHistory::default()
             }
         };
+        history.records.extend_from_slice(persisted);
         self.pr_usage = Some(crate::review_usage::pr_total(
             &history,
             &self.usage_record(),
@@ -216,19 +227,73 @@ async fn ensure_trusted_config_unchanged(
     Ok(())
 }
 
+/// Records every provider call of one review, so a run that paid for a model
+/// call and then failed can still be counted.
+struct ObservedReviewAgent<'a> {
+    inner: &'a dyn cururu_engine::ReviewAgent,
+    tracker: &'a crate::review_usage::ReviewUsageTracker,
+}
+
+#[async_trait::async_trait]
+impl cururu_engine::ReviewAgent for ObservedReviewAgent<'_> {
+    async fn review_chunk(
+        &self,
+        chunk: &cururu_core::DiffChunk,
+    ) -> anyhow::Result<cururu_engine::ChunkResult> {
+        let result = self.inner.review_chunk(chunk).await;
+        self.tracker
+            .note_call(result.as_ref().ok().and_then(|chunk| chunk.usage.as_ref()));
+        result
+    }
+
+    async fn review_chunk_with_more_output(
+        &self,
+        chunk: &cururu_core::DiffChunk,
+    ) -> anyhow::Result<cururu_engine::ChunkResult> {
+        let result = self.inner.review_chunk_with_more_output(chunk).await;
+        self.tracker
+            .note_call(result.as_ref().ok().and_then(|chunk| chunk.usage.as_ref()));
+        result
+    }
+
+    async fn answer_question(
+        &self,
+        tone: &str,
+        technical_level: &str,
+        question: &str,
+        context: &str,
+    ) -> anyhow::Result<String> {
+        self.inner
+            .answer_question(tone, technical_level, question, context)
+            .await
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn run_review(
     config: &AppConfig,
     source_control: &dyn ScmProvider,
 ) -> anyhow::Result<ReviewOutput> {
-    run_review_with_evaluator(config, source_control, None).await
+    let tracker = crate::review_usage::ReviewUsageTracker::new();
+    run_review_tracked(config, source_control, &tracker).await
+}
+
+/// Like [`run_review`], exposing the calls it paid for so a failed run can
+/// still be recorded.
+pub async fn run_review_tracked(
+    config: &AppConfig,
+    source_control: &dyn ScmProvider,
+    tracker: &crate::review_usage::ReviewUsageTracker,
+) -> anyhow::Result<ReviewOutput> {
+    run_review_with_evaluator_tracked(config, source_control, None, tracker).await
 }
 
 #[allow(clippy::too_many_lines)]
-pub async fn run_review_with_evaluator(
+pub async fn run_review_with_evaluator_tracked(
     config: &AppConfig,
     source_control: &dyn ScmProvider,
     evaluator_override: Option<&dyn evaluation::ReviewEvaluator>,
+    usage_tracker: &crate::review_usage::ReviewUsageTracker,
 ) -> anyhow::Result<ReviewOutput> {
     ensure_evaluator_mode_allowed(config)?;
     if config.evaluator.mode.is_some() {
@@ -251,9 +316,18 @@ pub async fn run_review_with_evaluator(
         info!(model = %choice.model, reason = %choice.reason(), "review model chosen");
     }
     let head_sha = &prepared.revision;
+    let run_id = usage_tracker.start(head_sha);
     let files = &prepared.files;
     let current_patches = crate::review_input::patch_hashes(files);
-    let selection = incremental_selection(config, source_control, &current_patches).await;
+    let (context_store, prior_feedback, analysis_report) =
+        collect_review_evidence(config, source_control, files, head_sha).await?;
+    info!(
+        files = context_store.files.len(),
+        "loaded repository context"
+    );
+    let context_identity = crate::context::identity(&context_store)?;
+    let selection =
+        incremental_selection(config, source_control, &current_patches, &context_identity).await;
     let incremental_chunks;
     let mut truncated_paths = prepared.truncated_paths.clone();
     let chunks: &[cururu_core::DiffChunk] = match &selection {
@@ -284,13 +358,6 @@ pub async fn run_review_with_evaluator(
         files = files.len(),
         chunks = chunks.len(),
         "reviewing change-request diff"
-    );
-
-    let (context_store, prior_feedback, analysis_report) =
-        collect_review_evidence(config, source_control, files, head_sha).await?;
-    info!(
-        files = context_store.files.len(),
-        "loaded repository context"
     );
 
     let focus_instruction = if config.review.policy.focus.is_empty() {
@@ -324,8 +391,12 @@ pub async fn run_review_with_evaluator(
         }),
     )?;
 
+    let observed_agent = ObservedReviewAgent {
+        inner: agent.as_ref(),
+        tracker: usage_tracker,
+    };
     let checked = crate::review_input::review_chunks_checked(
-        agent.as_ref(),
+        &observed_agent,
         &prepared,
         chunks,
         &prior_feedback,
@@ -501,6 +572,7 @@ pub async fn run_review_with_evaluator(
             let mut state =
                 crate::incremental::next_state(head_sha, &current_patches, &not_covered);
             state.verified = Some(crate::auto_approval::policy_fingerprint(config));
+            state.context = Some(context_identity.clone());
             // Count verification re-reviews since the last complete review; a
             // carried-over run with nothing sent does not count.
             state.incremental_runs = selection.as_ref().map_or(0, |selection| {
@@ -518,7 +590,7 @@ pub async fn run_review_with_evaluator(
         show_cost: config.summary.show_cost,
         logo_url: config.summary.logo_url.clone(),
         changed_files: files.clone(),
-        run_id: crate::review_usage::new_run_id(head_sha),
+        run_id,
         head_sha: head_sha.clone(),
         analysis: analysis_report,
         evaluation: evaluation_report,
@@ -541,14 +613,17 @@ pub async fn run_review_with_evaluator(
 /// Under `policy.incremental = "changed_files"` only files whose patch
 /// changed since the last recorded review are sent. When the run decides an
 /// auto-approval or a quality gate, an earlier state is used only if it is
-/// verified against the current policy (it then lists only files reviewed
-/// without a blocking finding); otherwise the whole diff is reviewed. A
-/// verified state whose files all kept their patch (a push that only merged
-/// the base branch, a rebase) is carried over without any model call.
+/// verified against the current policy and its context, and its file set
+/// still matches the diff (it then lists only files reviewed without a
+/// blocking finding); otherwise the whole diff is reviewed. A verified state
+/// whose files all kept their patch and whose context is unchanged (a push
+/// that only merged the base branch, a rebase) is carried over without any
+/// model call.
 async fn incremental_selection(
     config: &AppConfig,
     source_control: &dyn ScmProvider,
     current: &std::collections::BTreeMap<String, String>,
+    context_identity: &str,
 ) -> Option<crate::incremental::Selection> {
     let policy = &config.review.policy;
     let decides = config.auto_approval.enabled || policy.fail_on != cururu_core::FailOn::Off;
@@ -585,6 +660,26 @@ async fn incremental_selection(
     if previous.verified.as_deref() != Some(fingerprint.as_str()) {
         info!(
             "incremental review disabled for this run: the last review was not verified against the current auto-approval or fail_on policy"
+        );
+        return None;
+    }
+    // A file the verified review covered may have left the diff (a revert).
+    // Its removal can change how the remaining patches relate to each other,
+    // and the earlier result says nothing about that new combination, so the
+    // remaining files are reviewed again instead of being carried over.
+    if !selection.removed.is_empty() {
+        info!(
+            removed = selection.removed.len(),
+            "complete review for this run: a file the verified review covered is no longer in the diff"
+        );
+        return None;
+    }
+    // The patch comparison ignores the base branch. Repository context is read
+    // from it, so a context file can change under an identical patch; the
+    // carried-over result was produced with the earlier evidence.
+    if previous.context.as_deref() != Some(context_identity) {
+        info!(
+            "complete review for this run: the repository context changed since the last verified review"
         );
         return None;
     }
@@ -821,7 +916,10 @@ mod tests {
             config.evaluator.repository_allowed = true;
             config.trusted_config_snapshot =
                 Some(("base".into(), Some(super::trusted_config_hash("original"))));
-            let result = super::run_review_with_evaluator(&config, &scm, Some(&evaluator)).await;
+            let tracker = crate::review_usage::ReviewUsageTracker::new();
+            let result =
+                super::run_review_with_evaluator_tracked(&config, &scm, Some(&evaluator), &tracker)
+                    .await;
             if mutate {
                 assert!(
                     result
@@ -1003,6 +1101,7 @@ mod tests {
                 }
                 .into(),
                 details: None,
+                check_failed: false,
             }])
         }
     }
@@ -1122,7 +1221,7 @@ mod tests {
             .respond_with(move |_: &wiremock::Request| {
                 update.store(true, Ordering::SeqCst);
                 let review = serde_json::json!({"model":"fixture","files_reviewed":1,"summary":"ok","findings":[
-                    {"severity":"high","path":"a","line":1,"title":"Repeated on the resolved thread","message":"m","suggestion":"s","confidence":0.9}
+                    {"severity":"high","path":"a","line":1,"title":"Earlier finding","message":"m","suggestion":"s","confidence":0.9}
                 ]}).to_string();
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":review},"finish_reason":"stop"}]}))
             }).expect(1).mount(&server).await;
@@ -1148,6 +1247,15 @@ mod tests {
     }
 
     struct MultiChunkScm;
+
+    fn empty_context_identity() -> String {
+        crate::context::identity(&crate::context::ContextStore {
+            files: Vec::new(),
+            truncated: Vec::new(),
+            skipped: Vec::new(),
+        })
+        .unwrap()
+    }
 
     #[async_trait::async_trait]
     impl ScmProvider for MultiChunkScm {
@@ -1181,6 +1289,63 @@ mod tests {
         }
         async fn fetch_diff_with_limit(&self, limit: usize) -> anyhow::Result<(String, bool)> {
             MultiChunkScm.fetch_diff_with_limit(limit).await
+        }
+        async fn latest_reviewed_files(
+            &self,
+        ) -> anyhow::Result<Option<crate::incremental::ReviewedFiles>> {
+            Ok(self.recorded.clone())
+        }
+    }
+
+    /// Only file `a` is still in the diff; the last review recorded
+    /// `recorded` (which may also list a file that left the diff).
+    struct RemovedFileScm {
+        recorded: Option<crate::incremental::ReviewedFiles>,
+    }
+
+    #[async_trait::async_trait]
+    impl ScmProvider for RemovedFileScm {
+        async fn fetch_head_sha(&self) -> anyhow::Result<String> {
+            Ok("head".into())
+        }
+        async fn fetch_diff_with_limit(&self, _: usize) -> anyhow::Result<(String, bool)> {
+            Ok((
+                "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n".into(),
+                false,
+            ))
+        }
+        async fn latest_reviewed_files(
+            &self,
+        ) -> anyhow::Result<Option<crate::incremental::ReviewedFiles>> {
+            Ok(self.recorded.clone())
+        }
+    }
+
+    /// One changed file `a`; `rules.md` at the base revision has `content`.
+    struct ContextScm {
+        content: &'static str,
+        recorded: Option<crate::incremental::ReviewedFiles>,
+    }
+
+    #[async_trait::async_trait]
+    impl ScmProvider for ContextScm {
+        async fn fetch_head_sha(&self) -> anyhow::Result<String> {
+            Ok("head".into())
+        }
+        async fn fetch_base_sha(&self) -> anyhow::Result<String> {
+            Ok("base".into())
+        }
+        async fn fetch_diff_with_limit(&self, _: usize) -> anyhow::Result<(String, bool)> {
+            Ok((
+                "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n".into(),
+                false,
+            ))
+        }
+        async fn list_repository_paths_at_revision(&self, _: &str) -> anyhow::Result<Vec<String>> {
+            Ok(vec!["rules.md".into()])
+        }
+        async fn fetch_file_at_ref(&self, _: &str, _: &str) -> anyhow::Result<String> {
+            Ok(self.content.into())
         }
         async fn latest_reviewed_files(
             &self,
@@ -1299,6 +1464,7 @@ mod tests {
         let verified = |patches: &std::collections::BTreeMap<String, String>| {
             let mut state = crate::incremental::next_state("old-head", patches, &[]);
             state.verified = Some(fingerprint.clone());
+            state.context = Some(empty_context_identity());
             state
         };
         let calls = || async { server.received_requests().await.unwrap().len() };
@@ -1369,6 +1535,175 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_that_left_the_diff_forces_a_complete_review_for_a_verified_state() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(|request: &wiremock::Request| {
+                let body = String::from_utf8_lossy(&request.body);
+                let files = usize::from(body.contains("diff --git a/a b/a"));
+                let review = serde_json::json!({"model":"fixture","files_reviewed":files,"summary":"ok","findings":[]}).to_string();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":review},"finish_reason":"stop"}]}))
+            }).mount(&server).await;
+        let mut config = crate::config::AppConfig::from_local_env().unwrap();
+        config.llm.provider = crate::config::LlmProvider::OpenAI;
+        config.llm.base_url = server.uri();
+        config.llm.api_key = "fixture".into();
+        config.auto_approval.enabled = true;
+        let prepared = crate::review_input::prepare_pr(&config, &RemovedFileScm { recorded: None })
+            .await
+            .unwrap();
+        let current = crate::review_input::patch_hashes(&prepared.files);
+        // The verified review covered `a` and `b` with these patches; `b` is
+        // no longer in the diff, so `a` must not be carried over without a
+        // model call.
+        let mut recorded = crate::incremental::next_state("old-head", &current, &[]);
+        recorded.patches.insert("b".into(), "0".repeat(32));
+        recorded.verified = Some(crate::auto_approval::policy_fingerprint(&config));
+        recorded.context = Some(empty_context_identity());
+
+        let output = super::run_review(
+            &config,
+            &RemovedFileScm {
+                recorded: Some(recorded),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(output.incremental.is_none(), "the review was carried over");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(body.contains("diff --git a/a b/a"));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_could_not_be_carried_over_and_left_the_diff_forces_a_complete_review() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(|request: &wiremock::Request| {
+                let body = String::from_utf8_lossy(&request.body);
+                let files = usize::from(body.contains("diff --git a/a b/a"));
+                let review = serde_json::json!({"model":"fixture","files_reviewed":files,"summary":"ok","findings":[]}).to_string();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":review},"finish_reason":"stop"}]}))
+            }).mount(&server).await;
+        let mut config = crate::config::AppConfig::from_local_env().unwrap();
+        config.llm.provider = crate::config::LlmProvider::OpenAI;
+        config.llm.base_url = server.uri();
+        config.llm.api_key = "fixture".into();
+        config.auto_approval.enabled = true;
+        let prepared = crate::review_input::prepare_pr(&config, &RemovedFileScm { recorded: None })
+            .await
+            .unwrap();
+        let current = crate::review_input::patch_hashes(&prepared.files);
+        // The verified review saw `a` and `b`, but `b` had a blocking finding,
+        // so only `a` was carried over. `b` is no longer in the diff: its
+        // removal can change how the remaining patches relate, so `a` must be
+        // reviewed again even though it was never paired with `b` in the state.
+        let mut seen = current.clone();
+        seen.insert("b".into(), "0".repeat(64));
+        let mut recorded = crate::incremental::next_state("old-head", &seen, &["b".into()]);
+        assert_eq!(recorded.patches.keys().collect::<Vec<_>>(), ["a"]);
+        assert_eq!(recorded.uncovered, ["b"]);
+        recorded.verified = Some(crate::auto_approval::policy_fingerprint(&config));
+        recorded.context = Some(empty_context_identity());
+
+        let output = super::run_review(
+            &config,
+            &RemovedFileScm {
+                recorded: Some(recorded),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(output.incremental.is_none(), "the review was carried over");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(body.contains("diff --git a/a b/a"));
+    }
+
+    #[tokio::test]
+    async fn verified_review_is_not_carried_over_when_repository_context_changed() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(|request: &wiremock::Request| {
+                let body = String::from_utf8_lossy(&request.body);
+                let files = usize::from(body.contains("diff --git a/a b/a"));
+                let review = serde_json::json!({"model":"fixture","files_reviewed":files,"summary":"ok","findings":[]}).to_string();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":review},"finish_reason":"stop"}]}))
+            }).mount(&server).await;
+        let mut config = crate::config::AppConfig::from_local_env().unwrap();
+        config.llm.provider = crate::config::LlmProvider::OpenAI;
+        config.llm.base_url = server.uri();
+        config.llm.api_key = "fixture".into();
+        config.auto_approval.enabled = true;
+        config.context.additional = vec!["rules.md".into()];
+        let calls = || async { server.received_requests().await.unwrap().len() };
+
+        // Record a verified state whose context the model would have seen.
+        let first = ContextScm {
+            content: "one",
+            recorded: None,
+        };
+        let prepared = crate::review_input::prepare_pr(&config, &first)
+            .await
+            .unwrap();
+        let current = crate::review_input::patch_hashes(&prepared.files);
+        let context = super::fetch_repo_context(&config, &first).await.unwrap();
+        let mut recorded = crate::incremental::next_state("old-head", &current, &[]);
+        recorded.verified = Some(crate::auto_approval::policy_fingerprint(&config));
+        recorded.context = Some(crate::context::identity(&context).unwrap());
+
+        // Same context and patches: carried over without a model call.
+        let output = super::run_review(
+            &config,
+            &ContextScm {
+                content: "one",
+                recorded: Some(recorded.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            output
+                .incremental
+                .as_ref()
+                .map(|selection| &selection.changed),
+            Some(&Vec::<String>::new())
+        );
+        assert_eq!(calls().await, 0);
+
+        // The base changed a context file under the same patches: the model
+        // would see different evidence, so the whole diff is reviewed.
+        let output = super::run_review(
+            &config,
+            &ContextScm {
+                content: "two",
+                recorded: Some(recorded),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(output.incremental.is_none(), "the review was carried over");
+        assert_eq!(calls().await, 1);
+        let requests = server.received_requests().await.unwrap();
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(body.contains("diff --git a/a b/a"));
+    }
+
+    #[tokio::test]
     async fn verification_rereview_sends_only_changed_files_and_still_approves() {
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
@@ -1399,6 +1734,7 @@ mod tests {
             let mut state = crate::incremental::next_state("old-head", &current, &[]);
             state.patches.insert("b".into(), "0".repeat(32));
             state.verified = Some(crate::auto_approval::policy_fingerprint(&config));
+            state.context = Some(empty_context_identity());
             state.incremental_runs = runs;
             state
         };
@@ -1531,6 +1867,45 @@ mod tests {
         let scm = ChangingHeadScm(std::sync::atomic::AtomicUsize::new(0));
         assert!(super::run_review(&config, &scm).await.is_err());
         assert_eq!(scm.0.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn failed_review_reports_the_usage_of_its_paid_calls() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        let review =
+            serde_json::json!({"model":"fixture","files_reviewed":1,"summary":"ok","findings":[]})
+                .to_string();
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices":[{"message":{"content":review},"finish_reason":"stop"}],
+                "usage": {"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = crate::config::AppConfig::from_local_env().unwrap();
+        config.llm.provider = crate::config::LlmProvider::OpenAI;
+        config.llm.base_url = server.uri();
+        config.llm.api_key = "fixture".into();
+        let tracker = crate::review_usage::ReviewUsageTracker::new();
+        let scm = ChangingHeadScm(std::sync::atomic::AtomicUsize::new(0));
+        assert!(
+            super::run_review_tracked(&config, &scm, &tracker)
+                .await
+                .is_err()
+        );
+        let record = tracker
+            .failed_record()
+            .expect("a paid call must be recorded even when the review fails");
+        assert_eq!(record.head, "head");
+        assert!(record.known);
+        assert_eq!(record.total, 12);
+        assert!(!record.no_model_call);
     }
 
     #[async_trait::async_trait]

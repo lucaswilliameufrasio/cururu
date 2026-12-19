@@ -70,8 +70,18 @@ pub async fn approve(pr: Option<u64>, environment: &str) -> anyhow::Result<()> {
     let head = github.fetch_head_sha().await?;
     let mut checks = github.list_candidate_check_runs(&head).await?;
     checks.sort_by_key(|check| std::cmp::Reverse(check.id));
-    let candidates = verified_candidates(&checks);
-    let candidate = candidates.into_iter().next().context(
+    let repository = config.source_control.repository.as_str();
+    let change_request = config.source_control.change_request_number;
+    let candidate = verified_candidates(&checks)
+        .into_iter()
+        .find(|candidate| {
+            crate::hosted_publication::preview_is_for(
+                &candidate.preview,
+                repository,
+                change_request,
+            )
+        })
+        .context(
         "no inspectable Cururu candidate exists for the PR's current head; nothing was approved",
     )?;
     eprintln!(
@@ -153,5 +163,25 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn candidates_for_another_change_request_are_not_offered() {
+        let mut other = crate::hosted_publication::tests::sample("en-US");
+        other.pr_number = 8;
+        let verified = verified_candidates(&[check(&other.digest(), &other.preview())]);
+        assert_eq!(verified.len(), 1);
+        assert!(crate::hosted_publication::preview_is_for(
+            &verified[0].preview,
+            "owner/repo",
+            8
+        ));
+        // The same commit under another change request must not be approved
+        // through this PR.
+        assert!(!crate::hosted_publication::preview_is_for(
+            &verified[0].preview,
+            "owner/repo",
+            7
+        ));
     }
 }

@@ -71,6 +71,10 @@ pub struct FindingAnnotation {
     pub title: Option<String>,
     pub message: String,
     pub details: Option<String>,
+    /// The check run that produced this annotation concluded in failure, even
+    /// if the annotation itself is only informational (a notice).
+    #[serde(default)]
+    pub check_failed: bool,
 }
 
 #[cfg(test)]
@@ -114,6 +118,7 @@ mod tests {
                 title: Some("Missing case".into()),
                 message: "This branch is not handled".into(),
                 details: None,
+                check_failed: false,
             },
         );
 

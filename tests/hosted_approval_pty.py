@@ -93,13 +93,13 @@ with tempfile.TemporaryDirectory() as directory:
         return process.returncode, transcript.decode(errors="replace")
 
     # No candidate, or only a check whose preview does not match its digest.
-    state["checks"] = [{"id": 1, "external_id": "0" * 64, "output": {"text": preview}}]
+    state["checks"] = [{"id": 1, "external_id": "0" * 64, "output": {"text": preview}, "app": {"slug": "cururu"}}]
     code, transcript = approve("APPROVE")
     assert code != 0 and "no inspectable Cururu candidate" in transcript, transcript
     assert not state["posts"]
 
     # App candidate: the preview is shown and approval is a comment naming the digest.
-    state["checks"] = [{"id": 2, "external_id": digest, "output": {"text": preview}}]
+    state["checks"] = [{"id": 2, "external_id": digest, "output": {"text": preview}, "app": {"slug": "cururu"}}]
     code, transcript = approve("no")
     assert code != 0 and "approval cancelled" in transcript and "fixture" in transcript, transcript
     assert not state["posts"]
@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert state["posts"] == [("/repos/test/repo/issues/1/comments", {"body": "/cururu approve " + digest})], state["posts"]
 
     # Action candidate: approval targets the run's environment and names the digest.
-    state.update(posts=[], checks=[{"id": 3, "external_id": digest + ":run=5", "output": {"text": preview}}], can_approve=False)
+    state.update(posts=[], checks=[{"id": 3, "external_id": digest + ":run=5", "output": {"text": preview}, "app": {"slug": "cururu"}}], can_approve=False)
     code, transcript = approve("APPROVE")
     assert code != 0 and "cannot approve" in transcript, transcript
     assert not state["posts"]

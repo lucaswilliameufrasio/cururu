@@ -5,6 +5,18 @@ use anyhow::Context;
 use cururu_core::context_path_matches;
 pub use cururu_core::{ContextFile, ContextStore};
 
+/// Identity of the context a review sent to the model, recorded with a
+/// verified state: when it changes, the model would see different evidence and
+/// the earlier result is not carried over.
+pub fn identity(store: &ContextStore) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(store)?;
+    Ok(hex::encode(Sha256::digest(&bytes))
+        .chars()
+        .take(16)
+        .collect())
+}
+
 pub fn render(store: &ContextStore) -> String {
     if store.files.is_empty() && store.truncated.is_empty() && store.skipped.is_empty() {
         return String::new();

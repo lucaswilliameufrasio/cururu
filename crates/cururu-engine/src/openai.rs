@@ -115,9 +115,14 @@ impl OpenAiCompatibleAgent {
 
         let choice = response.first_choice("LLM returned no choices")?;
         let finish_reason = choice.finish_reason.as_deref().unwrap_or("unknown");
-        let mut review = parse_review_json(choice.message.content.trim(), finish_reason)?;
-        review.model.clone_from(&self.settings.model);
         let usage = response.extract_metadata().usage;
+        let mut review = parse_review_json(
+            choice.message.content.trim(),
+            finish_reason,
+            &self.settings.model,
+            usage.as_ref().map(|usage| usage.completion_tokens),
+        )?;
+        review.model.clone_from(&self.settings.model);
         if let Some(message) = usage
             .as_ref()
             .and_then(|usage| crate::provider::output_budget_warning(usage, max_output_tokens))
@@ -182,15 +187,17 @@ impl OpenAiCompatibleAgent {
             )
             .await);
         }
-        let response = bounded_review_response(response).await.map_err(|error| {
-            // An oversized response is deterministic; a truncated or
-            // unreadable body is usually a provider hiccup.
-            if error.to_string().contains("exceeds size limit") {
-                error
-            } else {
-                TransientProviderError(error.to_string()).into()
-            }
-        })?;
+        let response = bounded_review_response(response, &self.settings.model)
+            .await
+            .map_err(|error| {
+                // An oversized response is deterministic; a truncated or
+                // unreadable body is usually a provider hiccup.
+                if error.to_string().contains("exceeds size limit") {
+                    error
+                } else {
+                    TransientProviderError(error.to_string()).into()
+                }
+            })?;
         if response.choices.is_empty() {
             // OpenAI-compatible routers report upstream rate limits and outages
             // as a successful response with an error and no choices; other
@@ -410,7 +417,10 @@ fn response_error_is_transient(error: Option<&serde_json::Value>) -> bool {
     .any(|hint| text.contains(hint))
 }
 
-async fn bounded_review_response(mut response: reqwest::Response) -> anyhow::Result<ChatResponse> {
+async fn bounded_review_response(
+    mut response: reqwest::Response,
+    model: &str,
+) -> anyhow::Result<ChatResponse> {
     anyhow::ensure!(
         response
             .content_length()
@@ -429,7 +439,24 @@ async fn bounded_review_response(mut response: reqwest::Response) -> anyhow::Res
         );
         bytes.extend_from_slice(&part);
     }
-    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("failed to parse LLM response"))
+    parse_chat_response(&bytes, model)
+}
+
+/// Parse a chat completion body. A failure names its kind, the field, the
+/// size, the finish reason, the output tokens and the effective model, never
+/// the response text (unless a local run opted in to provider text).
+fn parse_chat_response(bytes: &[u8], model: &str) -> anyhow::Result<ChatResponse> {
+    use crate::response_diagnostics as diagnostics;
+    diagnostics::parse_json(bytes).map_err(|failure| {
+        let facts = diagnostics::ResponseFacts::from_body(bytes);
+        let mut message =
+            diagnostics::describe("failed to parse LLM response", &failure, &facts, model);
+        if crate::provider_error::provider_text_shown() {
+            message.push_str("; response excerpt ");
+            message.push_str(&diagnostics::excerpt(bytes));
+        }
+        anyhow::anyhow!(message)
+    })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -443,15 +470,36 @@ pub struct InvalidReviewOutput {
 fn parse_review_json(
     content: &str,
     finish_reason: &str,
+    model: &str,
+    output_tokens: Option<u32>,
 ) -> anyhow::Result<cururu_core::ReviewResult> {
+    use crate::response_diagnostics as diagnostics;
+    let parsed = diagnostics::parse_json::<cururu_core::ReviewResult>(content.as_bytes());
     if finish_reason == "stop"
-        && let Ok(review) = serde_json::from_str(content)
+        && let Ok(review) = parsed
     {
         return Ok(review);
     }
+    let failure = match &parsed {
+        Ok(_) => "complete JSON, but the provider did not finish normally".to_owned(),
+        Err(failure) => failure.field.as_ref().map_or_else(
+            || failure.kind.as_str().to_owned(),
+            |field| format!("{} ({field})", failure.kind.as_str()),
+        ),
+    };
+    let excerpt = if crate::provider_error::provider_text_shown() {
+        diagnostics::excerpt(content.as_bytes())
+    } else {
+        String::new()
+    };
     warn!(
         response_bytes = content.len(),
-        finish_reason, "LLM returned invalid or incomplete review JSON"
+        finish_reason = diagnostics::safe_finish_reason(finish_reason),
+        output_tokens = output_tokens.map_or_else(|| "unknown".to_owned(), |t| t.to_string()),
+        model = diagnostics::safe_model(model).unwrap_or("unknown"),
+        failure,
+        excerpt,
+        "LLM returned invalid or incomplete review JSON"
     );
     Err(InvalidReviewOutput {
         finish_reason: match finish_reason {
@@ -514,7 +562,7 @@ mod tests {
     #[test]
     fn truncated_model_json_fails_without_echoing_response_content() {
         let truncated = r#"{"findings":[{"path":"private/source.rs","message":"private source""#;
-        let error = parse_review_json(truncated, "length").unwrap_err();
+        let error = parse_review_json(truncated, "length", "m", None).unwrap_err();
         assert!(error.to_string().contains("finish reason: length"));
         assert_eq!(
             error
@@ -529,7 +577,7 @@ mod tests {
 
     #[test]
     fn untrusted_finish_reason_is_sanitized_before_becoming_a_diagnostic() {
-        let error = parse_review_json("{", "`\n<!-- injected -->").unwrap_err();
+        let error = parse_review_json("{", "`\n<!-- injected -->", "m", None).unwrap_err();
         let failure = error.downcast_ref::<InvalidReviewOutput>().unwrap();
         assert_eq!(failure.finish_reason, "other");
         assert!(!error.to_string().contains("injected"));
@@ -545,30 +593,42 @@ mod tests {
             "tool_calls",
             "unknown",
         ] {
-            let error = parse_review_json(json, reason).unwrap_err();
+            let error = parse_review_json(json, reason, "m", None).unwrap_err();
             let failure = error.downcast_ref::<InvalidReviewOutput>().unwrap();
             assert_eq!(
                 failure.finish_reason,
                 if reason == "unknown" { "other" } else { reason }
             );
         }
-        assert!(parse_review_json(json, "stop").is_ok());
+        assert!(parse_review_json(json, "stop", "m", None).is_ok());
     }
 
     #[test]
-    fn response_without_choices_reports_provider_error_detail() {
+    fn response_without_choices_does_not_repeat_free_provider_text_by_default() {
         let response: ChatResponse = serde_json::from_str(
-            r#"{"error":{"message":"No endpoints found for this model"},"request_id":"req-123"}"#,
+            r#"{"error":{"message":"No endpoints found for this model at https://internal.example"},"request_id":"req-123"}"#,
         )
         .unwrap();
         let error = response
             .first_choice("LLM returned no choices")
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(
-            error
-                .to_string()
-                .contains("No endpoints found for this model")
+            error.contains("provider returned an error without choices"),
+            "{error}"
         );
+        assert!(!error.contains("No endpoints found"), "{error}");
+        assert!(!error.contains("internal.example"), "{error}");
+        let known: ChatResponse = serde_json::from_str(
+            r#"{"error":{"message":"slow down","code":"rate_limit_exceeded"}}"#,
+        )
+        .unwrap();
+        let error = known
+            .first_choice("LLM returned no choices")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("code rate_limit_exceeded"), "{error}");
+        assert!(!error.contains("slow down"), "{error}");
     }
 
     #[tokio::test]
@@ -589,6 +649,49 @@ mod tests {
         let error = agent.review_chunk(&chunk).await.unwrap_err().to_string();
         assert!(error.contains("exceeds size limit"));
         assert!(!error.contains("private"));
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_response_is_described_without_its_content() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "deepseek/deepseek-v4.1-flash-1214",
+                "choices": [{
+                    "message": {"content": null, "reasoning": "fn private_code() { sk_test_0123456789abcdef }"},
+                    "finish_reason": "length"
+                }],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 8000, "total_tokens": 8100}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let agent = OpenAiCompatibleAgent::new(settings(server.uri()), String::new())
+            .unwrap()
+            .with_retry_delays(vec![std::time::Duration::ZERO]);
+        let chunk = DiffChunk {
+            index: 0,
+            files: vec!["a".into()],
+            text: "diff".into(),
+        };
+        let error = agent.review_chunk(&chunk).await.unwrap_err().to_string();
+        assert!(
+            error.starts_with(
+                "failed to parse LLM response: null field (field choices[0].message.content; "
+            ),
+            "{error}"
+        );
+        assert!(
+            error.ends_with(
+                "finish_reason length; output tokens 8000; model deepseek/deepseek-v4.1-flash-1214)"
+            ),
+            "{error}"
+        );
+        assert!(
+            !error.contains("private_code") && !error.contains("sk_test"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -833,7 +936,8 @@ mod tests {
             .await;
 
         let message = format!("{:#}", result.unwrap_err());
-        assert!(message.contains("No endpoints found for this model"));
+        assert!(message.contains("provider returned an error without choices"));
+        assert!(!message.contains("No endpoints found for this model"));
         assert!(!message.contains("missing field `choices`"));
         // A permanent provider error is not retried.
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -921,7 +1025,7 @@ mod tests {
         assert!(error.contains("HTTP 401"), "{error}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
 
-        // Exhausted retries keep the provider's message.
+        // Exhausted retries do not echo the provider's free text.
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
@@ -934,7 +1038,11 @@ mod tests {
             .with_retry_delays(fast);
         let error = agent.review_chunk(&chunk).await.unwrap_err().to_string();
         assert!(
-            error.contains("temporarily rate-limited upstream"),
+            error.contains("provider returned an error without choices"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("temporarily rate-limited upstream"),
             "{error}"
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 5);

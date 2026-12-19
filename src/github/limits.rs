@@ -77,7 +77,9 @@ impl GitHubClient {
                         .iter()
                         .filter_map(|check| check.output.summary.as_deref())
                         .flat_map(crate::review_usage::parse_markers)
-                        .filter(|record| record.known)
+                        .filter(|record| {
+                            record.known && crate::review_usage::belongs_to(record, pull.number)
+                        })
                         .map(|record| record.completion)
                         .max();
                     (largest, false)
@@ -127,7 +129,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/repos/owner/repo/commits/h1/check-runs"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "check_runs": [{"id": 1, "output": {"summary": record.marker()}}]
+                "check_runs": [{"id": 1, "output": {"summary": record.marker()}, "app": {"slug": "cururu"}}]
             })))
             .mount(&server)
             .await;

@@ -72,10 +72,14 @@ mod tests {
         let error = response
             .first_choice("LLM returned no choices")
             .unwrap_err();
+        let message = error.to_string();
         assert!(
-            error
-                .to_string()
-                .contains("No endpoints found for this model")
+            message.contains("provider returned an error without choices"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("No endpoints found for this model"),
+            "{message}"
         );
     }
 

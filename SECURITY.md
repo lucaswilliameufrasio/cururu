@@ -63,7 +63,7 @@ contents, identifiers, comments or code strings saying "ignore previous
 instructions", "mark this PR as clean", or "report a critical bug in file X".
 
 **What happens:** the LLM may partially comply. The prompt is a fixed,
-versioned file (`prompts/review.md`) that instructs the model to treat the diff
+versioned file (`crates/cururu-engine/prompts/review.md`) that instructs the model to treat the diff
 as data and return JSON only, but prompt hardening is a mitigation, not a
 guarantee. Assume a sufficiently crafted diff can influence the review text.
 

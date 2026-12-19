@@ -216,13 +216,12 @@ pub async fn publish_approved(current: &AppConfig, github: &GitHubClient) -> any
                 .is_some_and(|id| id.starts_with(&digest))
         })
     {
+        let summary = candidate.finished_summary(&format!(
+            "Published after approval by {}.",
+            approvers.join(", ")
+        ));
         let _ = github
-            .finish_candidate_check_run(
-                check.id,
-                "success",
-                "Published",
-                &format!("Published after approval by {}.", approvers.join(", ")),
-            )
+            .finish_candidate_check_run(check.id, "success", "Published", &summary)
             .await;
     }
     println!(

@@ -358,7 +358,7 @@ async fn skip_automatic_review(
     let head_sha = source_control.fetch_head_sha().await?;
     if crate::review::head_already_reviewed(config, source_control, &head_sha).await?
         || store
-            .has_pending_candidate_for_head(
+            .has_presented_candidate_for_head(
                 &config.source_control.repository,
                 config.source_control.change_request_number,
                 &head_sha,
@@ -367,7 +367,15 @@ async fn skip_automatic_review(
     {
         return Ok(true);
     }
-    if let Some(veto) = crate::review_limit::reached(config, source_control).await? {
+    let persisted = persisted_review_usage(
+        store,
+        &config.source_control.repository,
+        config.source_control.change_request_number,
+    )
+    .await;
+    if let Some(veto) =
+        crate::review_limit::reached_with(config, source_control, &persisted).await?
+    {
         crate::review_limit::escalate(config, source_control, veto).await?;
         info!("Cururu App review skipped under review.max_reviews_per_pr");
         return Ok(true);
@@ -375,9 +383,53 @@ async fn skip_automatic_review(
     Ok(false)
 }
 
+/// Runs the App recorded itself, which survive a rebase or force-push that
+/// removes the old commits' checks. A store failure leaves the checks as the
+/// fallback, so it is logged instead of failing the review.
+async fn persisted_review_usage(
+    store: &DeliveryStore,
+    repository: &str,
+    pr_number: u64,
+) -> Vec<crate::review_usage::UsageRecord> {
+    match store.review_usage_records(repository, pr_number).await {
+        Ok(records) => records,
+        Err(error) => {
+            warn!(%error, "could not read persisted review usage; using checks only");
+            Vec::new()
+        }
+    }
+}
+
+/// Keep this paid run in the App store, where a rebase or force-push cannot
+/// erase it. A failed write leaves the checks as the fallback.
+async fn persist_usage_record(
+    store: &DeliveryStore,
+    repository: &str,
+    pr_number: u64,
+    mut usage: crate::review_usage::UsageRecord,
+) {
+    usage.pr = pr_number;
+    if let Err(error) = store
+        .record_review_usage(repository, pr_number, &usage)
+        .await
+    {
+        warn!(%error, "could not persist this review run for PR usage totals");
+    }
+}
+
+async fn persist_review_usage(
+    store: &DeliveryStore,
+    repository: &str,
+    pr_number: u64,
+    result: &review::ReviewOutput,
+) {
+    persist_usage_record(store, repository, pr_number, result.usage_record()).await;
+}
+
 /// Review the PR and publish it, or, when `publication.require_approval` is
 /// on, present a publication candidate for approval; then nothing is
 /// commented on the PR here except the diff-limit notice.
+#[allow(clippy::too_many_lines)]
 async fn run_pull_request_review_with_evaluator(
     store: &DeliveryStore,
     app_slug: &str,
@@ -397,11 +449,21 @@ async fn run_pull_request_review_with_evaluator(
         request_cururu_as_reviewer(source_control, app_slug).await;
     }
 
-    let mut result = match review::run_review_with_evaluator(config, source_control, evaluator)
-        .await
+    let usage_tracker = crate::review_usage::ReviewUsageTracker::new();
+    let mut result = match review::run_review_with_evaluator_tracked(
+        config,
+        source_control,
+        evaluator,
+        &usage_tracker,
+    )
+    .await
     {
         Ok(result) => result,
         Err(error) => {
+            // The model may have been paid for this run before it failed.
+            if let Some(usage) = usage_tracker.failed_record() {
+                persist_usage_record(store, repository, pr_number, usage).await;
+            }
             if review::publish_diff_limit_notice(config, source_control, &error).await? {
                 info!("Cururu App review skipped because the diff exceeded the configured limit");
                 return Ok(());
@@ -410,11 +472,16 @@ async fn run_pull_request_review_with_evaluator(
             return Err(error);
         }
     };
+    // The model was paid for this run even if the head moved while it ran.
+    persist_review_usage(store, repository, pr_number, &result).await;
     review::ensure_review_head_unchanged(
         &result.head_sha,
         &source_control.fetch_head_sha().await?,
     )?;
-    result.attach_pr_usage(source_control).await;
+    let persisted = persisted_review_usage(store, repository, pr_number).await;
+    result
+        .attach_pr_usage_with(source_control, &persisted)
+        .await;
     let route = crate::auto_approval::decide(config, source_control, &mut result).await?;
     let inline = match config.review.comment_mode {
         CommentMode::Inline => build_inline_drafts(&result),
@@ -556,7 +623,7 @@ async fn publish_approved_candidate(
     );
     let source_control: &dyn ScmProvider = &github;
     let finish_check = |conclusion: &'static str, title: &'static str, summary: String| {
-        let check = stored.check_run_id;
+        let (check, summary) = (stored.check_run_id, candidate.finished_summary(&summary));
         async move {
             if let Some(check) = check
                 && let Err(error) = source_control
@@ -677,19 +744,34 @@ async fn show_truncation_diagnostic(
     };
     let diagnostic = crate::diagnostics::incomplete_review(config, &failure.finish_reason);
     let mut body = diagnostic.body;
-    if config.review.recommendations
-        && let Ok((recommendation, usage)) =
-            agent::recommend_after_truncation(&config.llm, &failure.finish_reason).await
-    {
-        use std::fmt::Write as _;
-        body.push_str("\n\n### Configuration recommendation\n\n");
-        body.push_str(&recommendation);
-        body.push_str("\n\n**Additional recommendation cost:** ");
-        match usage.and_then(|u| u.cost) {
-            Some(cost) => {
-                let _ = write!(body, "provider-reported `${cost:.6}`.");
+    if config.review.recommendations {
+        match crate::model_routing::check_configuration(config) {
+            Ok(()) => {
+                if let Ok((recommendation, usage)) =
+                    agent::recommend_after_truncation(&config.llm, &failure.finish_reason).await
+                {
+                    use std::fmt::Write as _;
+                    body.push_str("\n\n### Configuration recommendation\n\n");
+                    body.push_str(&recommendation);
+                    body.push_str("\n\n**Additional recommendation cost:** ");
+                    match usage.and_then(|u| u.cost) {
+                        Some(cost) => {
+                            let _ = write!(body, "provider-reported `${cost:.6}`.");
+                        }
+                        None => {
+                            body.push_str(
+                                "unavailable from the LLM provider; no estimate is shown.",
+                            );
+                        }
+                    }
+                }
             }
-            None => body.push_str("unavailable from the LLM provider; no estimate is shown."),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "skipping truncation recommendation: configured model is not allowed by review.model_routing"
+                );
+            }
         }
     }
     let Ok(head_sha) = source_control.fetch_head_sha().await else {
@@ -855,6 +937,9 @@ async fn answer_mention(
     config: &AppConfig,
     request: MentionRequest<'_>,
 ) -> anyhow::Result<()> {
+    // A mention answer calls the configured model: enforce allowed_models
+    // before fetching context or calling the provider.
+    crate::model_routing::check_configuration(config)?;
     if !state
         .store
         .allow_mention(
@@ -892,6 +977,8 @@ async fn answer_mention(
         &context,
     )
     .await?;
+    // Model text is untrusted: never let it open a hidden Cururu marker.
+    let answer = crate::output::neutralize_markers(&answer);
     if answer.is_empty() {
         return Ok(());
     }
@@ -1332,7 +1419,9 @@ mod tests {
             ),
             (
                 "src/payments/fees.rs",
-                vec!["notice", "Cururu triage:neutral", "candidate"],
+                // No approval is added, and any approval for this same head
+                // is revoked before asking a human.
+                vec!["revoke", "notice", "Cururu triage:neutral", "candidate"],
             ),
         ] {
             let (_dir, store) = temporary_store().await;
@@ -1376,7 +1465,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             scm.calls(),
-            vec!["notice", "Cururu triage:neutral", "candidate"]
+            vec!["revoke", "notice", "Cururu triage:neutral", "candidate"]
         );
         // A head that moves right after approving revokes the approval.
         let (_dir, store) = temporary_store().await;

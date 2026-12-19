@@ -2,6 +2,181 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Bug Fixes
+
+- Neutralize `<!--` in all model-written text before publishing (findings table,
+  inline findings, reports, mention replies) so a finding or reply cannot forge
+  Cururu's hidden state markers; require every state marker to be a single line
+  of its own, require summary comments to start with the summary marker, and
+  attribute Cururu comments only to the configured bot login (GitHub App slug,
+  `github-actions[bot]`, or `cururu[bot]`; override with `CURURU_BOT_LOGIN`)
+  instead of trusting any bot carrying a marker.
+- Enforce `review.model_routing` (including `allowed_models`) before every
+  model call, not only in the hosted PR review: `api-review`, codebase reviews
+  from the Action/App and the mention-reply and truncation-recommendation
+  helpers now refuse a disallowed default/override before contacting a
+  provider. Advisory `api-review` also applies allowed routing rules; codebase
+  reviews enforce the list without rule rewrites.
+- Creating comments and published check runs is attempted once instead of
+  retrying blindly, because a lost response can mean the comment/check was
+  already created (duplicates). Create failures now read a bounded, sanitized
+  error detail instead of embedding an unbounded response body.
+
+## [Unreleased]
+
+### Bug Fixes
+
+- Responses without `choices` no longer repeat free provider error text by
+  default; errors keep the message generic and only add documented public error
+  codes (or the sanitized message when local `CURURU_SHOW_PROVIDER_ERRORS=1` is
+  enabled).
+
+## [Unreleased]
+
+### Bug Fixes
+
+- Cururu no longer auto-loads `.env` from the working directory for any
+  command. A repository `.env` could otherwise override `GITHUB_API_URL`,
+  `CURURU_SCM_SERVER_URL` or `LLM_BASE_URL` and redirect tokens and diffs to
+  another host; pass environment variables explicitly.
+
+## [Unreleased]
+
+### Bug Fixes
+
+- Hosted publication rechecks the PR head before reconciling inline comments
+  (not only before the summary), and `formal_review_exists` paginates all
+  review pages (failing closed if the pagination limit is exceeded) instead of
+  checking only the first 100 reviews.
+
+## [Unreleased]
+
+### Bug Fixes
+
+- Count and inspect only `Cururu review` check runs published by Cururu's own
+  app (matching its bot login/app slug); another app reusing the check name can
+  no longer inject usage records, consume `review.max_reviews_per_pr`, or offer
+  a forged candidate check.
+
+## [Unreleased]
+
+### Bug Fixes
+
+- `review-local` hardening: the chunk prompt goes through a private temporary
+  file attached to `opencode` instead of the process command line (no source
+  code in `ps` or argv size limits); runner stdout is capped at 1 MiB and the
+  process is killed on overflow; the last complete review JSON object wins over
+  earlier drafts/quoted objects.
+
+## [Unreleased]
+
+### Bug Fixes
+
+- Directory walks for `files` and analyzer evidence are bounded by entry count
+  and depth and never follow symlinks (literal symlinks are ignored with a
+  warning in `files`); file reads are capped with `take(limit + 1)` so a huge
+  or changing file cannot exhaust memory.
+
+## [Unreleased]
+
+### Bug Fixes
+
+- When a non-PR review cannot load its shared configuration base, the local
+  `.cururu.toml` is merged as a layer instead of being validated as a complete
+  configuration: a file declaring only `[[review.model_routing.rules]]`
+  (inheriting `allowed_models` from the base) no longer fails hard; those rules
+  are discarded with a warning while the rest of the local file applies.
+
+## [6.7.0] - 2026-12-19
+
+### Upgrade notes
+
+- Review sources `local`, `codebase` and the new `files` source never require
+  or inspect a GitHub token, network or the `origin` remote; only `source: pr`
+  uses GitHub. A configured shared base is loaded only with an explicit
+  `CURURU_SHARED_CONFIG_TOKEN`; otherwise the local `.cururu.toml` is used and
+  a warning is reported. Unavailable repository/hosted context (prior
+  feedback, resolved threads, repository URL) is skipped with a warning.
+- `cururu prepare-review --files <path>...`/`--stdin` and MCP
+  `source: "files"` review standalone files, directories, globs or a pasted
+  snippet as existing code; `cururu review-local` runs a local review through
+  `opencode run` without publishing.
+- A repository `.cururu.toml` with only `[[review.model_routing.rules]]`
+  inherits `allowed_models` from the shared base; `print-config` and `status`
+  validate models before CI; `assemble_review` preserves chunk models (`mixed`
+  when chunks differ).
+- Local preparation refuses unmerged Git index entries and reports conflict
+  markers in added lines in `warnings`. Unparseable model responses log the
+  failure kind, field, size, finish reason, output tokens and effective model
+  without echoing response content.
+
+### Bug Fixes
+
+- Harden auto-approval, incremental review and publication
+- Address cururu review of the hardening patch
+- Fail closed on legacy incremental markers
+- *(review-input)* Load local range context from the base tip
+- *(review-input)* Pin local context to the prepared revision
+- *(review-input)* Keep findings that also fail non-anchor validation
+- *(review-input)* Bind codebase exclusions to the snapshot
+- *(review-input)* Count both attempts when a chunk is retried
+- *(review-input)* Report cut-off retry usage as incomplete
+- *(review-input)* Do not cut a reviewable line for optional notes
+- *(output)* Say when the partial-review lists are abbreviated
+- *(setup)* Reject --sample above one API page
+- *(setup)* Stop claiming every sampled PR fits when some do not
+- *(setup)* Do not present an inherited policy as disabled in status
+- *(setup)* Compare sampled PRs with the effective shared limits
+- *(review-scenarios)* Fail on an unknown --only scenario
+- *(review-scenarios)* Require the multi-chunk fixture to split
+- *(review-scenarios)* Require a successful assemble_review result
+- *(app)* Re-present a candidate whose check was never created
+- *(app)* Let an expired pending candidate be presented again
+- *(prior-feedback)* Keep findings when the resolved thread's code changed
+- *(github)* Do not reuse an older schedule state after a state-less summary
+- *(github)* Count a human reply from the account that published the finding
+- *(github)* Honor an explicitly requested check name from another app
+- *(github)* Keep usage totals within their change request
+- *(github)* Page through candidate checks before reporting totals
+- *(hosted-approval)* Only offer the candidate of the requested change request
+- *(hosted-publication)* Keep the published check within GitHub's text limit
+- *(review-limit)* Fail when the escalation notice cannot be posted
+- *(prior-feedback)* Keep an oversized thread's root and newest reply
+- *(ci)* Stop a delayed publication from cancelling a newer review
+- *(action)* Pin the container image by its manifest digest
+- *(engine)* Keep the canonical prompts inside the library crate
+- *(app)* Bind a codebase candidate to the issue it answers
+- *(analysis)* Mark a failing check even when it only emits notices
+- *(ci)* Check the commenter's write access before the concurrency group
+- *(ci)* Recheck the PR state before reviewing and publishing
+- *(ci)* Propagate the write-access denial to the gate output
+- *(ci)* Keep a transient API failure from looking like a closed PR
+- *(hosted)* Identify the candidate by its header, not any preview line
+- *(codebase)* Read blobs within the remaining codebase.max_bytes budget
+- *(codebase)* List submodule gitlinks as not reviewed
+- *(review-usage)* Persist paid runs per change request
+- *(review-usage)* Only trust Cururu's own marker comments
+- *(app)* Record paid review runs even when the review fails
+- *(cli)* Record paid review runs on error paths
+- *(review-usage)* Keep the usage tracker clippy-clean
+- *(review-input)* Preserve chunk models in assemble_review
+- *(review-input)* Refuse unmerged conflicts or warn on marker lines
+- *(provider)* Describe unparseable model responses safely
+- *(config)* Inherit model routing allowed_models from the shared base
+- *(config)* Check routed models in print-config and status
+
+### Chores
+
+- Pin v6.6.0 OCI digest
+- *(workflows)* Adopt Cururu v6.6.0
+
+### Features
+
+- *(files)* Review standalone files without token, network or origin
+- *(cli)* Add review-local with an opencode runner
+
 ## [6.6.0] - 2026-12-04
 
 ### Upgrade notes

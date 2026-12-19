@@ -22,6 +22,9 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 pub struct ModelRouting {
     pub allowed_models: Vec<String>,
     pub rules: Vec<ModelRule>,
+    /// Which file declared `allowed_models` (the repository file or the
+    /// shared base), for error messages; set once the files are merged.
+    pub allowed_models_source: Option<String>,
 }
 
 /// One `[[review.model_routing.rules]]` entry.
@@ -29,6 +32,7 @@ pub struct ModelRouting {
 pub struct ModelRule {
     pub id: String,
     pub model: String,
+    pub all_paths: Vec<String>,
     matcher: GlobSet,
     pub max_changed_files: Option<usize>,
     pub max_changed_lines: Option<usize>,
@@ -122,17 +126,22 @@ impl ModelRouting {
     /// Validate a parsed `[review.model_routing]` section.
     pub fn from_toml(section: cururu_engine::config::ModelRoutingToml) -> anyhow::Result<Self> {
         const FIELD: &str = "review.model_routing";
+        let Some(allowed_models) = section.allowed_models else {
+            anyhow::bail!(
+                "{FIELD}: missing field `allowed_models`; declare it in .cururu.toml or in the shared base it extends (a list in .cururu.toml replaces the base's)"
+            );
+        };
         anyhow::ensure!(
-            !section.allowed_models.is_empty(),
+            !allowed_models.is_empty(),
             "{FIELD}.allowed_models must list at least one model"
         );
-        for (index, model) in section.allowed_models.iter().enumerate() {
+        for (index, model) in allowed_models.iter().enumerate() {
             anyhow::ensure!(
                 !model.trim().is_empty() && model.trim() == model,
                 "{FIELD}.allowed_models[{index}] must be a model id without surrounding spaces"
             );
             anyhow::ensure!(
-                !section.allowed_models[..index].contains(model),
+                !allowed_models[..index].contains(model),
                 "{FIELD}.allowed_models lists `{model}` twice"
             );
         }
@@ -146,7 +155,7 @@ impl ModelRouting {
                 rule.id
             );
             anyhow::ensure!(
-                section.allowed_models.contains(&rule.model),
+                allowed_models.contains(&rule.model),
                 "{field}.model `{}` is not in {FIELD}.allowed_models",
                 rule.model
             );
@@ -170,23 +179,44 @@ impl ModelRouting {
             rules.push(ModelRule {
                 id: rule.id,
                 model: rule.model,
+                all_paths: rule.all_paths,
                 matcher: builder.build()?,
                 max_changed_files: rule.max_changed_files,
                 max_changed_lines: rule.max_changed_lines,
             });
         }
         Ok(Self {
-            allowed_models: section.allowed_models,
+            allowed_models,
             rules,
+            allowed_models_source: None,
         })
     }
 
     fn ensure_allowed(&self, model: &str, what: &str) -> anyhow::Result<()> {
+        let source = self
+            .allowed_models_source
+            .as_deref()
+            .map_or_else(String::new, |source| format!(", declared in {source}"));
         anyhow::ensure!(
             self.allowed_models.iter().any(|allowed| allowed == model),
-            "{what} `{model}` is not in review.model_routing.allowed_models ({}); add it to the list or choose a listed model",
+            "{what} `{model}` is not in review.model_routing.allowed_models ({}{source}); add it to the list or choose a listed model",
             self.allowed_models.join(", ")
         );
+        Ok(())
+    }
+
+    /// The check a review makes before any model call, without a PR: the
+    /// default model and an explicit override must be allowed. Each rule's
+    /// model was checked when the section was read.
+    pub fn check_models(
+        &self,
+        default_model: &str,
+        override_model: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.ensure_allowed(default_model, "the default model ([provider].model)")?;
+        if let Some(model) = override_model {
+            self.ensure_allowed(model, "the explicit model override (LLM_MODEL / llm_model)")?;
+        }
         Ok(())
     }
 
@@ -199,9 +229,8 @@ impl ModelRouting {
         input: &RoutingInput,
         deciding: bool,
     ) -> anyhow::Result<ModelChoice> {
-        self.ensure_allowed(default_model, "the default model ([provider].model)")?;
+        self.check_models(default_model, override_model)?;
         if let Some(model) = override_model {
-            self.ensure_allowed(model, "the explicit model override (LLM_MODEL / llm_model)")?;
             return Ok(ModelChoice {
                 model: model.to_owned(),
                 source: ChoiceSource::Override,
@@ -234,6 +263,64 @@ impl ModelRouting {
     }
 }
 
+/// Whether a configuration file sets `review.model_routing.allowed_models`.
+#[must_use]
+pub fn declares_allowed_models(raw: &str) -> bool {
+    toml::from_str::<toml::Value>(raw).is_ok_and(|value| {
+        value
+            .get("review")
+            .and_then(|review| review.get("model_routing"))
+            .and_then(|routing| routing.get("allowed_models"))
+            .is_some()
+    })
+}
+
+/// Check the models of the merged configuration as a review would, without
+/// a PR: for `print-config` and `status`.
+pub fn check_configuration(config: &crate::config::AppConfig) -> anyhow::Result<()> {
+    config
+        .review
+        .model_routing
+        .as_ref()
+        .map_or(Ok(()), |routing| {
+            routing.check_models(&config.configured_model, config.model_override.as_deref())
+        })
+}
+
+/// Lines describing `[review.model_routing]` for `print-config`.
+#[must_use]
+pub fn describe(routing: &ModelRouting) -> Vec<String> {
+    let mut lines = vec![format!(
+        "review.model_routing.allowed_models: [{}]{}",
+        routing.allowed_models.join(", "),
+        routing
+            .allowed_models_source
+            .as_deref()
+            .map_or_else(String::new, |source| format!(" (from {source})"))
+    )];
+    if routing.rules.is_empty() {
+        lines.push("review.model_routing.rules: none".into());
+    }
+    for (index, rule) in routing.rules.iter().enumerate() {
+        let mut line = format!(
+            "review.model_routing.rules[{index}]: id {}, model {}, all_paths [{}]",
+            rule.id,
+            rule.model,
+            rule.all_paths.join(", ")
+        );
+        if let Some(max) = rule.max_changed_files {
+            use std::fmt::Write as _;
+            let _ = write!(line, ", max_changed_files {max}");
+        }
+        if let Some(max) = rule.max_changed_lines {
+            use std::fmt::Write as _;
+            let _ = write!(line, ", max_changed_lines {max}");
+        }
+        lines.push(line);
+    }
+    lines
+}
+
 /// Whether the review decides an auto-approval or a quality gate.
 #[must_use]
 pub fn review_decides(config: &crate::config::AppConfig) -> bool {
@@ -255,6 +342,26 @@ pub fn resolve(
             config.model_override.as_deref(),
             input,
             review_decides(config),
+        )
+        .map(Some)
+}
+
+/// Like [`resolve`], but for advisory commands that never approve or gate a
+/// PR (`api-review`): rules apply even if the repository also configures
+/// `auto_approval` or `fail_on` for hosted reviews.
+pub fn resolve_advisory(
+    config: &crate::config::AppConfig,
+    input: &RoutingInput,
+) -> anyhow::Result<Option<ModelChoice>> {
+    let Some(routing) = &config.review.model_routing else {
+        return Ok(None);
+    };
+    routing
+        .choose(
+            &config.configured_model,
+            config.model_override.as_deref(),
+            input,
+            false,
         )
         .map(Some)
 }
@@ -297,7 +404,7 @@ mod tests {
 
     fn routing() -> ModelRouting {
         ModelRouting::from_toml(ModelRoutingToml {
-            allowed_models: vec![TERRA.into(), FLASH.into()],
+            allowed_models: Some(vec![TERRA.into(), FLASH.into()]),
             rules: Some(vec![ModelRuleToml {
                 id: "docs-pequenas".into(),
                 model: FLASH.into(),
@@ -401,7 +508,7 @@ mod tests {
         assert!(error.contains("allowed_models"), "{error}");
         assert!(routing().choose("x/other", None, &docs, false).is_err());
         let error = ModelRouting::from_toml(ModelRoutingToml {
-            allowed_models: vec![TERRA.into()],
+            allowed_models: Some(vec![TERRA.into()]),
             rules: Some(vec![ModelRuleToml {
                 id: "r".into(),
                 model: FLASH.into(),
@@ -425,12 +532,12 @@ mod tests {
             max_changed_lines: None,
         };
         let section = |rules| ModelRoutingToml {
-            allowed_models: vec![TERRA.into()],
+            allowed_models: Some(vec![TERRA.into()]),
             rules: Some(rules),
         };
         assert!(
             ModelRouting::from_toml(ModelRoutingToml {
-                allowed_models: vec![],
+                allowed_models: Some(vec![]),
                 rules: None,
             })
             .is_err()
@@ -655,6 +762,71 @@ max_changed_lines = 150
             super::ChoiceSource::Override
         );
         assert_eq!(requested_models(&server).await, [TERRA, FLASH]);
+    }
+
+    #[tokio::test]
+    async fn api_review_rejects_a_disallowed_model_before_any_call() {
+        let server = fake_provider().await;
+        let mut config = config(&server, CONFIG);
+        config.llm.model = "x/expensive".into();
+        config.model_override = Some("x/expensive".into());
+        let prepared = crate::review_input::prepare(
+            &config,
+            &file_diff("src/lib.rs", 4),
+            "head".into(),
+            "local",
+        )
+        .unwrap();
+        let error = crate::review_with_api(&config, &prepared)
+            .await
+            .err()
+            .expect("a disallowed model must fail")
+            .to_string();
+        assert!(error.contains("allowed_models"), "{error}");
+        assert!(error.contains("x/expensive"), "{error}");
+        assert_eq!(requested_models(&server).await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn api_review_applies_an_allowed_routing_rule() {
+        let server = fake_provider().await;
+        let mut config = config(&server, CONFIG);
+        // api-review is advisory even when hosted reviews configure guards.
+        config.auto_approval.enabled = true;
+        let prepared = crate::review_input::prepare(
+            &config,
+            &file_diff("docs/guide/setup.md", 40),
+            "head".into(),
+            "local",
+        )
+        .unwrap();
+        let run = crate::review_with_api(&config, &prepared).await.unwrap();
+        assert_eq!(requested_models(&server).await, [FLASH]);
+        assert_eq!(run.reviews[0].review.model, FLASH);
+    }
+
+    #[tokio::test]
+    async fn codebase_review_checks_allowed_models_without_rewriting_the_model() {
+        let server = fake_provider().await;
+        let config = config(&server, CONFIG);
+        let prepared = crate::review_input::prepare(
+            &config,
+            &file_diff("docs/guide/setup.md", 40),
+            "head".into(),
+            "codebase",
+        )
+        .unwrap();
+        crate::review_with_api(&config, &prepared).await.unwrap();
+        assert_eq!(requested_models(&server).await, [TERRA]);
+        let mut disallowed = config;
+        disallowed.llm.model = "x/expensive".into();
+        disallowed.model_override = Some("x/expensive".into());
+        let error = crate::review_with_api(&disallowed, &prepared)
+            .await
+            .err()
+            .expect("disallowed override must fail")
+            .to_string();
+        assert!(error.contains("allowed_models"), "{error}");
     }
 
     #[tokio::test]

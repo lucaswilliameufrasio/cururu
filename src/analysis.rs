@@ -77,12 +77,14 @@ pub async fn load_evidence(
         findings.extend(check_findings);
         // A notice is informational (GitHub's lowest level, also used by
         // workflow `::notice::` lines): it is evidence on a changed file, but
-        // does not make the check runs count as failed.
+        // does not make the check runs count as failed. A check that concluded
+        // in failure does, even when it only published notices.
         let reported = annotations
             .iter()
             .filter(|annotation| annotation.severity != "notice")
             .count();
-        if reported > 0
+        let failed_check = annotations.iter().any(|annotation| annotation.check_failed);
+        if (reported > 0 || failed_check)
             && tools.iter().all(|tool| tool.status != "failed")
             && tools.iter().all(|tool| tool.status != "not_run")
         {
@@ -90,7 +92,11 @@ pub async fn load_evidence(
                 name: "check-runs".into(),
                 status: "failed".into(),
                 exit_code: None,
-                message: Some(format!("{reported} annotation(s) reported")),
+                message: Some(if reported > 0 {
+                    format!("{reported} annotation(s) reported")
+                } else {
+                    "a check run concluded in failure".into()
+                }),
             });
         }
     }
@@ -125,6 +131,9 @@ fn load_sarif_paths(
     Ok(findings)
 }
 
+const MAX_ANALYSIS_WALK_ENTRIES: usize = 20_000;
+const MAX_ANALYSIS_WALK_DEPTH: usize = 64;
+
 fn expand_paths(patterns: &[String]) -> anyhow::Result<Vec<PathBuf>> {
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
@@ -134,11 +143,12 @@ fn expand_paths(patterns: &[String]) -> anyhow::Result<Vec<PathBuf>> {
     let matcher = builder.build()?;
     for pattern in patterns {
         let direct = PathBuf::from(pattern);
-        if direct.is_file() {
+        if std::fs::symlink_metadata(&direct).is_ok_and(|metadata| metadata.file_type().is_file()) {
             files.push(direct);
         }
     }
-    collect_files(Path::new("."), &matcher, &mut files)?;
+    let mut seen = 0usize;
+    collect_files(Path::new("."), &matcher, &mut files, &mut seen, 0)?;
     files.sort();
     files.dedup();
     Ok(files)
@@ -148,15 +158,33 @@ fn collect_files(
     directory: &Path,
     matcher: &globset::GlobSet,
     files: &mut Vec<PathBuf>,
+    seen: &mut usize,
+    depth: usize,
 ) -> anyhow::Result<()> {
+    if depth > MAX_ANALYSIS_WALK_DEPTH {
+        anyhow::bail!(
+            "analyzer evidence path walk exceeds the depth limit of {MAX_ANALYSIS_WALK_DEPTH}"
+        );
+    }
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        *seen += 1;
+        if *seen > MAX_ANALYSIS_WALK_ENTRIES {
+            anyhow::bail!(
+                "analyzer evidence path walk exceeds {MAX_ANALYSIS_WALK_ENTRIES} entries; use narrower analyzer paths"
+            );
+        }
+        let file_type = entry.file_type()?;
         let path = entry.path();
-        if path.is_dir() {
-            collect_files(&path, matcher, files)?;
-        } else if matcher.is_match(&path) {
+        if file_type.is_dir() {
+            collect_files(&path, matcher, files, seen, depth + 1)?;
+        } else if file_type.is_file() && matcher.is_match(&path) {
             files.push(path);
         }
+        // Symlinks are skipped, never followed.
     }
     Ok(())
 }
@@ -167,6 +195,31 @@ mod tests {
     use crate::config::GitHubConfig;
     use crate::github::GitHubClient;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn analysis_path_walk_skips_symlinks_and_is_bounded() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("secret.json");
+        std::fs::write(&secret, "{}").unwrap();
+        std::fs::write(dir.path().join("own.json"), "{}").unwrap();
+        symlink(&secret, dir.path().join("linked.json")).unwrap();
+        let mut builder = GlobSetBuilder::new();
+        builder.add(globset::Glob::new("**/*.json").unwrap());
+        let matcher = builder.build().unwrap();
+        let mut files = Vec::new();
+        let mut seen = 0usize;
+        collect_files(dir.path(), &matcher, &mut files, &mut seen, 0).unwrap();
+        assert_eq!(files, [dir.path().join("own.json")]);
+        let mut files = Vec::new();
+        let mut seen = 19_999usize;
+        let error = collect_files(dir.path(), &matcher, &mut files, &mut seen, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exceeds 20000 entries"), "{error}");
+    }
 
     #[test]
     fn analysis_input_rejects_oversized_and_invalid_utf8() {
@@ -253,11 +306,14 @@ mod tests {
                 message: "annotation".into(),
                 title: Some("fixture".into()),
                 details: None,
+                check_failed: false,
             }])
         }
     }
 
-    struct NoticeScm;
+    struct NoticeScm {
+        failed: bool,
+    }
 
     #[async_trait::async_trait]
     impl ScmProvider for NoticeScm {
@@ -283,6 +339,7 @@ mod tests {
                 message: "Reviewing with some/model".into(),
                 title: None,
                 details: None,
+                check_failed: self.failed,
             }])
         }
     }
@@ -296,7 +353,7 @@ mod tests {
             patch: String::new(),
             right_lines: vec![7],
         }];
-        let notices = load_evidence(&config, &changed, "head", &NoticeScm)
+        let notices = load_evidence(&config, &changed, "head", &NoticeScm { failed: false })
             .await
             .unwrap();
         assert!(notices.tools.is_empty(), "{:?}", notices.tools);
@@ -306,6 +363,23 @@ mod tests {
             .unwrap();
         assert_eq!(warnings.tools.len(), 1);
         assert_eq!(warnings.tools[0].status, "failed");
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_with_only_notices_marks_analysis_failed() {
+        let mut config = base_config();
+        config.check_runs = true;
+        let changed = vec![ChangedFile {
+            path: "src/main.rs".into(),
+            patch: String::new(),
+            right_lines: vec![7],
+        }];
+        let report = load_evidence(&config, &changed, "head", &NoticeScm { failed: true })
+            .await
+            .unwrap();
+        assert_eq!(report.status, "failed");
+        assert_eq!(report.tools.len(), 1);
+        assert_eq!(report.tools[0].status, "failed");
     }
 
     #[tokio::test]
@@ -427,6 +501,7 @@ mod tests {
                 message: "panic".into(),
                 title: Some("unwrap".into()),
                 details: None,
+                check_failed: false,
             },
             crate::scm::FindingAnnotation {
                 path: "src/other.rs".into(),
@@ -435,6 +510,7 @@ mod tests {
                 message: "x".into(),
                 title: Some("clippy".into()),
                 details: None,
+                check_failed: false,
             },
         ];
         let changed = vec![ChangedFile {

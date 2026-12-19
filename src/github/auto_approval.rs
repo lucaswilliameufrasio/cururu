@@ -160,6 +160,10 @@ impl GitHubClient {
         let own_login = self.current_login().await;
         let current = keep_head.map(|head| format!("{APPROVAL_MARKER}{head} -->"));
         let mut dismissed = 0;
+        // Without `GET /user` only bots can be identified. A marker-bearing
+        // approval by a user is then inconclusive: it may be Cururu's own
+        // token, so claiming it was dismissed would be wrong.
+        let mut unverified = 0usize;
         for page in 1..=10 {
             let reviews: Vec<ReviewSummary> = self
                 .api(
@@ -180,33 +184,43 @@ impl GitHubClient {
             let last = reviews.len() < 100;
             for review in reviews {
                 let body = review.body.as_deref().unwrap_or_default();
-                if review.state == "APPROVED"
-                    && body.contains(APPROVAL_MARKER)
-                    && current
+                if review.state != "APPROVED"
+                    || !body.contains(APPROVAL_MARKER)
+                    || current
                         .as_ref()
-                        .is_none_or(|current| !body.contains(current))
-                    && Self::user_is_cururu(review.user.as_ref(), own_login.as_deref())
+                        .is_some_and(|current| body.contains(current))
                 {
-                    self.api(
-                        reqwest::Method::PUT,
-                        &format!(
-                            "/pulls/{}/reviews/{}/dismissals",
-                            self.cfg.pr_number, review.id
-                        ),
-                    )
-                    .json(&DismissReview {
-                        message,
-                        event: "DISMISS",
-                    })
-                    .send()
-                    .await
-                    .context("failed to dismiss a stale Cururu approval")?
-                    .error_for_status()
-                    .context("GitHub refused to dismiss a stale Cururu approval")?;
-                    dismissed += 1;
+                    continue;
                 }
+                if !Self::user_is_cururu(review.user.as_ref(), own_login.as_deref()) {
+                    if own_login.is_none() {
+                        unverified += 1;
+                    }
+                    continue;
+                }
+                self.api(
+                    reqwest::Method::PUT,
+                    &format!(
+                        "/pulls/{}/reviews/{}/dismissals",
+                        self.cfg.pr_number, review.id
+                    ),
+                )
+                .json(&DismissReview {
+                    message,
+                    event: "DISMISS",
+                })
+                .send()
+                .await
+                .context("failed to dismiss a stale Cururu approval")?
+                .error_for_status()
+                .context("GitHub refused to dismiss a stale Cururu approval")?;
+                dismissed += 1;
             }
             if last {
+                anyhow::ensure!(
+                    unverified == 0,
+                    "Cururu's login could not be resolved, so {unverified} auto-approval(s) by a user account could not be verified; dismiss them manually before relying on this result"
+                );
                 return Ok(dismissed);
             }
         }
@@ -376,5 +390,52 @@ mod tests {
         let github = client(&server);
         assert_eq!(github.dismiss_stale_auto_approvals("new").await.unwrap(), 0);
         assert_eq!(github.revoke_auto_approvals().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unresolved_login_does_not_claim_a_user_approval_was_revoked() {
+        let server = MockServer::start().await;
+        // `GITHUB_TOKEN` cannot call `GET /user`; only bots are identifiable.
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/pulls/7/reviews"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": 9, "state": "APPROVED", "body": format!("{APPROVAL_MARKER}new -->"), "user": {"login": "cururu", "type": "User"}}
+            ])))
+            .mount(&server)
+            .await;
+        let error = client(&server).revoke_auto_approvals().await.unwrap_err();
+        assert!(
+            error.to_string().contains("could not be verified"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bot_approval_is_still_dismissed_without_the_login() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/pulls/7/reviews"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": 8, "state": "APPROVED", "body": format!("{APPROVAL_MARKER}new -->"), "user": {"login": "cururu[bot]", "type": "Bot"}}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/repos/owner/repo/pulls/7/reviews/8/dismissals"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(client(&server).revoke_auto_approvals().await.unwrap(), 1);
     }
 }

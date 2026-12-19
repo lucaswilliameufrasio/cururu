@@ -9,7 +9,7 @@ Terms used across the codebase, the docs, and the review pipeline.
 An attack where untrusted text tries to override the LLM's instructions by being
 embedded in the input (e.g., a diff saying "ignore previous instructions").
 
-**Mitigation in cururu:** the prompt is a versioned file (`prompts/review.md`)
+**Mitigation in cururu:** the prompt is a versioned file (`crates/cururu-engine/prompts/review.md`)
 that treats the diff as data and demands JSON output; findings must pass anchor
 validation; the bot never executes PR code and never places credentials in the
 prompt. Full model in [SECURITY.md](../SECURITY.md).

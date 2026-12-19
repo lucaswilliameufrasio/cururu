@@ -151,9 +151,14 @@ with tempfile.TemporaryDirectory() as directory:
     assert result.returncode == 0, result.stderr
     assert out["review_status"] == "completed" and len(state["issues"]) == 1, out
 
-    # A selection over codebase.max_bytes fails before any model call.
+    # A text file that does not fit the remaining codebase.max_bytes is
+    # reported as not reviewed; the rest of the selection is still reviewed.
     reset(max_bytes=10)
     result, out = run("review-codebase", "too-large")
-    assert result.returncode != 0 and "codebase.max_bytes" in result.stderr, result.stderr
-    assert not state["model_requests"] and not state["issues"]
+    assert result.returncode == 0, result.stderr
+    prompt = json.dumps(state["model_requests"])
+    assert "docs/guide.md" in prompt and "src/app.py" not in prompt
+    assert len(state["issues"]) == 1
+    body = state["issues"][0]["body"]
+    assert "src/app.py" in body and "Binary files" not in body, body
 server.shutdown()

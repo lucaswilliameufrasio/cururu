@@ -54,7 +54,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
             self.reply(200, [{"sha": head}, {"sha": "b" * 40}])
         elif "/check-runs?" in self.path and self.path.startswith("/repos/test/repo/commits/"):
             sha = self.path.split("/")[5]
-            self.reply(200, {"check_runs": [{"id": 900 + index, "external_id": check["external_id"], "output": check["output"]}
+            self.reply(200, {"check_runs": [{"id": 900 + index, "app": {"slug": "cururu"}, "external_id": check["external_id"], "output": check["output"]}
                                             for index, check in enumerate(state["checks"], 1) if check["head_sha"] == sha]})
         elif self.path.startswith("/repos/test/repo/collaborators/"):
             login = self.path.split("/")[5]
