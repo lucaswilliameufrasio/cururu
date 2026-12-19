@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Bug Fixes
+
+- Enforce `review.model_routing` (including `allowed_models`) before every
+  model call, not only in the hosted PR review: `api-review`, codebase reviews
+  from the Action/App and the mention-reply and truncation-recommendation
+  helpers now refuse a disallowed default/override before contacting a
+  provider. Advisory `api-review` also applies allowed routing rules; codebase
+  reviews enforce the list without rule rewrites.
+
 ## [6.7.0] - 2026-12-19
 
 ### Upgrade notes

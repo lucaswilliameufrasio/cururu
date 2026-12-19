@@ -743,6 +743,12 @@ max_changed_lines = 150                    # optional; added plus removed lines
   `.cururu.toml` replaces the base's whole list, it is not appended, so repeat
   the base's models you still want. The configuration fails when no layer
   declares `allowed_models`.
+- **Every model call.** The same check runs before `api-review`, codebase
+  reviews (Action and App), mention replies and truncation recommendations; no
+  provider call is made with a model outside `allowed_models` for the loaded
+  configuration. `api-review` is advisory and also applies the allowed routing
+  rules for its input; codebase reviews enforce the list without rule rewrites
+  because their selection is already filtered.
 - **Check before CI.** `cururu print-config` makes the same check as a
   review (the default model and any `LLM_MODEL` override must be in
   `allowed_models`; each rule's model is checked when the section is read),
