@@ -67,12 +67,12 @@ so choosing the input is the same in all three:
 | *(none)* / `--local` | tracked staged and unstaged changes against `HEAD` (default for `api-review`/`review-local`) | yes | no |
 | `--files <PATH>...` | explicit files, directories or globs from disk, tracked, untracked or outside any repository | no | no |
 | `--stdin` | a pasted snippet from standard input (combined with `--files` if needed) | no | no |
-| `--codebase` (+ `--path GLOB`) | committed files at `HEAD` as existing code | yes | no |
+| `--codebase` (+ `--codebase-path GLOB`) | committed files at `HEAD` as existing code | yes | no |
 | `--pr` | the configured GitHub PR | no | yes |
 
 `prepare-review` requires one explicit source; `api-review` and `review-local`
 default to the local diff. `--base`/`--head` select a local commit range;
-`--path` is only for `--codebase`. For example, from any folder:
+`--codebase-path` is only for `--codebase` (the old `--path` spelling is accepted as an alias). For example, from any folder:
 
 ```bash
 cururu prepare-review --files ./main.rs
@@ -411,8 +411,8 @@ To audit existing code rather than a change, review the committed files at
 `HEAD`, optionally limited by globs:
 
 ```bash
-cururu prepare-review --codebase --path 'src/**'
-cururu api-review --codebase --path 'src/**' --confirm-send --format markdown
+cururu prepare-review --codebase --codebase-path 'src/**'
+cururu api-review --codebase --codebase-path 'src/**' --confirm-send --format markdown
 ```
 
 MCP clients use `"source": "codebase"` with optional `"paths"`. In GitHub
@@ -1327,6 +1327,12 @@ cururu setup limits              Suggest diff and output-token limits from recen
 cururu status                    Show which Cururu features are enabled
 cururu print-config   Print merged configuration
 ```
+
+The retired `agent-review` command is hidden from help and still fails with a
+pointer to `api-review` or MCP. `prepare-review`, `api-review` and
+`review-local` share the same source flags (`--local`, `--files`, `--stdin`,
+`--codebase`/`--codebase-path`, `--pr`); the old `--path` spelling remains an
+alias for `--codebase-path`.
 
 Run `cururu init` in a repository to create `.cururu.toml` and
 `.github/workflows/cururu-review.yml`. It refuses to overwrite either file.

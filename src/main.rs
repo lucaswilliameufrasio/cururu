@@ -81,7 +81,8 @@ struct SourceArgs {
     #[arg(long, conflicts_with_all = ["local", "pr", "codebase"])]
     stdin: bool,
     /// Limit a codebase review to files matching this glob (repeatable).
-    #[arg(long = "path")]
+    /// The old `--path` spelling is still accepted as an alias.
+    #[arg(long = "codebase-path", alias = "path", value_name = "GLOB")]
     paths: Vec<String>,
     /// Local only: review the committed changes from the merge base of
     /// this branch, tag or commit to --head, as a PR into it shows them.
@@ -303,6 +304,7 @@ enum Command {
         analysis_manifest: Option<std::path::PathBuf>,
     },
     /// Retired: use api-review or an agent's MCP integration instead.
+    #[command(hide = true)]
     AgentReview {
         #[arg(long, conflicts_with = "pr", required_unless_present = "pr")]
         local: bool,
@@ -324,9 +326,9 @@ enum Command {
         #[arg(long, requires = "sarif")]
         analysis_manifest: Option<std::path::PathBuf>,
     },
-    /// Review a local source (local changes by default, files/stdin,
-    /// codebase or PR) with an external CLI runner (`opencode run`), validate
-    /// and assemble the results, and print the JSON without publishing.
+    /// Review a source with an external CLI runner (`opencode run`): local
+    /// changes by default, or `--files`/`--stdin`/`--codebase`/`--pr`.
+    /// Validates and assembles the results and prints JSON without publishing.
     ReviewLocal {
         /// External runner to invoke for each chunk.
         #[arg(long, value_enum, default_value_t = review_local::Runner::Opencode)]
@@ -337,8 +339,8 @@ enum Command {
         #[command(flatten)]
         source: SourceArgs,
     },
-    /// Review a local source (local changes by default, files/stdin, codebase)
-    /// or a hosted PR using the configured API, without publishing.
+    /// Review a source with the configured API provider: local changes by
+    /// default, or `--files`/`--stdin`/`--codebase`/`--pr`, without publishing.
     ApiReview {
         #[command(flatten)]
         source: SourceArgs,
@@ -1298,7 +1300,7 @@ impl ReviewTarget {
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             source.codebase || source.paths.is_empty(),
-            "--path selects files for a codebase review; add --codebase"
+            "--codebase-path selects files for a codebase review; add --codebase"
         );
         let uses_files = !source.files.is_empty() || content.is_some();
         let explicit = source.local || source.pr || source.codebase || uses_files;
@@ -2286,6 +2288,30 @@ all_paths = ["docs/**"]
         assert!(
             super::Cli::try_parse_from(["cururu", "prepare-review", "--local", "--stdin"]).is_err()
         );
+        let codebase = super::Cli::try_parse_from([
+            "cururu",
+            "prepare-review",
+            "--codebase",
+            "--codebase-path",
+            "src/**",
+        ])
+        .unwrap();
+        assert!(matches!(
+            codebase.command,
+            super::Command::PrepareReview { ref source, .. } if source.paths == ["src/**"]
+        ));
+        let legacy = super::Cli::try_parse_from([
+            "cururu",
+            "prepare-review",
+            "--codebase",
+            "--path",
+            "src/**",
+        ])
+        .unwrap();
+        assert!(matches!(
+            legacy.command,
+            super::Command::PrepareReview { ref source, .. } if source.paths == ["src/**"]
+        ));
     }
 
     #[test]
