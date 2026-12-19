@@ -2,92 +2,48 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [6.8.0] - 2026-12-19
 
 ### Bug Fixes
 
-- Neutralize `<!--` in all model-written text before publishing (findings table,
-  inline findings, reports, mention replies) so a finding or reply cannot forge
-  Cururu's hidden state markers; require every state marker to be a single line
-  of its own, require summary comments to start with the summary marker, and
-  attribute Cururu comments only to the configured bot login (GitHub App slug,
-  `github-actions[bot]`, or `cururu[bot]`; override with `CURURU_BOT_LOGIN`)
-  instead of trusting any bot carrying a marker.
-- Enforce `review.model_routing` (including `allowed_models`) before every
-  model call, not only in the hosted PR review: `api-review`, codebase reviews
-  from the Action/App and the mention-reply and truncation-recommendation
-  helpers now refuse a disallowed default/override before contacting a
-  provider. Advisory `api-review` also applies allowed routing rules; codebase
-  reviews enforce the list without rule rewrites.
-- Creating comments and published check runs is attempted once instead of
-  retrying blindly, because a lost response can mean the comment/check was
-  already created (duplicates). Create failures now read a bounded, sanitized
-  error detail instead of embedding an unbounded response body.
+- *(bedrock)* Require https, skip cache points on older Claude, never retry a billed timeout
+- *(github)* Do not retry comment and published check creation
+- *(routing)* Enforce allowed_models on every model call
+- *(output)* Neutralize model markers and verify comment ownership
+- *(provider)* Stop echoing free provider error text by default
+- *(cli)* Stop auto-loading .env for all commands
+- *(publication)* Recheck head before inline comments and page review list
+- *(usage)* Trust only Cururu-owned check runs
+- *(review-local)* Pass prompt via private file and bound runner output
+- *(files)* Bound directory walks and never follow symlinks
+- *(config)* Merge local layers without shared base instead of failing
 
-## [Unreleased]
+### Chores
 
-### Bug Fixes
+- Pin v6.7.0 OCI digest
 
-- Responses without `choices` no longer repeat free provider error text by
-  default; errors keep the message generic and only add documented public error
-  codes (or the sanitized message when local `CURURU_SHOW_PROVIDER_ERRORS=1` is
-  enabled).
+### Documentation
 
-## [Unreleased]
+- *(env)* Show the Bedrock settings in .env.example
 
-### Bug Fixes
+### Features
 
-- Cururu no longer auto-loads `.env` from the working directory for any
-  command. A repository `.env` could otherwise override `GITHUB_API_URL`,
-  `CURURU_SCM_SERVER_URL` or `LLM_BASE_URL` and redirect tokens and diffs to
-  another host; pass environment variables explicitly.
+- *(provider)* Add Amazon Bedrock through the Converse API
+- *(bedrock)* Mark prompt-cache points for Amazon Ergo
 
-## [Unreleased]
+### Upgrade notes
 
-### Bug Fixes
-
-- Hosted publication rechecks the PR head before reconciling inline comments
-  (not only before the summary), and `formal_review_exists` paginates all
-  review pages (failing closed if the pagination limit is exceeded) instead of
-  checking only the first 100 reviews.
-
-## [Unreleased]
-
-### Bug Fixes
-
-- Count and inspect only `Cururu review` check runs published by Cururu's own
-  app (matching its bot login/app slug); another app reusing the check name can
-  no longer inject usage records, consume `review.max_reviews_per_pr`, or offer
-  a forged candidate check.
-
-## [Unreleased]
-
-### Bug Fixes
-
-- `review-local` hardening: the chunk prompt goes through a private temporary
-  file attached to `opencode` instead of the process command line (no source
-  code in `ps` or argv size limits); runner stdout is capped at 1 MiB and the
-  process is killed on overflow; the last complete review JSON object wins over
-  earlier drafts/quoted objects.
-
-## [Unreleased]
-
-### Bug Fixes
-
-- Directory walks for `files` and analyzer evidence are bounded by entry count
-  and depth and never follow symlinks (literal symlinks are ignored with a
-  warning in `files`); file reads are capped with `take(limit + 1)` so a huge
-  or changing file cannot exhaust memory.
-
-## [Unreleased]
-
-### Bug Fixes
-
-- When a non-PR review cannot load its shared configuration base, the local
-  `.cururu.toml` is merged as a layer instead of being validated as a complete
-  configuration: a file declaring only `[[review.model_routing.rules]]`
-  (inheriting `allowed_models` from the base) no longer fails hard; those rules
-  are discarded with a warning while the rest of the local file applies.
+- Adds Amazon Bedrock as a provider (`CURURU_PROVIDER=bedrock`) through the
+  native Converse API, with bearer API key or SigV4 credentials, prompt-cache
+  points for supported model families, and credential redaction. No live
+  Bedrock account call has been verified yet.
+- Security and reliability fixes: neutralize model-written `<!--` markers and
+  enforce bot-login comment ownership; enforce `allowed_models` before every
+  model call; stop auto-loading `.env`; attempt comment/check creation once;
+  recheck the PR head before inline publication and paginate review lists; count
+  only Cururu-owned check runs; harden `review-local` (private prompt file,
+  bounded output, last valid JSON); bound directory walks and skip symlinks;
+  and merge local config layers when a shared base is unavailable.
 
 ## [6.7.0] - 2026-12-19
 
