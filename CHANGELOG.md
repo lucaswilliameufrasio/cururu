@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- A repository `.cururu.toml` that extends a shared base can now declare only
+  `[[review.model_routing.rules]]` and inherit `allowed_models` from the base.
+  `allowed_models` is checked after the files are merged and still fails when
+  neither declares it; a list in `.cururu.toml` keeps replacing the base's.
+
 ## [6.6.0] - 2026-12-04
 
 ### Upgrade notes

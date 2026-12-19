@@ -1383,53 +1383,66 @@ async fn merge_review_config(
     local_raw: &str,
     shared_token: Option<&str>,
 ) -> anyhow::Result<Option<config::SharedConfigSnapshot>> {
-    let mut validation = config.clone();
-    validation.merge_toml_str(local_raw)?;
-    if let Some(shared) = AppConfig::shared_base_from_toml(local_raw)? {
-        let mut shared_github_config = config.source_control.clone();
-        shared_github_config
-            .repository
-            .clone_from(&shared.repository);
-        if let Some(token) = shared_token {
-            shared_github_config.token = token.to_string();
-        }
-        anyhow::ensure!(
-            !shared_github_config.token.is_empty(),
-            "GITHUB_TOKEN or CURURU_SHARED_CONFIG_TOKEN is required to read the shared configuration base"
-        );
-        let shared_github: std::sync::Arc<dyn scm::ScmProvider> = std::sync::Arc::new(
-            github::GitHubClient::from_scm_config(&shared_github_config)?,
-        );
-        // Resolve a branch or tag once: everything after this, including the
-        // pre-publication revalidation, reads this one commit.
-        let shared_commit = shared_github
-            .resolve_repository_ref(&shared.repository, &shared.reference)
-            .await
-            .context("failed to resolve shared config base_ref; verify source-control access")?;
-        let shared_raw = shared_github
-            .fetch_repository_file_at_ref(&shared.repository, &shared.path, &shared_commit)
-            .await
-            .context("failed to load shared config; verify source-control access")?;
-        if AppConfig::shared_base_from_toml(&shared_raw)?.is_some() {
-            anyhow::bail!(
-                "shared configuration cannot extend another base (recursive references are disabled)"
-            );
-        }
-        validation
-            .merge_toml_str(&shared_raw)
-            .context("invalid shared base configuration")?;
-        let effective = AppConfig::compose_toml(&shared_raw, local_raw)?;
-        config.merge_toml_str(&effective)?;
-        Ok(Some(config::SharedConfigSnapshot {
-            source: shared,
-            commit: shared_commit,
-            hash: review::trusted_config_hash(&shared_raw),
-            client: shared_github,
-        }))
-    } else {
+    let Some(shared) = AppConfig::shared_base_from_toml(local_raw)? else {
         config.merge_toml_str(local_raw)?;
-        Ok(None)
+        return Ok(None);
+    };
+    // Validate the repository file on its own first, so its errors name it.
+    config.clone().merge_toml_layer(local_raw)?;
+    let mut shared_github_config = config.source_control.clone();
+    shared_github_config
+        .repository
+        .clone_from(&shared.repository);
+    if let Some(token) = shared_token {
+        shared_github_config.token = token.to_string();
     }
+    anyhow::ensure!(
+        !shared_github_config.token.is_empty(),
+        "GITHUB_TOKEN or CURURU_SHARED_CONFIG_TOKEN is required to read the shared configuration base"
+    );
+    let shared_github: std::sync::Arc<dyn scm::ScmProvider> = std::sync::Arc::new(
+        github::GitHubClient::from_scm_config(&shared_github_config)?,
+    );
+    // Resolve a branch or tag once: everything after this, including the
+    // pre-publication revalidation, reads this one commit.
+    let shared_commit = shared_github
+        .resolve_repository_ref(&shared.repository, &shared.reference)
+        .await
+        .context("failed to resolve shared config base_ref; verify source-control access")?;
+    let shared_raw = shared_github
+        .fetch_repository_file_at_ref(&shared.repository, &shared.path, &shared_commit)
+        .await
+        .context("failed to load shared config; verify source-control access")?;
+    if AppConfig::shared_base_from_toml(&shared_raw)?.is_some() {
+        anyhow::bail!(
+            "shared configuration cannot extend another base (recursive references are disabled)"
+        );
+    }
+    merge_composed_config(config, &shared_raw, local_raw)?;
+    Ok(Some(config::SharedConfigSnapshot {
+        source: shared,
+        commit: shared_commit,
+        hash: review::trusted_config_hash(&shared_raw),
+        client: shared_github,
+    }))
+}
+
+/// Merge a repository file over its shared base. Each file is validated as
+/// one layer (the base's errors are labelled as such); fields one layer may
+/// leave to the other, such as `review.model_routing.allowed_models`, are
+/// required only in the composed result. Arrays the repository file sets
+/// replace the base's, except the lists [`AppConfig::compose_toml`] unions.
+fn merge_composed_config(
+    config: &mut AppConfig,
+    shared_raw: &str,
+    local_raw: &str,
+) -> anyhow::Result<()> {
+    config
+        .clone()
+        .merge_toml_layer(shared_raw)
+        .context("invalid shared base configuration")?;
+    let effective = AppConfig::compose_toml(shared_raw, local_raw)?;
+    config.merge_toml_str(&effective)
 }
 
 fn initialize_repository() -> anyhow::Result<()> {
@@ -1718,6 +1731,97 @@ mod cli_tests {
         ] {
             assert!(!provider_text_allowed(&command(args), false), "{args:?}");
         }
+    }
+
+    const SHARED_WITH_ROUTING: &str = r#"
+version = 1
+
+[provider]
+model = "deepseek/deepseek-v4.1-flash-1214"
+
+[review.model_routing]
+allowed_models = ["deepseek/deepseek-v4.1-flash-1214", "openai/gpt-6.1-terra"]
+"#;
+
+    const LOCAL_RULES_ONLY: &str = r#"
+version = 1
+
+[config]
+base = "org/shared-config"
+base_ref = "main"
+base_path = "configs/cururu/base.toml"
+
+[[review.model_routing.rules]]
+id = "docs"
+model = "openai/gpt-6.1-terra"
+all_paths = ["docs/**"]
+"#;
+
+    fn config_without_model_override() -> crate::AppConfig {
+        let mut config = crate::AppConfig::from_local_env().unwrap();
+        config.model_override = None;
+        config
+    }
+
+    #[test]
+    fn local_routing_rules_inherit_allowed_models_from_the_shared_base() {
+        let mut config = config_without_model_override();
+        // The repository file alone is a valid layer.
+        config.clone().merge_toml_layer(LOCAL_RULES_ONLY).unwrap();
+        super::merge_composed_config(&mut config, SHARED_WITH_ROUTING, LOCAL_RULES_ONLY).unwrap();
+        let routing = config.review.model_routing.unwrap();
+        assert_eq!(
+            routing.allowed_models,
+            ["deepseek/deepseek-v4.1-flash-1214", "openai/gpt-6.1-terra"]
+        );
+        assert_eq!(routing.rules[0].id, "docs");
+    }
+
+    #[test]
+    fn allowed_models_missing_from_both_layers_still_fails() {
+        let shared = "version = 1\n[provider]\nmodel = \"openai/gpt-6.1-terra\"\n";
+        let error = super::merge_composed_config(
+            &mut config_without_model_override(),
+            shared,
+            LOCAL_RULES_ONLY,
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("missing field `allowed_models`"),
+            "{message}"
+        );
+        // A repository file without a base keeps the error as well.
+        let standalone = LOCAL_RULES_ONLY.replace("[config]", "[ignored_config]");
+        let standalone: String = standalone
+            .lines()
+            .filter(|line| !line.starts_with("base") && !line.starts_with("[ignored"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let error = config_without_model_override()
+            .merge_toml_str(&standalone)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("missing field `allowed_models`"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_local_allowed_models_list_replaces_the_base_list() {
+        let local = format!(
+            "{LOCAL_RULES_ONLY}\n[review.model_routing]\nallowed_models = [\"openai/gpt-6.1-terra\", \"deepseek/deepseek-v4.1-flash-1214\", \"x/local-only\"]\n"
+        );
+        let mut config = config_without_model_override();
+        super::merge_composed_config(&mut config, SHARED_WITH_ROUTING, &local).unwrap();
+        assert_eq!(
+            config.review.model_routing.unwrap().allowed_models,
+            [
+                "openai/gpt-6.1-terra",
+                "deepseek/deepseek-v4.1-flash-1214",
+                "x/local-only"
+            ]
+        );
     }
 
     #[test]
