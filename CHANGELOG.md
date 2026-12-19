@@ -18,6 +18,11 @@ All notable changes to this project will be documented in this file.
 - `cururu status` outside a GitHub workflow now shows the local checkout path
   and its `origin` remote instead of "(unknown repository)", and states that
   only `source: "pr"` needs a GitHub token.
+- `cururu review-local --runner opencode --model <provider/model> [--base X
+  --head Y]` prepares the local snapshot, runs each chunk through `opencode run
+  -m <model> --auto`, extracts the review JSON (failing clearly on malformed or
+  cut output), validates it, assembles with `assemble_review` and prints the
+  result without publishing. The requested model is preserved.
 
 ### Fixed
 
@@ -28,6 +33,32 @@ All notable changes to this project will be documented in this file.
   `warnings`. Unavailable repository context or hosted context (prior
   feedback, resolved threads, repository URL) is skipped with a warning
   instead of failing the review.
+- A repository `.cururu.toml` that extends a shared base can now declare only
+  `[[review.model_routing.rules]]` and inherit `allowed_models` from the base.
+  `allowed_models` is checked after the files are merged and still fails when
+  neither declares it; a list in `.cururu.toml` keeps replacing the base's.
+- `cururu print-config` and `cururu status` now check the default model and
+  the `LLM_MODEL` override against `review.model_routing.allowed_models`, as a
+  review does, instead of the error showing up only in CI. The error says
+  whether the list came from `.cururu.toml` or the shared base, and
+  `print-config` prints `allowed_models` and the rules.
+- A model response that cannot be parsed is no longer just `failed to parse LLM
+  response`. The error and the retry log name the failure kind (empty, truncated
+  JSON, invalid JSON, missing field, null field, wrong type), the JSON field,
+  the response size, finish reason, output tokens and effective model without
+  repeating the response text. With `CURURU_SHOW_PROVIDER_ERRORS=1` on local
+  `dry-run`/`api-review`, a bounded start-and-end excerpt (keys redacted) is
+  added.
+- Preparing a local review (`prepare-review --local`, MCP `source: "local"`,
+  `validate_review` and `assemble_review`) now fails before generating a
+  snapshot when the Git index has unmerged entries, listing the files and
+  asking to resolve the conflict, instead of sending both versions to the
+  reviewer. Conflict markers in added diff lines without unmerged entries emit
+  a warning in the snapshot's `warnings` field without blocking.
+- `assemble_review` overwrote the model reported by chunk results with
+  `external-agent`. It now keeps a single reported model, returns
+  `model: "mixed"` with the per-chunk models in the summary when chunks report
+  different models, and uses `external-agent` only when none is reported.
 
 ## [6.6.0] - 2026-12-04
 

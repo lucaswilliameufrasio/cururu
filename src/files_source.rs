@@ -664,7 +664,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prepared.source, "files");
-        assert!(prepared.warnings.is_empty());
+        assert_eq!(prepared.warnings, Vec::<String>::new());
         assert_eq!(prepared.files.len(), 1);
         assert!(prepared.files[0].right_lines.contains(&3));
         let review = cururu_core::ReviewResult {

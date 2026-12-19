@@ -61,7 +61,12 @@ from the merge base. Use `--pr` for hosted PR threads and replies.
 
 `cururu prepare-review --local` emits a bounded JSON snapshot of tracked staged
 and unstaged changes relative to HEAD. It excludes untracked files and lists
-paths ignored by Cururu. `cururu prepare-review --pr` uses the configured GitHub
+paths ignored by Cururu. If the Git index has unmerged entries (`git ls-files
+-u`), preparation fails with a Portuguese error listing the files and asking
+to resolve the conflict and stage the result; a conflicting tree is never sent
+to a reviewer. Conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) in added diff
+lines without unmerged entries do not block: they are reported in the
+snapshot's `warnings` field. `cururu prepare-review --pr` uses the configured GitHub
 change request and checks that its head did not change during collection.
 Both commands only prepare input: they do not call an agent or publish. Their
 output contains source code; treat it as sensitive. Non-PR sources never
@@ -77,6 +82,9 @@ loaded for non-PR sources and is likewise reported in `warnings`.
 stdio, plus `validate_review` to check finding shape and anchors against a
 fresh matching effective snapshot hash. `assemble_review` combines exactly one
 validated result for each chunk; incomplete, duplicated or stale results fail.
+The assembled result preserves the model reported by the chunk results: one
+model is kept, distinct models yield `model: "mixed"` with the per-chunk models
+in the summary, and only results that report no model use `external-agent`.
 It strips agent-supplied analyzer provenance and follows the configured policy
 for executable suggestions.
 Validation does not establish correctness or approve
@@ -99,6 +107,27 @@ The former experimental `agent-review` OpenCode server command is retired and
 fails without contacting the server, even when `--confirm-send` is supplied.
 Use `api-review` with your own configured API credentials, or ask your agent to
 use Cururu's MCP tools with the agent's own authentication and permissions.
+
+To run a local review with a chosen agent model without configuring
+`LLM_API_KEY`, use `cururu review-local`:
+
+```sh
+cururu review-local --runner opencode --model opencode-go/deepseek-v4.1-flash
+# optional commit range, like a PR into the base branch:
+cururu review-local --runner opencode --model opencode-go/deepseek-v4.1-flash \
+  --base main --head HEAD
+```
+
+`review-local` prepares the same local snapshot as `prepare-review --local`,
+then invokes `opencode run -m <model> --auto` for each chunk with Cururu's
+`review_instructions` and the chunk `text` (plus the files list and the strict
+JSON contract). It extracts the review JSON from the runner's reply (plain,
+fenced or prose-wrapped), revalidates every finding and coverage count against
+the chunk, assembles the result with `assemble_review`, preserves the model
+given in `--model`, and prints the JSON. Nothing is published. A malformed or
+truncated JSON reply fails with the chunk index and a clear message, without
+assembling partial chunks. If `[review.model_routing]` is configured, `--model`
+must be in `allowed_models`.
 
 The existing API review pipeline uses `CURURU_PROVIDER` (`openrouter`, `openai`,
 `groq`, `deepseek`, `zai`, or `anthropic`) and `LLM_API_KEY`; `LLM_MODEL` and `LLM_BASE_URL`
@@ -438,6 +467,14 @@ setting to change, plus the provider's error code when it is one of the document
 can name internal hosts and these errors reach Action logs and check runs. To
 see it while diagnosing locally, run `dry-run` or `api-review` with
 `CURURU_SHOW_PROVIDER_ERRORS=1`; other commands and CI runs ignore it.
+When a model response cannot be parsed, the error and the retry log name the
+kind of failure (empty response, truncated JSON, invalid JSON, missing field,
+null field or field of the wrong type), the JSON field when there is one, the
+response size in bytes, the finish reason, the output tokens and the effective
+model. They never repeat the response text by default, because it can contain
+repository code; with `CURURU_SHOW_PROVIDER_ERRORS=1` on `dry-run` or
+`api-review` a bounded start-and-end excerpt is added on one line, with
+key-shaped words redacted.
 `cururu setup limits` samples recent PRs and the token usage Cururu recorded on
 their checks, and suggests higher limits when they would help. A chunk whose
 response stops at the limit is requested once more with twice the limit (at
@@ -518,8 +555,12 @@ sources read disk or local Git without either.
 Scalars in the local file override the base. Review ignore patterns, policy
 focus, context paths, and automatic-context include/exclude patterns append
 unique local entries after base entries. Other arrays, including allowed
-severities and analyzer paths, replace the base array. The merged TOML is
-validated before Cururu applies it.
+severities, analyzer paths, `review.model_routing.allowed_models` and
+`[[review.model_routing.rules]]`, replace the base array when the local file
+sets them, and are inherited from the base when it does not. Each file is
+checked on its own first; fields one file may leave to the other, such as
+`review.model_routing.allowed_models`, are required only in the merged
+result. The merged TOML is validated before Cururu applies it.
 
 For private bases, the token supplied as `github_token` must be able to read
 the consuming repository and write its PR comments. When the base is in a
@@ -696,6 +737,19 @@ max_changed_lines = 150                    # optional; added plus removed lines
   `allowed_models`. A model outside the list fails the review before any model
   call. Only the model name changes: the provider, base URL and API key stay
   the configured ones.
+- **Shared base.** The list and the rules follow the shared configuration
+  rules: a repository can declare only `[[review.model_routing.rules]]` and
+  inherit `allowed_models` from its base. A list (or rules) set in
+  `.cururu.toml` replaces the base's whole list, it is not appended, so repeat
+  the base's models you still want. The configuration fails when no layer
+  declares `allowed_models`.
+- **Check before CI.** `cururu print-config` makes the same check as a
+  review (the default model and any `LLM_MODEL` override must be in
+  `allowed_models`; each rule's model is checked when the section is read),
+  fails with the review's error and says whether the list came from
+  `.cururu.toml` or the shared base. It also prints `allowed_models` and the
+  rules. `cururu status` runs the check too when `.cururu.toml` declares the
+  list; it does not load the shared base.
 - **Precedence.** An allowed explicit override wins. Otherwise rules are
   evaluated in the order declared and the first whose conditions all hold
   picks the model; with no match, the default model is used.

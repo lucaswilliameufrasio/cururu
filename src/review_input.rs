@@ -28,8 +28,9 @@ pub struct PreparedReview {
     pub truncated_paths: Vec<String>,
     pub review_instructions: &'static str,
     pub review_preferences: serde_json::Value,
-    /// Non-fatal notices about the prepared input, such as skipped files or
-    /// unavailable optional hosted context.
+    /// Non-fatal notices about the prepared input, such as skipped files,
+    /// conflict markers committed in added lines or unavailable optional
+    /// hosted context.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -193,8 +194,28 @@ pub fn assemble_review_with_unconfirmed(
         }
         results.push(item.review);
     }
+    // Preserve the model each chunk reported: one model is kept verbatim;
+    // distinct models become "mixed" with the per-chunk detail in the
+    // summary. "external-agent" is only the fallback when none informs one.
+    let mut models: Vec<String> = Vec::new();
+    let mut per_chunk: Vec<(usize, String)> = Vec::new();
+    for (chunk, review) in prepared.chunks.iter().zip(&results) {
+        let model = review.model.trim();
+        if model.is_empty() {
+            continue;
+        }
+        if !models.iter().any(|known| known == model) {
+            models.push(model.to_owned());
+        }
+        per_chunk.push((chunk.index, model.to_owned()));
+    }
+    let model = match models.as_slice() {
+        [] => "external-agent".to_owned(),
+        [only] => only.clone(),
+        _ => "mixed".to_owned(),
+    };
     let candidates = cururu_core::collect_review_candidates(
-        "external-agent".into(),
+        model.clone(),
         prepared.files.len(),
         results,
         prepared.analyzer_evidence.clone(),
@@ -203,7 +224,17 @@ pub fn assemble_review_with_unconfirmed(
             synthesize: prepared.policy.synthesis,
         },
     );
-    Ok(crate::agent::apply_policy(candidates, &prepared.policy))
+    let mut result = crate::agent::apply_policy(candidates, &prepared.policy);
+    result.model = model;
+    if models.len() > 1 {
+        let detail = per_chunk
+            .iter()
+            .map(|(index, model)| format!("chunk {index}: {model}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        result.summary = format!("{} Model per chunk: {detail}.", result.summary);
+    }
+    Ok(result)
 }
 
 /// Validate a model result against both the full diff and its specific chunk.
@@ -564,6 +595,26 @@ pub async fn prepare_codebase(
     Ok(prepared)
 }
 
+/// Paths whose patch adds a line holding a conflict marker.
+fn files_with_conflict_markers(files: &[ChangedFile]) -> Vec<String> {
+    let mut paths = Vec::new();
+    for file in files {
+        let has_marker = file.patch.lines().any(|line| {
+            let Some(content) = line.strip_prefix('+') else {
+                return false;
+            };
+            content.starts_with("<<<<<<<")
+                || content.starts_with(">>>>>>>")
+                || content.trim_end() == "======="
+        });
+        if has_marker && !paths.contains(&file.path) {
+            paths.push(file.path.clone());
+        }
+    }
+    paths
+}
+
+#[allow(clippy::too_many_lines)]
 pub fn prepare(
     config: &AppConfig,
     raw: &str,
@@ -579,6 +630,14 @@ pub fn prepare(
         headers == parsed.len() && (raw.is_empty() || headers > 0),
         "diff contains unsupported or malformed file headers"
     );
+    let conflict_markers = files_with_conflict_markers(&parsed);
+    let mut warnings: Vec<String> = Vec::new();
+    if !conflict_markers.is_empty() {
+        warnings.push(format!(
+            "possíveis marcadores de conflito de merge (<<<<<<<, =======, >>>>>>>) em linhas adicionadas de: {}; verifique se o conflito foi resolvido",
+            conflict_markers.join(", ")
+        ));
+    }
     let routing_input = crate::model_routing::RoutingInput::from_files(&parsed);
     // Explicit source files were already selected by the user: `files`
     // never drops a named path through review.ignore.
@@ -649,18 +708,25 @@ pub fn prepare(
         &preferences,
         config.review.policy.synthesis,
     ))?;
+    let mut snapshot_sha256 = hex::encode(Sha256::digest(snapshot));
+    if !warnings.is_empty() {
+        // A warning is part of the reviewed snapshot: validate/assemble must
+        // recompute the same notice from the same diff.
+        let bytes = serde_json::to_vec(&(&snapshot_sha256, &warnings))?;
+        snapshot_sha256 = hex::encode(Sha256::digest(bytes));
+    }
     Ok(PreparedReview {
         source,
         revision,
         diff_sha256: raw_hash,
-        snapshot_sha256: hex::encode(Sha256::digest(snapshot)),
+        snapshot_sha256,
         scope: scope_for(source),
         ignored_paths,
         unreviewable_paths,
         truncated_paths,
         review_instructions: instructions_for(source),
         review_preferences: preferences,
-        warnings: Vec::new(),
+        warnings,
         repository_context: None,
         prior_feedback: Vec::new(),
         analyzer_evidence: Vec::new(),
@@ -980,11 +1046,55 @@ fn context_revision(prepared: &PreparedReview, range: Option<&LocalRange>) -> St
 /// Tracked staged and unstaged changes against `HEAD`, or with `range` the
 /// committed changes from its merge base to its head (the working tree is
 /// then ignored).
+/// Files with unmerged index entries (a conflict not yet resolved).
+fn unmerged_paths(root: &Path) -> anyhow::Result<Vec<String>> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "core.fsmonitor=false",
+            "ls-files",
+            "-u",
+            "-z",
+        ])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .context("failed to inspect unmerged Git entries")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "failed to inspect unmerged Git entries; verify this repository has a valid index"
+    );
+    let mut paths = Vec::new();
+    for entry in output.stdout.split(|byte| *byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        let path = String::from_utf8_lossy(&entry[tab + 1..]).into_owned();
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
 pub fn prepare_local(
     config: &AppConfig,
     root: &Path,
     range: Option<&LocalRange>,
 ) -> anyhow::Result<PreparedReview> {
+    let unmerged = unmerged_paths(root)?;
+    anyhow::ensure!(
+        unmerged.is_empty(),
+        "há conflitos de merge não resolvidos no índice do Git em: {}; resolva o conflito e marque os arquivos com `git add` antes de revisar",
+        unmerged.join(", ")
+    );
     let revision = match range {
         Some(range) => range.head.clone(),
         None => git_head(root)?,
@@ -2226,5 +2336,222 @@ mod incremental_chunk_tests {
             chunks.is_empty() && cut.is_empty(),
             "a carry-over builds no chunks"
         );
+    }
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+
+    fn prepared_with_two_chunks() -> PreparedReview {
+        let config = AppConfig::from_local_env().unwrap();
+        let diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n\
+diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let mut prepared = prepare(&config, diff, "head".into(), "local").unwrap();
+        assert_eq!(prepared.chunks.len(), 1);
+        let mut second = prepared.chunks[0].clone();
+        second.index = 1;
+        second.files = vec!["b.rs".into()];
+        prepared.chunks[0].files = vec!["a.rs".into()];
+        prepared.chunks.push(second);
+        prepared
+    }
+
+    fn review(model: &str, path: &str) -> cururu_core::ReviewResult {
+        cururu_core::ReviewResult {
+            model: model.into(),
+            files_reviewed: 1,
+            summary: "ok".into(),
+            findings: vec![cururu_core::ReviewFinding {
+                severity: "high".into(),
+                path: path.into(),
+                line: Some(1),
+                title: "issue".into(),
+                message: "evidence".into(),
+                suggestion: "guidance".into(),
+                confidence: 0.99,
+                suggested_change: None,
+                source: None,
+                rule: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn one_chunk_keeps_the_reported_model() {
+        let prepared = prepared_with_two_chunks();
+        let result = assemble_review(
+            &prepared,
+            &prepared.snapshot_sha256,
+            vec![
+                ChunkReview {
+                    chunk_index: 0,
+                    review: review("opencode-go/deepseek-v4.1-flash", "a.rs"),
+                },
+                ChunkReview {
+                    chunk_index: 1,
+                    review: review("opencode-go/deepseek-v4.1-flash", "b.rs"),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(result.model, "opencode-go/deepseek-v4.1-flash");
+        assert!(!result.summary.contains("Model per chunk"));
+    }
+
+    #[test]
+    fn distinct_chunk_models_report_mixed_with_per_chunk_detail() {
+        let prepared = prepared_with_two_chunks();
+        let result = assemble_review(
+            &prepared,
+            &prepared.snapshot_sha256,
+            vec![
+                ChunkReview {
+                    chunk_index: 0,
+                    review: review("provider/one", "a.rs"),
+                },
+                ChunkReview {
+                    chunk_index: 1,
+                    review: review("provider/two", "b.rs"),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(result.model, "mixed");
+        assert!(
+            result
+                .summary
+                .contains("chunk 0: provider/one; chunk 1: provider/two"),
+            "{}",
+            result.summary
+        );
+        assert_eq!(result.findings.len(), 2);
+    }
+
+    #[test]
+    fn a_missing_model_falls_back_to_external_agent() {
+        let prepared = prepared_with_two_chunks();
+        let result = assemble_review(
+            &prepared,
+            &prepared.snapshot_sha256,
+            vec![
+                ChunkReview {
+                    chunk_index: 0,
+                    review: review("  ", "a.rs"),
+                },
+                ChunkReview {
+                    chunk_index: 1,
+                    review: review("", "b.rs"),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(result.model, "external-agent");
+    }
+}
+
+#[cfg(test)]
+mod conflict_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap()
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let output = git(dir, args);
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_repo(dir: &Path) {
+        git_ok(dir, &["init", "-q"]);
+        git_ok(dir, &["config", "user.email", "test@example.invalid"]);
+        git_ok(dir, &["config", "user.name", "Cururu Test"]);
+    }
+
+    #[test]
+    fn unmerged_index_fails_with_the_conflicting_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        std::fs::write(dir.path().join("a.txt"), "base\n").unwrap();
+        git_ok(dir.path(), &["add", "a.txt"]);
+        git_ok(dir.path(), &["commit", "-qm", "base"]);
+        std::fs::write(dir.path().join("a.txt"), "stashed\n").unwrap();
+        git_ok(dir.path(), &["stash", "push", "-qm", "wip"]);
+        std::fs::write(dir.path().join("a.txt"), "committed\n").unwrap();
+        git_ok(dir.path(), &["commit", "-qam", "committed"]);
+        let pop = git(dir.path(), &["stash", "pop"]);
+        assert!(!pop.status.success(), "stash pop should conflict");
+        std::fs::write(
+            dir.path().join("a.txt"),
+            "<<<<<<< Updated upstream\ncommitted\n=======\nstashed\n>>>>>>> Stashed changes\n",
+        )
+        .unwrap();
+        let config = AppConfig::from_local_env().unwrap();
+        let error = prepare_local(&config, dir.path(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("conflitos de merge"), "{error}");
+        assert!(error.contains("a.txt"), "{error}");
+        assert!(error.contains("git add"), "{error}");
+    }
+
+    #[test]
+    fn committed_conflict_markers_warn_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        std::fs::write(dir.path().join("a.txt"), "base\n").unwrap();
+        git_ok(dir.path(), &["add", "a.txt"]);
+        git_ok(dir.path(), &["commit", "-qm", "base"]);
+        std::fs::write(
+            dir.path().join("a.txt"),
+            "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\n",
+        )
+        .unwrap();
+        git_ok(dir.path(), &["commit", "-qam", "markers"]);
+        let config = AppConfig::from_local_env().unwrap();
+        let range = resolve_local_range(dir.path(), "HEAD^", Some("HEAD")).unwrap();
+        let prepared = prepare_local(&config, dir.path(), Some(&range)).unwrap();
+        assert_eq!(prepared.files.len(), 1);
+        assert!(
+            prepared
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("a.txt")
+                    && warning.contains("marcadores de conflito")),
+            "{:?}",
+            prepared.warnings
+        );
+        // The snapshot binds the warning: reassembling from a fresh prepare
+        // keeps the same hash.
+        let fresh = prepare_local(&config, dir.path(), Some(&range)).unwrap();
+        assert_eq!(fresh.snapshot_sha256, prepared.snapshot_sha256);
+        let review = cururu_core::ReviewResult {
+            model: "fixture".into(),
+            files_reviewed: 1,
+            summary: "ok".into(),
+            findings: vec![],
+        };
+        assemble_review(
+            &prepared,
+            &prepared.snapshot_sha256,
+            vec![ChunkReview {
+                chunk_index: 0,
+                review,
+            }],
+        )
+        .unwrap();
     }
 }

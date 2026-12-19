@@ -497,8 +497,20 @@ impl AppConfig {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     pub fn merge_toml_str(&mut self, raw: &str) -> anyhow::Result<()> {
+        self.merge_toml(raw, false)
+    }
+
+    /// Validate one layer of a composed configuration (a repository file that
+    /// extends a shared base, or the base itself): fields that may come from
+    /// the other layer, such as `review.model_routing.allowed_models`, are
+    /// checked only once the layers are composed with [`Self::merge_toml_str`].
+    pub fn merge_toml_layer(&mut self, raw: &str) -> anyhow::Result<()> {
+        self.merge_toml(raw, true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn merge_toml(&mut self, raw: &str, layer: bool) -> anyhow::Result<()> {
         // Environment variables take precedence over the file.
         #[cfg(test)]
         let _env = test_env::read();
@@ -549,7 +561,9 @@ impl AppConfig {
         }
 
         if let Some(tr) = parsed.review {
-            if let Some(routing) = tr.model_routing {
+            if let Some(routing) = tr.model_routing
+                && !(layer && routing.allowed_models.is_none())
+            {
                 self.review.model_routing = Some(
                     crate::model_routing::ModelRouting::from_toml(routing)
                         .context("invalid [review.model_routing]")?,
