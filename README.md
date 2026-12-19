@@ -492,8 +492,12 @@ the commit a branch or tag resolved to.
 Scalars in the local file override the base. Review ignore patterns, policy
 focus, context paths, and automatic-context include/exclude patterns append
 unique local entries after base entries. Other arrays, including allowed
-severities and analyzer paths, replace the base array. The merged TOML is
-validated before Cururu applies it.
+severities, analyzer paths, `review.model_routing.allowed_models` and
+`[[review.model_routing.rules]]`, replace the base array when the local file
+sets them, and are inherited from the base when it does not. Each file is
+checked on its own first; fields one file may leave to the other, such as
+`review.model_routing.allowed_models`, are required only in the merged
+result. The merged TOML is validated before Cururu applies it.
 
 For private bases, the token supplied as `github_token` must be able to read
 the consuming repository and write its PR comments. When the base is in a
@@ -670,6 +674,19 @@ max_changed_lines = 150                    # optional; added plus removed lines
   `allowed_models`. A model outside the list fails the review before any model
   call. Only the model name changes: the provider, base URL and API key stay
   the configured ones.
+- **Shared base.** The list and the rules follow the shared configuration
+  rules: a repository can declare only `[[review.model_routing.rules]]` and
+  inherit `allowed_models` from its base. A list (or rules) set in
+  `.cururu.toml` replaces the base's whole list, it is not appended, so repeat
+  the base's models you still want. The configuration fails when no layer
+  declares `allowed_models`.
+- **Check before CI.** `cururu print-config` makes the same check as a
+  review (the default model and any `LLM_MODEL` override must be in
+  `allowed_models`; each rule's model is checked when the section is read),
+  fails with the review's error and says whether the list came from
+  `.cururu.toml` or the shared base. It also prints `allowed_models` and the
+  rules. `cururu status` runs the check too when `.cururu.toml` declares the
+  list; it does not load the shared base.
 - **Precedence.** An allowed explicit override wins. Otherwise rules are
   evaluated in the order declared and the first whose conditions all hold
   picks the model; with no match, the default model is used.
