@@ -592,6 +592,22 @@ and `cururu print-config` prints the commit a branch or tag resolved to. Only
 `source: pr` requires a GitHub token or network; local, codebase and files
 sources read disk or local Git without either.
 
+To test a shared base before merging it, without a token or network, point
+Cururu at a local base TOML file with the global `--base-file` flag (or
+`CURURU_SHARED_CONFIG_FILE`):
+
+```bash
+cururu print-config --base-file ../reusable-actions/configs/cururu/base.toml
+cururu --base-file ../reusable-actions/configs/cururu/base.toml prepare-review --local
+cururu --base-file ../reusable-actions/configs/cururu/base.toml review-local \
+  --runner opencode --model opencode-go/deepseek-v4.1-flash
+```
+
+The base file is validated as one layer and composed with `.cururu.toml` (or
+used alone when there is no `.cururu.toml`), with the same `allowed_models`
+and model-routing checks as a review. `status` also validates the composed
+configuration when the base file is supplied.
+
 Scalars in the local file override the base. Review ignore patterns, policy
 focus, context paths, and automatic-context include/exclude patterns append
 unique local entries after base entries. Other arrays, including allowed

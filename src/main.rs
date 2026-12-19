@@ -53,6 +53,33 @@ use tracing_subscriber::{EnvFilter, fmt};
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// Use this local TOML file as the shared `[config]` base for configuration
+    /// checks and local reviews, without a token or network.
+    #[arg(long, global = true, value_name = "FILE")]
+    base_file: Option<std::path::PathBuf>,
+}
+
+static BASE_FILE_OVERRIDE: std::sync::OnceLock<Option<std::path::PathBuf>> =
+    std::sync::OnceLock::new();
+
+fn init_shared_config_file(path: Option<std::path::PathBuf>) {
+    let path = path.or_else(|| {
+        std::env::var_os("CURURU_SHARED_CONFIG_FILE")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+    });
+    let _ = BASE_FILE_OVERRIDE.set(path);
+}
+
+/// Local shared base TOML supplied with `--base-file` or
+/// `CURURU_SHARED_CONFIG_FILE`, for offline configuration tests.
+pub(crate) fn shared_config_file_override() -> Option<std::path::PathBuf> {
+    if let Some(value) = BASE_FILE_OVERRIDE.get() {
+        return value.clone();
+    }
+    std::env::var_os("CURURU_SHARED_CONFIG_FILE")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 #[derive(serde::Serialize)]
@@ -435,6 +462,7 @@ enum SetupTarget {
 #[allow(clippy::too_many_lines)]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    init_shared_config_file(cli.base_file.clone());
     if std::env::var("CURURU_SHOW_PROVIDER_ERRORS").is_ok_and(|value| value == "1") {
         let in_ci = ["CI", "GITHUB_ACTIONS"]
             .iter()
@@ -838,18 +866,40 @@ async fn main() -> anyhow::Result<()> {
     if matches!(cli.command, Command::PrintConfig) {
         let mut config =
             AppConfig::from_local_env().context("failed to load local configuration defaults")?;
-        match std::fs::read_to_string(".cururu.toml") {
-            Ok(local_raw) => match merge_local_config(&mut config, &local_raw).await? {
-                Some(config::SharedConfigSnapshot { source, commit, .. }) => println!(
-                    "Merged shared configuration from {}:{} at {} (commit {commit}).",
-                    source.repository, source.path, source.reference
-                ),
-                None => println!("Loaded local configuration from .cururu.toml."),
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                println!("No .cururu.toml found in the current directory.");
-            }
+        let local = match std::fs::read_to_string(".cururu.toml") {
+            Ok(raw) => Some(raw),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error).context("failed to read .cururu.toml"),
+        };
+        if let Some(base_file) = shared_config_file_override() {
+            if let Some(local_raw) = &local {
+                compose_shared_base_file(&mut config, local_raw, &base_file)?;
+                println!(
+                    "Composed local configuration from .cururu.toml with local shared base file {}.",
+                    base_file.display()
+                );
+            } else {
+                let base_raw = read_shared_base_file(&base_file)?;
+                config
+                    .clone()
+                    .merge_toml_layer(&base_raw)
+                    .with_context(|| format!("invalid shared base file {}", base_file.display()))?;
+                config
+                    .merge_toml_str(&base_raw)
+                    .with_context(|| format!("invalid shared base file {}", base_file.display()))?;
+                println!("Loaded local shared base file {}.", base_file.display());
+            }
+        } else {
+            match local {
+                Some(local_raw) => match merge_local_config(&mut config, &local_raw).await? {
+                    Some(config::SharedConfigSnapshot { source, commit, .. }) => println!(
+                        "Merged shared configuration from {}:{} at {} (commit {commit}).",
+                        source.repository, source.path, source.reference
+                    ),
+                    None => println!("Loaded local configuration from .cururu.toml."),
+                },
+                None => println!("No .cururu.toml found in the current directory."),
+            }
         }
         // The same check a review makes before any model call.
         model_routing::check_configuration(&config)?;
@@ -1485,6 +1535,26 @@ async fn apply_local_config(
     source: &str,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<()> {
+    apply_local_config_with_base_file(
+        config,
+        raw,
+        source,
+        warnings,
+        shared_config_file_override().as_deref(),
+    )
+    .await
+}
+
+async fn apply_local_config_with_base_file(
+    config: &mut AppConfig,
+    raw: &str,
+    source: &str,
+    warnings: &mut Vec<String>,
+    base_file: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    if let Some(base_file) = base_file {
+        return compose_shared_base_file(config, raw, base_file);
+    }
     let Some(shared) = AppConfig::shared_base_from_toml(raw)? else {
         config
             .merge_toml_str(raw)
@@ -1535,6 +1605,33 @@ fn merge_local_layer_without_shared(
         );
     }
     Ok(())
+}
+
+pub(crate) fn read_shared_base_file(path: &std::path::Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read local shared base file {}", path.display()))
+}
+
+/// Compose local `.cururu.toml` over an explicit local shared base file,
+/// without a token or network. Used by configuration checks and local reviews
+/// to test a reusable base before merging it.
+pub(crate) fn compose_shared_base_file(
+    config: &mut AppConfig,
+    local_raw: &str,
+    base_file: &std::path::Path,
+) -> anyhow::Result<()> {
+    let base_raw = read_shared_base_file(base_file)?;
+    anyhow::ensure!(
+        AppConfig::shared_base_from_toml(&base_raw)?.is_none(),
+        "local shared base file {} cannot extend another base (recursive references are disabled)",
+        base_file.display()
+    );
+    config
+        .clone()
+        .merge_toml_layer(&base_raw)
+        .with_context(|| format!("invalid shared base file {}", base_file.display()))?;
+    let label = format!("the local shared base file {}", base_file.display());
+    merge_composed_config(config, &base_raw, local_raw, &label)
 }
 
 /// Merge a local `.cururu.toml` into `config`. A shared base is read with
@@ -2009,7 +2106,7 @@ all_paths = ["docs/**"]
             "the shared base",
         )
         .unwrap();
-        let routing = config.review.model_routing.unwrap();
+        let routing = config.review.model_routing.as_ref().unwrap();
         assert_eq!(
             routing.allowed_models,
             ["deepseek/deepseek-v4.1-flash-1214", "openai/gpt-6.1-terra"]
@@ -2064,6 +2161,41 @@ all_paths = ["docs/**"]
                 "x/local-only"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn local_base_file_composes_rules_only_local_without_a_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.toml");
+        std::fs::write(
+            &base,
+            "version = 1\n[provider]\nmodel = \"x/allowed\"\n[review.model_routing]\nallowed_models = [\"x/allowed\", \"x/cheap\"]\n",
+        )
+        .unwrap();
+        let local = "version = 1\n[config]\nbase = \"org/shared\"\nbase_ref = \"main\"\nbase_path = \"base.toml\"\n[[review.model_routing.rules]]\nid = \"docs\"\nmodel = \"x/cheap\"\nall_paths = [\"docs/**\"]\n";
+        let mut config = super::AppConfig::from_local_env_without_origin().unwrap();
+        let mut warnings = Vec::new();
+        super::apply_local_config_with_base_file(
+            &mut config,
+            local,
+            "local",
+            &mut warnings,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let routing = config.review.model_routing.as_ref().unwrap();
+        assert_eq!(routing.allowed_models, ["x/allowed", "x/cheap"]);
+        assert_eq!(routing.rules[0].id, "docs");
+        assert!(
+            routing
+                .allowed_models_source
+                .as_deref()
+                .unwrap_or_default()
+                .contains("local shared base file")
+        );
+        crate::model_routing::check_configuration(&config).unwrap();
     }
 
     #[test]

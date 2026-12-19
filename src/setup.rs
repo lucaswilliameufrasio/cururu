@@ -444,19 +444,26 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).context("failed to read .cururu.toml"),
     };
-    let shared = match &raw {
-        Some(raw) => {
-            let shared = AppConfig::shared_base_from_toml(raw)?;
+    let base_file = crate::shared_config_file_override();
+    let shared = if let Some(raw) = &raw {
+        let shared = AppConfig::shared_base_from_toml(raw)?;
+        if let Some(base_file) = &base_file {
+            crate::compose_shared_base_file(&mut config, raw, base_file)?;
+        } else if shared.is_some() {
             // The shared base is not loaded here: check this file as one
             // layer, which may leave fields such as allowed_models to the base.
-            if shared.is_some() {
-                config.merge_toml_layer(raw)?;
-            } else {
-                config.merge_toml_str(raw)?;
-            }
-            shared
+            config.merge_toml_layer(raw)?;
+        } else {
+            config.merge_toml_str(raw)?;
         }
-        None => None,
+        shared
+    } else {
+        if let Some(base_file) = &base_file {
+            let base_raw = crate::read_shared_base_file(base_file)?;
+            config.merge_toml_layer(&base_raw)?;
+            config.merge_toml_str(&base_raw)?;
+        }
+        None
     };
     let repository = if config.source_control.repository.is_empty() {
         let cwd = std::env::current_dir().context("failed to determine current directory")?;
@@ -469,6 +476,13 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
         (None, _) => println!(
             "  Configuration: no {} (defaults; run `cururu init`)",
             path.display()
+        ),
+        (Some(_), Some(shared)) if base_file.is_some() => println!(
+            "  Configuration: {} composed with local shared base file {}",
+            path.display(),
+            base_file
+                .as_ref()
+                .map_or_else(String::new, |path| path.display().to_string())
         ),
         (Some(_), Some(shared)) => println!(
             "  Configuration: {} extending {}:{} at {} (shared values not loaded here; use `cururu print-config`)",
@@ -484,6 +498,7 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
     );
     if shared.is_none()
         && let Some(routing) = &mut config.review.model_routing
+        && routing.allowed_models_source.is_none()
     {
         routing.allowed_models_source = Some("the repository file .cururu.toml".into());
     }
