@@ -1502,10 +1502,7 @@ async fn apply_local_config(
             "configuração base compartilhada {}:{} não foi carregada para a fonte {source}: apenas a fonte pr usa token ou rede; usando apenas o .cururu.toml local",
             shared.repository, shared.path
         ));
-        config
-            .merge_toml_str(raw)
-            .context("invalid local .cururu.toml")?;
-        return Ok(());
+        return merge_local_layer_without_shared(config, raw, warnings);
     };
     let mut trial = config.clone();
     match merge_review_config(&mut trial, raw, Some(&token)).await {
@@ -1517,10 +1514,28 @@ async fn apply_local_config(
                 "não foi possível carregar a configuração base compartilhada {}:{} para a fonte {source}: {error:#}; a revisão segue sem ela, usando apenas o .cururu.toml local",
                 shared.repository, shared.path
             ));
-            config
-                .merge_toml_str(raw)
-                .context("invalid local .cururu.toml")?;
+            merge_local_layer_without_shared(config, raw, warnings)?;
         }
+    }
+    Ok(())
+}
+
+/// Merge `.cururu.toml` alone when its shared base is not loaded. Validate it
+/// as one layer: fields that depend on the base (such as `allowed_models`)
+/// are skipped instead of making the offline review fail hard.
+fn merge_local_layer_without_shared(
+    config: &mut AppConfig,
+    raw: &str,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    config
+        .merge_toml_layer(raw)
+        .context("invalid local .cururu.toml")?;
+    if raw.contains("review.model_routing") && !crate::model_routing::declares_allowed_models(raw) {
+        warnings.push(
+            "as regras de [review.model_routing] do .cururu.toml local dependem de allowed_models da base compartilhada e foram descartadas nesta revisão"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -2051,6 +2066,38 @@ all_paths = ["docs/**"]
                 "deepseek/deepseek-v4.1-flash-1214",
                 "x/local-only"
             ]
+        );
+    }
+
+    #[test]
+    fn local_config_fallback_accepts_rules_only_without_the_shared_base() {
+        let raw = "version = 1\n[config]\nbase = \"org/shared\"\nbase_ref = \"main\"\nbase_path = \"base.toml\"\n[review]\ntone = \"direct\"\n[[review.model_routing.rules]]\nid = \"docs\"\nmodel = \"x/cheap\"\nall_paths = [\"docs/**\"]\n";
+        let mut config = config_without_model_override();
+        let mut warnings = Vec::new();
+        super::merge_local_layer_without_shared(&mut config, raw, &mut warnings).unwrap();
+        assert!(config.review.model_routing.is_none());
+        assert_eq!(config.review.tone, "direct");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("regras de [review.model_routing]")),
+            "{warnings:?}"
+        );
+        // A list declared locally still applies as one layer.
+        let raw_with_list =
+            format!("{raw}\n[review.model_routing]\nallowed_models = [\"x/cheap\"]\n");
+        let mut config = config_without_model_override();
+        let mut warnings = Vec::new();
+        super::merge_local_layer_without_shared(&mut config, &raw_with_list, &mut warnings)
+            .unwrap();
+        assert_eq!(
+            config.review.model_routing.unwrap().allowed_models,
+            ["x/cheap"]
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.contains("descartadas"))
         );
     }
 
