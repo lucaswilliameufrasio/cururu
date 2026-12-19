@@ -36,7 +36,7 @@ inputs:
     description: "Optional token with read access to a shared config repository in another GitHub App installation"
     required: false
   llm_api_key:
-    description: "LLM provider API key (required in prepare mode, unused in publish mode)"
+    description: "LLM provider API key (required in prepare mode, unused in publish mode; for bedrock, a Bedrock API key or empty to use AWS credentials from the job environment)"
     required: false
   llm_base_url:
     description: "LLM API base URL (overrides provider default)"
@@ -45,7 +45,7 @@ inputs:
     description: "Model name (overrides [provider].model; with [review.model_routing] it must be in allowed_models and wins over the rules)"
     required: false
   cururu_provider:
-    description: "Provider name (openai, openrouter, groq)"
+    description: "Provider name (openrouter, openai, groq, deepseek, zai, anthropic or bedrock)"
     required: false
   pr_number:
     description: "Pull request number"

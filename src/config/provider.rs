@@ -6,10 +6,12 @@ pub enum LlmProvider {
     DeepSeek,
     Zai,
     Anthropic,
+    Bedrock,
 }
 
 impl LlmProvider {
-    pub const fn default_base_url(&self) -> &str {
+    /// Bedrock's endpoint depends on `AWS_REGION`, so this is not `const`.
+    pub fn default_base_url(self) -> String {
         match self {
             Self::OpenAI => "https://api.openai.com/v1",
             Self::OpenRouter => "https://openrouter.ai/api/v1",
@@ -17,7 +19,9 @@ impl LlmProvider {
             Self::DeepSeek => "https://api.deepseek.com",
             Self::Zai => "https://api.z.ai/api/paas/v4",
             Self::Anthropic => "https://api.anthropic.com/v1",
+            Self::Bedrock => return crate::bedrock::default_base_url(),
         }
+        .to_owned()
     }
 
     pub const fn default_model(&self) -> &str {
@@ -28,7 +32,14 @@ impl LlmProvider {
             Self::DeepSeek => "deepseek-flash",
             Self::Zai => "glm-5.3",
             Self::Anthropic => "claude-sonnet-4-6",
+            Self::Bedrock => "global.anthropic.claude-sonnet-4-6",
         }
+    }
+
+    /// Whether the provider uses its own wire format instead of the
+    /// OpenAI-compatible chat completions API.
+    pub const fn has_native_transport(self) -> bool {
+        matches!(self, Self::Anthropic | Self::Bedrock)
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -39,6 +50,7 @@ impl LlmProvider {
             "deepseek" => Some(Self::DeepSeek),
             "zai" | "z.ai" => Some(Self::Zai),
             "anthropic" => Some(Self::Anthropic),
+            "bedrock" | "amazon-bedrock" | "aws-bedrock" => Some(Self::Bedrock),
             _ => None,
         }
     }

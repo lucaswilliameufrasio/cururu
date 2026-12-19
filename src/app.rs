@@ -287,10 +287,9 @@ async fn app_config_for_event(
 }
 
 fn require_llm_api_key(config: &AppConfig) -> anyhow::Result<()> {
-    if config.llm.api_key.is_empty() {
-        bail!("LLM_API_KEY is required by the Cururu GitHub App worker");
-    }
-    Ok(())
+    config
+        .require_llm_api_key()
+        .context("LLM credentials are required by the Cururu GitHub App worker")
 }
 
 async fn merge_shared_repository_config(
