@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Bug Fixes
+
+- Creating comments and published check runs is attempted once instead of
+  retrying blindly, because a lost response can mean the comment/check was
+  already created (duplicates). Create failures now read a bounded, sanitized
+  error detail instead of embedding an unbounded response body.
+
 ## [6.7.0] - 2026-12-19
 
 ### Upgrade notes
