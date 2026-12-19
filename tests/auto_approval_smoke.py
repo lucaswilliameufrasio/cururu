@@ -71,7 +71,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(200, [])
         elif "/check-runs?" in self.path:
             # Earlier paid reviews, recorded as usage markers on their checks.
-            runs = [{"id": 100 + index, "output": {"summary": "<!-- cururu:usage:v1 " + json.dumps(
+            runs = [{"id": 100 + index, "app": {"slug": "cururu"}, "output": {"summary": "<!-- cururu:usage:v1 " + json.dumps(
                 {"run": f"r{index}", "head": head, "known": False, "prompt": 0, "completion": 0, "total": 0,
                  "cached": 0, "reasoning": 0}) + " -->"}} for index in range(state["paid_runs"])]
             self.reply(200, {"check_runs": runs})
