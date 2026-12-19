@@ -94,6 +94,8 @@ pub async fn build_report(
     revision: &str,
     paths: &[String],
 ) -> anyhow::Result<CodebaseCandidate> {
+    // Reject a disallowed model before reading thousands of blobs.
+    crate::model_routing::check_configuration(config)?;
     let prepared =
         crate::review_input::prepare_codebase(config, scm, revision.to_owned(), paths).await?;
     tracing::info!(

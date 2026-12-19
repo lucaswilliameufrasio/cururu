@@ -648,6 +648,7 @@ async fn main() -> anyhow::Result<()> {
                 review_input::attach_local_analysis(&mut prepared, sarif, manifest)?;
             }
             config.require_llm_api_key()?;
+            crate::model_routing::check_configuration(&config)?;
             if let Some(expected) = expected_snapshot {
                 anyhow::ensure!(
                     expected == &prepared.snapshot_sha256,
@@ -1164,11 +1165,26 @@ pub(crate) struct ApiReviewRun {
 
 /// Review every chunk of `prepared` with the configured provider, retrying
 /// inconsistent or cut-off chunks; the caller assembles and revalidates.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn review_with_api(
     config: &AppConfig,
     prepared: &review_input::PreparedReview,
 ) -> anyhow::Result<ApiReviewRun> {
     review_input::ensure_reviewable(prepared)?;
+    // Reject a configured model outside `allowed_models` before any model
+    // call. Advisory api-review also applies routing rules; codebase reviews
+    // only enforce the list (their selection is already filtered).
+    let routed_config;
+    let config = if prepared.source == "codebase" {
+        crate::model_routing::check_configuration(config)?;
+        config
+    } else {
+        let model_choice = crate::model_routing::resolve_advisory(config, &prepared.routing_input)?;
+        routed_config = model_choice
+            .as_ref()
+            .and_then(|choice| crate::model_routing::apply(config, choice));
+        routed_config.as_ref().unwrap_or(config)
+    };
     let evidence = serde_json::json!({"repository_context":prepared.repository_context, "prior_feedback":prepared.prior_feedback, "analyzer_evidence":prepared.analyzer_evidence, "suggested_changes":prepared.policy.suggested_changes});
     let evidence_text = serde_json::to_string(&evidence)?;
     anyhow::ensure!(

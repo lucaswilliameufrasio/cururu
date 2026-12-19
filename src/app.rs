@@ -745,19 +745,34 @@ async fn show_truncation_diagnostic(
     };
     let diagnostic = crate::diagnostics::incomplete_review(config, &failure.finish_reason);
     let mut body = diagnostic.body;
-    if config.review.recommendations
-        && let Ok((recommendation, usage)) =
-            agent::recommend_after_truncation(&config.llm, &failure.finish_reason).await
-    {
-        use std::fmt::Write as _;
-        body.push_str("\n\n### Configuration recommendation\n\n");
-        body.push_str(&recommendation);
-        body.push_str("\n\n**Additional recommendation cost:** ");
-        match usage.and_then(|u| u.cost) {
-            Some(cost) => {
-                let _ = write!(body, "provider-reported `${cost:.6}`.");
+    if config.review.recommendations {
+        match crate::model_routing::check_configuration(config) {
+            Ok(()) => {
+                if let Ok((recommendation, usage)) =
+                    agent::recommend_after_truncation(&config.llm, &failure.finish_reason).await
+                {
+                    use std::fmt::Write as _;
+                    body.push_str("\n\n### Configuration recommendation\n\n");
+                    body.push_str(&recommendation);
+                    body.push_str("\n\n**Additional recommendation cost:** ");
+                    match usage.and_then(|u| u.cost) {
+                        Some(cost) => {
+                            let _ = write!(body, "provider-reported `${cost:.6}`.");
+                        }
+                        None => {
+                            body.push_str(
+                                "unavailable from the LLM provider; no estimate is shown.",
+                            );
+                        }
+                    }
+                }
             }
-            None => body.push_str("unavailable from the LLM provider; no estimate is shown."),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "skipping truncation recommendation: configured model is not allowed by review.model_routing"
+                );
+            }
         }
     }
     let Ok(head_sha) = source_control.fetch_head_sha().await else {
@@ -923,6 +938,9 @@ async fn answer_mention(
     config: &AppConfig,
     request: MentionRequest<'_>,
 ) -> anyhow::Result<()> {
+    // A mention answer calls the configured model: enforce allowed_models
+    // before fetching context or calling the provider.
+    crate::model_routing::check_configuration(config)?;
     if !state
         .store
         .allow_mention(
@@ -960,6 +978,8 @@ async fn answer_mention(
         &context,
     )
     .await?;
+    // Model text is untrusted: never let it open a hidden Cururu marker.
+    let answer = crate::output::neutralize_markers(&answer);
     if answer.is_empty() {
         return Ok(());
     }

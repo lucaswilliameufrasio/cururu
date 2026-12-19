@@ -745,6 +745,12 @@ max_changed_lines = 150                    # optional; added plus removed lines
   `.cururu.toml` replaces the base's whole list, it is not appended, so repeat
   the base's models you still want. The configuration fails when no layer
   declares `allowed_models`.
+- **Every model call.** The same check runs before `api-review`, codebase
+  reviews (Action and App), mention replies and truncation recommendations; no
+  provider call is made with a model outside `allowed_models` for the loaded
+  configuration. `api-review` is advisory and also applies the allowed routing
+  rules for its input; codebase reviews enforce the list without rule rewrites
+  because their selection is already filtered.
 - **Check before CI.** `cururu print-config` makes the same check as a
   review (the default model and any `LLM_MODEL` override must be in
   `allowed_models`; each rule's model is checked when the section is read),
@@ -772,6 +778,16 @@ max_changed_lines = 150                    # optional; added plus removed lines
   the effective model differs from the one recorded by the last review, that
   review is not reused: no incremental selection, no carry-over, and the same
   head is reviewed again, completely, within the existing limits.
+
+### Hidden markers and comment ownership
+
+Cururu neutralizes `<!--` in model-written text before publishing findings,
+reports, summaries and mention replies, so repository text cannot forge its
+hidden state markers. State markers are accepted only as a single line of their
+own, summary comments must start with the Cururu summary marker, and comments
+count as Cururu's only when authored by the configured bot login (the GitHub App
+slug when `GITHUB_APP_SLUG` is set, `github-actions[bot]` in Actions, or
+`cururu[bot]`; override with `CURURU_BOT_LOGIN`).
 
 ### Prior review feedback
 
@@ -978,6 +994,7 @@ through repository configuration.
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `GITHUB_TOKEN` | yes | — | GitHub API token (automatic in Actions) |
+| `CURURU_BOT_LOGIN` | no | App slug / `github-actions[bot]` / `cururu[bot]` | Bot login accepted as Cururu's own when GitHub cannot resolve `/user` |
 | `LLM_API_KEY` | yes | — | LLM provider API key |
 | `LLM_BASE_URL` | no | provider default | Override API base URL |
 | `LLM_MODEL` | no | provider default | Override model name (with `[review.model_routing]`, it must be in `allowed_models` and wins over the rules) |
