@@ -169,18 +169,7 @@ fn provider_text_suffix(body: &[u8]) -> String {
     else {
         return String::new();
     };
-    let text = text
-        .split_whitespace()
-        .map(|word| {
-            let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
-            if looks_like_credential(&bare.to_ascii_lowercase().replace('-', "_")) {
-                "[redacted]"
-            } else {
-                word
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let text = redact_words(text);
     let mut text: String = text
         .chars()
         .filter(|c| !c.is_control())
@@ -194,6 +183,28 @@ fn provider_text_suffix(body: &[u8]) -> String {
         text.push('…');
     }
     format!(" Provider message: \"{text}\"")
+}
+
+/// `text` with whitespace collapsed and key-shaped words replaced by
+/// `[redacted]`: the sanitization applied to any provider text Cururu repeats.
+#[must_use]
+pub fn redact_words(text: &str) -> String {
+    text.split_whitespace()
+        .map(|word| {
+            let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
+            if looks_like_credential(&bare.to_ascii_lowercase().replace('-', "_")) {
+                "[redacted]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a local run opted in to repeating provider text.
+pub(crate) fn provider_text_shown() -> bool {
+    SHOW_PROVIDER_TEXT.load(Ordering::Relaxed)
 }
 
 /// A word (lowercase, `-` read as `_`) shaped like a key: a known key prefix,

@@ -15,6 +15,13 @@ All notable changes to this project will be documented in this file.
   review does, instead of the error showing up only in CI. The error says
   whether the list came from `.cururu.toml` or the shared base, and
   `print-config` prints `allowed_models` and the rules.
+- A model response that cannot be parsed is no longer just `failed to parse LLM
+  response`. The error and the retry log name the failure kind (empty, truncated
+  JSON, invalid JSON, missing field, null field, wrong type), the JSON field,
+  the response size, finish reason, output tokens and effective model without
+  repeating the response text. With `CURURU_SHOW_PROVIDER_ERRORS=1` on local
+  `dry-run`/`api-review`, a bounded start-and-end excerpt (keys redacted) is
+  added.
 
 ## [6.6.0] - 2026-12-04
 
