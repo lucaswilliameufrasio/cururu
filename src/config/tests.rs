@@ -177,6 +177,8 @@ fn evaluator_debug_output_redacts_the_api_key() {
 
 #[test]
 fn evaluator_repository_permission_requires_an_exact_local_allowlist_match() {
+    // Serialize with tests that change the environment host.
+    let _env = super::test_env::read();
     let github_repository = crate::repository::RepositoryIdentity::parse("owner/repo").unwrap();
     let other_repository = crate::repository::RepositoryIdentity::parse("owner/other").unwrap();
     let enterprise_repository =
