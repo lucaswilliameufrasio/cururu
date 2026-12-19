@@ -61,7 +61,12 @@ from the merge base. Use `--pr` for hosted PR threads and replies.
 
 `cururu prepare-review --local` emits a bounded JSON snapshot of tracked staged
 and unstaged changes relative to HEAD. It excludes untracked files and lists
-paths ignored by Cururu. `cururu prepare-review --pr` uses the configured GitHub
+paths ignored by Cururu. If the Git index has unmerged entries (`git ls-files
+-u`), preparation fails with a Portuguese error listing the files and asking
+to resolve the conflict and stage the result; a conflicting tree is never sent
+to a reviewer. Conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) in added diff
+lines without unmerged entries do not block: they are reported in the
+snapshot's `warnings` field. `cururu prepare-review --pr` uses the configured GitHub
 change request and checks that its head did not change during collection.
 Both commands only prepare input: they do not call an agent or publish. Their
 output contains source code; treat it as sensitive. When `[config] base` is

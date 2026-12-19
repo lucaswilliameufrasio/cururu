@@ -22,6 +22,12 @@ All notable changes to this project will be documented in this file.
   repeating the response text. With `CURURU_SHOW_PROVIDER_ERRORS=1` on local
   `dry-run`/`api-review`, a bounded start-and-end excerpt (keys redacted) is
   added.
+- Preparing a local review (`prepare-review --local`, MCP `source: "local"`,
+  `validate_review` and `assemble_review`) now fails before generating a
+  snapshot when the Git index has unmerged entries, listing the files and
+  asking to resolve the conflict, instead of sending both versions to the
+  reviewer. Conflict markers in added diff lines without unmerged entries emit
+  a warning in the snapshot's `warnings` field without blocking.
 
 ## [6.6.0] - 2026-12-04
 
