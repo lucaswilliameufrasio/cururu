@@ -87,16 +87,17 @@ pub fn is_usage_only(text: &str) -> bool {
 /// Parse every usage marker in a check summary. Malformed markers are ignored.
 pub fn parse_markers(text: &str) -> Vec<UsageRecord> {
     let mut records = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find(MARKER_PREFIX) {
-        let after = &rest[start + MARKER_PREFIX.len()..];
-        let Some(end) = after.find(MARKER_SUFFIX) else {
-            break;
+    for line in text.lines() {
+        let line = line.trim_end();
+        let Some(rest) = line.strip_prefix(MARKER_PREFIX) else {
+            continue;
         };
-        if let Ok(record) = serde_json::from_str::<UsageRecord>(&after[..end]) {
+        let Some(json) = rest.strip_suffix(MARKER_SUFFIX) else {
+            continue;
+        };
+        if let Ok(record) = serde_json::from_str::<UsageRecord>(json) {
             records.push(record);
         }
-        rest = &after[end + MARKER_SUFFIX.len()..];
     }
     records
 }
@@ -285,6 +286,9 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0], record);
         assert!(!parsed[1].known);
+        // A marker quoted inside text does not count as a usage record.
+        let forged = format!("finding title says `{}`", record.marker());
+        assert_eq!(parse_markers(&forged), [] as [UsageRecord; 0]);
     }
 
     #[test]
