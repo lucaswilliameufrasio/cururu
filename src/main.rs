@@ -30,6 +30,7 @@ mod retry;
 mod review;
 mod review_input;
 mod review_limit;
+mod review_local;
 mod review_usage;
 mod scm;
 mod setup;
@@ -278,6 +279,23 @@ enum Command {
         #[arg(long, requires = "sarif")]
         analysis_manifest: Option<std::path::PathBuf>,
     },
+    /// Review local changes with an external CLI runner (`opencode run`),
+    /// validate and assemble the results, and print the JSON without publishing.
+    ReviewLocal {
+        /// External runner to invoke for each chunk.
+        #[arg(long, value_enum, default_value_t = review_local::Runner::Opencode)]
+        runner: review_local::Runner,
+        /// Model passed to the runner (`opencode run -m <model>`).
+        #[arg(long)]
+        model: String,
+        /// Review the committed changes from the merge base of this branch,
+        /// tag or commit to --head, as a PR into it shows them.
+        #[arg(long)]
+        base: Option<String>,
+        /// With --base: the head of the reviewed range (default HEAD).
+        #[arg(long, requires = "base")]
+        head: Option<String>,
+    },
     /// Review local changes or a hosted PR using the configured API, without publishing.
     ApiReview {
         /// Review the configured hosted PR instead of local tracked changes.
@@ -425,6 +443,7 @@ async fn main() -> anyhow::Result<()> {
         cli.command,
         Command::Mcp
             | Command::PrepareReview { .. }
+            | Command::ReviewLocal { .. }
             | Command::AgentReview { .. }
             | Command::ApiReview { .. }
             | Command::PublishAgentReview { .. }
@@ -458,6 +477,14 @@ async fn main() -> anyhow::Result<()> {
             target: SetupTarget::AutoApproval { write },
         } => return setup::auto_approval(std::path::Path::new(".cururu.toml"), *write, true).await,
         Command::Status => return setup::status(std::path::Path::new(".cururu.toml")),
+        Command::ReviewLocal {
+            runner,
+            model,
+            base,
+            head,
+        } => {
+            return review_local::run_local(*runner, model, base.as_deref(), head.as_deref()).await;
+        }
         Command::ReviewCodebase => return codebase_action::review().await,
         // A codebase report has no change request, so it is published before
         // the change-request configuration is loaded.
@@ -868,6 +895,7 @@ async fn main() -> anyhow::Result<()> {
         | Command::Status
         | Command::ReviewCodebase
         | Command::PrepareReview { .. }
+        | Command::ReviewLocal { .. }
         | Command::AgentReview { .. }
         | Command::ApiReview { .. }
         | Command::PublishAgentReview { .. }
