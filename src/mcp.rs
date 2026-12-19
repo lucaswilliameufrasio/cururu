@@ -109,9 +109,11 @@ fn tool_error(text: &str) -> Value {
 /// Properties every tool accepts to choose what is reviewed.
 fn target_properties() -> Value {
     json!({
-        "source":{"type":"string","enum":["local","pr","codebase"]},
-        "paths":{"type":"array","items":{"type":"string"},"maxItems":50,"description":"Codebase only: globs of committed files to review; all files when absent."},
-        "repository_path":{"type":"string","description":"Local and codebase: absolute path of the Git repository to review. Defaults to the server's working directory, which MCP clients often start outside the repository."},
+        "source":{"type":"string","enum":["local","pr","codebase","files"]},
+        "paths":{"type":"array","items":{"type":"string"},"maxItems":50,"description":"Codebase or files: globs/paths to review. For `files`, absolute paths, directories or globs read from disk (with or without Git); all committed files for `codebase` when absent."},
+        "content":{"oneOf":[{"type":"object","properties":{"name":{"type":"string","description":"Name the pasted snippet is shown under, e.g. snippet.rs."},"content":{"type":"string","description":"The pasted source text."}},"required":["name","content"],"additionalProperties":false},{"type":"string","description":"Pasted snippet text; use the optional top-level `name` field (default `snippet`)."}],"description":"Source files only: a pasted snippet reviewed as existing code, like a file on disk."},
+        "name":{"type":"string","description":"Source files only with string `content`: file name for the pasted snippet."},
+        "repository_path":{"type":"string","description":"Local, codebase and files: absolute path of the Git repository (or base directory for relative files paths) to review. Defaults to the server's working directory, which MCP clients often start outside the repository."},
         "base":{"type":"string","description":"Local only: branch, tag or commit. Reviews the committed changes from the merge base of base and head to head, as a pull request into base shows them (for example a PR stacked on another branch); the working tree is ignored."},
         "head":{"type":"string","description":"Local only, with base: the head of the reviewed range. Defaults to HEAD."}
     })
@@ -154,17 +156,17 @@ fn tools() -> Value {
     assemble["reviews"] = json!({"type":"array","description":"Exactly one result per chunk returned by prepare_review, in any order.","items":{"type":"object","properties":{"chunk_index":{"type":"integer","description":"The chunk's `index` from prepare_review."},"review":review_schema()},"required":["chunk_index","review"],"additionalProperties":false}});
     json!([{
         "name":"prepare_review",
-        "description":"Collect bounded review input for a local tracked diff (or a local commit range with base/head), a configured GitHub PR, or the committed files of a local checkout reviewed as existing code (source `codebase`, optionally limited by `paths` globs). Pass repository_path when the server may run outside the repository. This can expose source code to the host; use only when requested by the user. Local excludes untracked files. Does not invoke a model or publish.",
+        "description":"Collect bounded review input for a local tracked diff (or a local commit range with base/head), a configured GitHub PR, the committed files of a local checkout reviewed as existing code (`codebase`, optionally limited by `paths` globs), or explicit files/globs/directories and a pasted snippet read from disk (`files`, with or without Git, tracked or not). Pass repository_path when the server may run outside the repository. This can expose source code to the host; use only when requested by the user. Local excludes untracked files; only `pr` needs a GitHub token or network. Does not invoke a model or publish.",
         "inputSchema":{"type":"object","properties":prepare,"required":["source"],"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}
     },{
         "name":"validate_review",
-        "description":"Validate finding structure and changed-file/line anchors against a freshly collected matching effective snapshot (pass the same source, repository_path, base, head and paths as prepare_review). Errors name the finding and the field. This does not verify correctness, approve, or publish the review.",
+        "description":"Validate finding structure and changed-file/line anchors against a freshly collected matching effective snapshot (pass the same source, repository_path, base, head, paths and content as prepare_review). For source files, `line` is the file line. Errors name the finding and the field. This does not verify correctness, approve, or publish the review.",
         "inputSchema":{"type":"object","properties":validate,"required":["source","snapshot_sha256","review"],"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}
     },{
         "name":"assemble_review",
-        "description":"Validate and combine one result for every chunk of a matching current snapshot (pass the same source, repository_path, base, head and paths as prepare_review). Errors name the chunk_index, the finding and the reason. Does not judge correctness, approve, or publish.",
+        "description":"Validate and combine one result for every chunk of a matching current snapshot (pass the same source, repository_path, base, head, paths and content as prepare_review). Errors name the chunk_index, the finding and the reason. Does not judge correctness, approve, or publish.",
         "inputSchema":{"type":"object","properties":assemble,"required":["source","snapshot_sha256","reviews"],"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}
     }])
@@ -186,7 +188,15 @@ fn call_target(
         .ok_or_else(|| "Invalid arguments: an object is required".to_string())?;
     for key in arguments.keys() {
         if !required.contains(&key.as_str())
-            && !["paths", "repository_path", "base", "head"].contains(&key.as_str())
+            && ![
+                "paths",
+                "repository_path",
+                "base",
+                "head",
+                "content",
+                "name",
+            ]
+            .contains(&key.as_str())
         {
             return Err(format!("Invalid arguments: unknown property {key:?}"));
         }
@@ -215,33 +225,103 @@ fn call_target(
         return Err("Invalid arguments: head requires base".into());
     }
     let has_root = arguments.contains_key("repository_path");
+    let paths = match arguments.get("paths") {
+        None => Vec::new(),
+        Some(value) => value
+            .as_array()
+            .filter(|items| items.len() <= 50)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| {
+                "Invalid arguments: paths must be at most 50 non-empty strings".to_string()
+            })?,
+    };
+    let content = parse_snippet(arguments)?;
+    if source != "files" && (arguments.contains_key("content") || arguments.contains_key("name")) {
+        return Err("Invalid arguments: content and name are for source files".into());
+    }
     match source.as_str() {
-        "local" if !arguments.contains_key("paths") => {
+        "local" if paths.is_empty() => {
             Ok(crate::ReviewTarget::Local(crate::LocalTarget { root, base, head }))
         }
-        "codebase" if base.is_none() => {
-            let paths = match arguments.get("paths") {
-                None => Vec::new(),
-                Some(value) => value
-                    .as_array()
-                    .filter(|items| items.len() <= 50)
-                    .and_then(|items| {
-                        items
-                            .iter()
-                            .map(|item| item.as_str().map(str::to_owned))
-                            .collect::<Option<Vec<_>>>()
-                    })
-                    .ok_or_else(|| "Invalid arguments: paths must be at most 50 strings".to_string())?,
-            };
+        "codebase" if base.is_none() && content.is_none() => {
             Ok(crate::ReviewTarget::Codebase { root, paths })
         }
-        "pr" if !has_root && base.is_none() && !arguments.contains_key("paths") => {
-            Ok(crate::ReviewTarget::Pr)
+        "files" if base.is_none() => {
+            if paths.is_empty() && content.is_none() {
+                return Err("Invalid arguments: source files requires paths or content".into());
+            }
+            Ok(crate::ReviewTarget::Files {
+                root,
+                paths,
+                content,
+            })
         }
-        "local" => Err("Invalid arguments: paths is for source codebase".into()),
+        "pr" if !has_root && base.is_none() && paths.is_empty() => Ok(crate::ReviewTarget::Pr),
+        "local" => Err("Invalid arguments: paths is for source codebase or files".into()),
         "codebase" => Err("Invalid arguments: base and head are for source local".into()),
-        "pr" => Err("Invalid arguments: source pr reviews the configured PR; repository_path, base, head and paths do not apply".into()),
-        _ => Err("Invalid arguments: source must be local, pr or codebase".into()),
+        "files" => Err("Invalid arguments: base and head do not apply to source files".into()),
+        "pr" => Err("Invalid arguments: source pr reviews the configured PR; repository_path, base, head, paths and content do not apply".into()),
+        _ => Err("Invalid arguments: source must be local, pr, codebase or files".into()),
+    }
+}
+
+/// Parse the optional pasted snippet (`content` object with `name`/`content`,
+/// or a string with an optional top-level `name`).
+fn parse_snippet(
+    arguments: &serde_json::Map<String, Value>,
+) -> Result<Option<crate::files_source::Snippet>, String> {
+    let Some(value) = arguments.get("content") else {
+        if arguments.contains_key("name") {
+            return Err("Invalid arguments: name requires content".into());
+        }
+        return Ok(None);
+    };
+    match value {
+        Value::String(content) => {
+            let name = match arguments.get("name") {
+                None => "snippet".to_owned(),
+                Some(Value::String(name)) if !name.trim().is_empty() => name.clone(),
+                Some(_) => return Err("Invalid arguments: name must be a non-empty string".into()),
+            };
+            Ok(Some(crate::files_source::Snippet {
+                name,
+                content: content.clone(),
+            }))
+        }
+        Value::Object(map) => {
+            let name = map
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| {
+                    "Invalid arguments: content.name must be a non-empty string".to_string()
+                })?;
+            let content = map
+                .get("content")
+                .or_else(|| map.get("text"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Invalid arguments: content.content must be a string".to_string())?;
+            if let Some(key) = map
+                .keys()
+                .find(|key| !["name", "content", "text"].contains(&key.as_str()))
+            {
+                return Err(format!("Invalid arguments: unknown property content.{key}"));
+            }
+            Ok(Some(crate::files_source::Snippet {
+                name: name.to_owned(),
+                content: content.to_owned(),
+            }))
+        }
+        _ => Err("Invalid arguments: content must be a string or {name, content}".into()),
     }
 }
 
@@ -334,6 +414,7 @@ mod tests {
                 truncated_paths: vec![],
                 review_instructions: "fixture",
                 review_preferences: json!({}),
+                warnings: vec![],
                 repository_context: None,
                 prior_feedback: vec![],
                 analyzer_evidence: vec![],
@@ -356,6 +437,38 @@ mod tests {
                 json!({"snapshot_sha256":"snapshot","reviews":[{"chunk_index":0,"review":review}]});
             assert_eq!(assemble(Some(&assemble_args), &prepared)["isError"], true);
         }
+    }
+
+    #[test]
+    fn files_source_accepts_paths_and_a_named_content_snippet() {
+        let target = call_target(
+            Some("prepare_review"),
+            Some(&json!({"source":"files","paths":["/tmp/a.rs","src/**/*.rs"]})),
+        )
+        .unwrap();
+        assert!(matches!(
+            target,
+            crate::ReviewTarget::Files { ref paths, content: None, .. }
+                if paths == &["/tmp/a.rs".to_string(), "src/**/*.rs".to_string()]
+        ));
+        let target = call_target(
+            Some("prepare_review"),
+            Some(&json!({"source":"files","content":{"name":"snippet.rs","content":"fn x(){}"}})),
+        )
+        .unwrap();
+        assert!(matches!(
+            target,
+            crate::ReviewTarget::Files { ref content, .. }
+                if content.as_ref().is_some_and(|s| s.name == "snippet.rs" && s.content == "fn x(){}")
+        ));
+        assert!(call_target(Some("prepare_review"), Some(&json!({"source":"files"})),).is_err());
+        assert!(
+            call_target(
+                Some("prepare_review"),
+                Some(&json!({"source":"local","content":{"name":"s.rs","content":"x"}})),
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]

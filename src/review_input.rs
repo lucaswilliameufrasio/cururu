@@ -28,6 +28,10 @@ pub struct PreparedReview {
     pub truncated_paths: Vec<String>,
     pub review_instructions: &'static str,
     pub review_preferences: serde_json::Value,
+    /// Non-fatal notices about the prepared input, such as skipped files or
+    /// unavailable optional hosted context.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository_context: Option<cururu_core::ContextStore>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -460,11 +464,32 @@ pub fn validate_publication_findings(
 /// The review prompt for an input source: existing code for a codebase,
 /// changes otherwise.
 const fn instructions_for(source: &str) -> &'static str {
-    if matches!(source.as_bytes(), b"codebase") {
+    if matches!(source.as_bytes(), b"codebase" | b"files") {
         cururu_engine::CODEBASE_REVIEW_PROMPT
     } else {
         cururu_engine::DEFAULT_REVIEW_PROMPT
     }
+}
+
+/// Add a non-fatal warning and bind it to the snapshot hash.
+pub fn push_warning(prepared: &mut PreparedReview, warning: String) {
+    if prepared.warnings.contains(&warning) {
+        return;
+    }
+    prepared.warnings.push(warning);
+    if let Ok(bytes) = serde_json::to_vec(&(&prepared.snapshot_sha256, &prepared.warnings)) {
+        prepared.snapshot_sha256 = hex::encode(Sha256::digest(bytes));
+    }
+}
+
+/// Whether a source loads configured repository context from a local Git
+/// checkout (or the hosting API for `pr`).
+pub const fn context_configured(config: &AppConfig) -> bool {
+    config.context.auto.enabled
+        || !(config.context.conventions.is_empty()
+            && config.context.specifications.is_empty()
+            && config.context.skills.is_empty()
+            && config.context.additional.is_empty())
 }
 
 /// What a prepared review covers, for its source.
@@ -473,6 +498,9 @@ fn scope_for(source: &str) -> &'static str {
         "local" => "tracked staged and unstaged changes against HEAD; excludes untracked files",
         "codebase" => {
             "committed files at the revision, shown as added to an empty tree; not a change"
+        }
+        "files" => {
+            "files read from disk (plus any pasted snippet), shown as added to an empty tree; not a change"
         }
         _ => "hosted pull request diff",
     }
@@ -518,16 +546,20 @@ pub async fn prepare_codebase(
         &prepared.unreviewable_paths,
     ))?;
     prepared.snapshot_sha256 = hex::encode(Sha256::digest(bytes));
-    let context_configured = config.context.auto.enabled
-        || !(config.context.conventions.is_empty()
-            && config.context.specifications.is_empty()
-            && config.context.skills.is_empty()
-            && config.context.additional.is_empty());
-    if context_configured {
-        let context = review::fetch_repo_context(config, scm).await?;
-        let bytes = serde_json::to_vec(&(&prepared.snapshot_sha256, &context))?;
-        prepared.snapshot_sha256 = hex::encode(Sha256::digest(bytes));
-        prepared.repository_context = Some(context);
+    if context_configured(config) {
+        match review::fetch_repo_context(config, scm).await {
+            Ok(context) => {
+                let bytes = serde_json::to_vec(&(&prepared.snapshot_sha256, &context))?;
+                prepared.snapshot_sha256 = hex::encode(Sha256::digest(bytes));
+                prepared.repository_context = Some(context);
+            }
+            Err(error) => push_warning(
+                &mut prepared,
+                format!(
+                    "contexto do repositório indisponível para source codebase: {error:#}; a revisão segue sem ele"
+                ),
+            ),
+        }
     }
     Ok(prepared)
 }
@@ -548,15 +580,24 @@ pub fn prepare(
         "diff contains unsupported or malformed file headers"
     );
     let routing_input = crate::model_routing::RoutingInput::from_files(&parsed);
-    let ignored_paths: Vec<String> = parsed
-        .iter()
-        .filter(|file| config.review.ignore.is_match(&file.path))
-        .map(|file| file.path.clone())
-        .collect();
-    let (unreviewable, files): (Vec<ChangedFile>, Vec<ChangedFile>) =
+    // Explicit source files were already selected by the user: `files`
+    // never drops a named path through review.ignore.
+    let ignored_paths: Vec<String> = if source == "files" {
+        Vec::new()
+    } else {
+        parsed
+            .iter()
+            .filter(|file| config.review.ignore.is_match(&file.path))
+            .map(|file| file.path.clone())
+            .collect()
+    };
+    let retained = if source == "files" {
+        parsed
+    } else {
         diff::filter_ignored(parsed, &config.review.ignore)
-            .into_iter()
-            .partition(is_unreviewable);
+    };
+    let (unreviewable, files): (Vec<ChangedFile>, Vec<ChangedFile>) =
+        retained.into_iter().partition(is_unreviewable);
     let unreviewable_paths: Vec<String> = unreviewable.into_iter().map(|file| file.path).collect();
     if let Err(error) = review::ensure_review_diff_limits(
         &files,
@@ -619,6 +660,7 @@ pub fn prepare(
         truncated_paths,
         review_instructions: instructions_for(source),
         review_preferences: preferences,
+        warnings: Vec::new(),
         repository_context: None,
         prior_feedback: Vec::new(),
         analyzer_evidence: Vec::new(),
@@ -895,18 +937,32 @@ pub async fn prepare_local_with_context(
     range: Option<&LocalRange>,
 ) -> anyhow::Result<PreparedReview> {
     let mut prepared = prepare_local(config, root, range)?;
-    let context_configured = config.context.auto.enabled
-        || !(config.context.conventions.is_empty()
-            && config.context.specifications.is_empty()
-            && config.context.skills.is_empty()
-            && config.context.additional.is_empty());
-    if !context_configured {
+    if !context_configured(config) {
         return Ok(prepared);
     }
     let local = crate::local_git::LocalGit::with_base(root, context_revision(&prepared, range));
-    let mut context = review::fetch_repo_context(config, &local).await?;
-    if config.context.auto.enabled {
-        review::append_auto_context(config, &local, &mut context, &prepared.files).await?;
+    let mut context = match review::fetch_repo_context(config, &local).await {
+        Ok(context) => context,
+        Err(error) => {
+            push_warning(
+                &mut prepared,
+                format!(
+                    "contexto do repositório indisponível para source local: {error:#}; a revisão segue sem ele"
+                ),
+            );
+            return Ok(prepared);
+        }
+    };
+    if config.context.auto.enabled
+        && let Err(error) =
+            review::append_auto_context(config, &local, &mut context, &prepared.files).await
+    {
+        push_warning(
+            &mut prepared,
+            format!(
+                "contexto automático indisponível para source local: {error:#}; a revisão segue sem ele"
+            ),
+        );
     }
     let bytes = serde_json::to_vec(&(&prepared.snapshot_sha256, &context))?;
     prepared.snapshot_sha256 = hex::encode(Sha256::digest(bytes));
