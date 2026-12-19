@@ -407,6 +407,14 @@ setting to change, plus the provider's error code when it is one of the document
 can name internal hosts and these errors reach Action logs and check runs. To
 see it while diagnosing locally, run `dry-run` or `api-review` with
 `CURURU_SHOW_PROVIDER_ERRORS=1`; other commands and CI runs ignore it.
+When a model response cannot be parsed, the error and the retry log name the
+kind of failure (empty response, truncated JSON, invalid JSON, missing field,
+null field or field of the wrong type), the JSON field when there is one, the
+response size in bytes, the finish reason, the output tokens and the effective
+model. They never repeat the response text by default, because it can contain
+repository code; with `CURURU_SHOW_PROVIDER_ERRORS=1` on `dry-run` or
+`api-review` a bounded start-and-end excerpt is added on one line, with
+key-shaped words redacted.
 `cururu setup limits` samples recent PRs and the token usage Cururu recorded on
 their checks, and suggests higher limits when they would help. A chunk whose
 response stops at the limit is requested once more with twice the limit (at
