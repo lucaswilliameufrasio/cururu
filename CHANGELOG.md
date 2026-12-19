@@ -2,14 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [6.10.1] - 2026-12-19
 
-### Changed
+### Upgrade notes
 
-- CLI clarity: `--codebase-path` is the preferred spelling for the codebase
-  glob filter (the old `--path` remains as a hidden alias), and the retired
-  `agent-review` command is hidden from `--help` (it still fails with the
-  migration message). Command help now names the shared source flags clearly.
+- CLI clarity release: prefer `--codebase-path` (old `--path` still works as an
+  alias), hide the retired `agent-review` command from `--help`, and update
+  command help for the shared source flags. No runtime behavior changes.
+
+
+### Chores
+
+- Pin v6.10.0 OCI digest
+
+### Refactor
+
+- *(cli)* Clarify source flags and hide retired command
 
 ## [6.10.0] - 2026-12-19
 
