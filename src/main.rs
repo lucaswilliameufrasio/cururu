@@ -13,6 +13,7 @@ mod context;
 mod diagnostics;
 mod diff;
 mod evaluation;
+mod files_source;
 mod github;
 mod hosted_approval;
 mod hosted_publication;
@@ -232,20 +233,27 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         assemble: Option<std::path::PathBuf>,
         /// Review tracked staged and unstaged changes against HEAD, not untracked files.
-        #[arg(long, conflicts_with_all = ["pr", "codebase"], required_unless_present_any = ["pr", "codebase"])]
+        #[arg(long, conflicts_with_all = ["pr", "codebase", "files", "stdin"], required_unless_present_any = ["pr", "codebase", "files", "stdin"])]
         local: bool,
         /// Review the configured hosted change request.
-        #[arg(long, conflicts_with_all = ["local", "codebase"], required_unless_present_any = ["local", "codebase"])]
+        #[arg(long, conflicts_with_all = ["local", "codebase", "files", "stdin"], required_unless_present_any = ["local", "codebase", "files", "stdin"])]
         pr: bool,
         /// Review the committed files at HEAD as existing code, not a change.
-        #[arg(long, conflicts_with_all = ["local", "pr"])]
+        #[arg(long, conflicts_with_all = ["local", "pr", "files", "stdin"])]
         codebase: bool,
+        /// Review explicit files, directories or globs from disk as existing
+        /// code, with or without a Git repository (repeatable).
+        #[arg(long = "files", value_name = "PATH", num_args = 1.., conflicts_with_all = ["local", "pr", "codebase"])]
+        files: Vec<String>,
+        /// Review a pasted snippet read from standard input as existing code.
+        #[arg(long, conflicts_with_all = ["local", "pr", "codebase"])]
+        stdin: bool,
         /// Limit a codebase review to files matching this glob (repeatable).
         #[arg(long = "path")]
         paths: Vec<String>,
         /// Local only: review the committed changes from the merge base of
         /// this branch, tag or commit to --head, as a PR into it shows them.
-        #[arg(long, conflicts_with_all = ["pr", "codebase"])]
+        #[arg(long, conflicts_with_all = ["pr", "codebase", "files", "stdin"])]
         base: Option<String>,
         /// Local only, with --base: the head of the reviewed range (default HEAD).
         #[arg(long, requires = "base")]
@@ -550,6 +558,8 @@ async fn main() -> anyhow::Result<()> {
             assemble,
             local,
             codebase,
+            files,
+            stdin,
             paths,
             base,
             head,
@@ -557,9 +567,16 @@ async fn main() -> anyhow::Result<()> {
             analysis_manifest,
             ..
         } => {
+            let snippet = if *stdin {
+                Some(read_stdin_snippet()?)
+            } else {
+                None
+            };
             let target = ReviewTarget::from_flags(
                 *local,
                 *codebase,
+                files,
+                snippet,
                 paths,
                 base.as_deref(),
                 head.as_deref(),
@@ -606,9 +623,25 @@ async fn main() -> anyhow::Result<()> {
                 "sending source code requires --confirm-send; inspect prepare-review first"
             );
             let target = if *pr {
-                ReviewTarget::from_flags(false, false, paths, base.as_deref(), head.as_deref())?
+                ReviewTarget::from_flags(
+                    false,
+                    false,
+                    &[],
+                    None,
+                    paths,
+                    base.as_deref(),
+                    head.as_deref(),
+                )?
             } else {
-                ReviewTarget::from_flags(true, *codebase, paths, base.as_deref(), head.as_deref())?
+                ReviewTarget::from_flags(
+                    true,
+                    *codebase,
+                    &[],
+                    None,
+                    paths,
+                    base.as_deref(),
+                    head.as_deref(),
+                )?
             };
             let (config, mut prepared) = prepare_api_review(&target).await?;
             if let (Some(sarif), Some(manifest)) = (sarif, analysis_manifest) {
@@ -1244,6 +1277,11 @@ pub(crate) enum ReviewTarget {
         root: std::path::PathBuf,
         paths: Vec<String>,
     },
+    Files {
+        root: std::path::PathBuf,
+        paths: Vec<String>,
+        content: Option<files_source::Snippet>,
+    },
 }
 
 /// A local review: the repository directory and, optionally, a commit range.
@@ -1258,9 +1296,12 @@ pub(crate) struct LocalTarget {
 impl ReviewTarget {
     /// clap counts a boolean flag's default as present, so `requires` cannot
     /// tie `--path` to `--codebase`; reject a path filter here instead.
+    #[allow(clippy::too_many_arguments)]
     fn from_flags(
         local: bool,
         codebase: bool,
+        files: &[String],
+        content: Option<files_source::Snippet>,
         paths: &[String],
         base: Option<&str>,
         head: Option<&str>,
@@ -1273,7 +1314,22 @@ impl ReviewTarget {
             (local && !codebase) || (base.is_none() && head.is_none()),
             "--base and --head select a local commit range; use them with a local review"
         );
-        Ok(if codebase {
+        let uses_files = !files.is_empty() || content.is_some();
+        anyhow::ensure!(
+            uses_files || (local || codebase || base.is_none()),
+            "--local, --codebase, --pr or --files/--stdin is required"
+        );
+        anyhow::ensure!(
+            !uses_files || base.is_none(),
+            "--base and --head select a local commit range; they do not apply to --files/--stdin"
+        );
+        Ok(if uses_files {
+            Self::Files {
+                root: ".".into(),
+                paths: files.to_vec(),
+                content,
+            }
+        } else if codebase {
             Self::Codebase {
                 root: ".".into(),
                 paths: paths.to_vec(),
@@ -1317,30 +1373,83 @@ async fn prepare_api_review(
                     review_input::resolve_local_range(&target.root, base, target.head.as_deref())
                 })
                 .transpose()?;
+            let mut warnings = Vec::new();
             let config = if let Some(range) = &range {
                 let git = local_git::LocalGit::new(&target.root);
-                let mut config = AppConfig::from_local_env()?;
+                let mut config = AppConfig::from_local_env_without_origin()?;
                 if let Some(raw) = scm::ScmProvider::fetch_config_toml(&git, &range.base).await? {
-                    merge_local_config(&mut config, &raw).await?;
+                    apply_local_config(&mut config, &raw, "local", &mut warnings).await?;
                 }
                 config
             } else {
-                local_review_config(&target.root).await?
+                local_review_config(&target.root, "local", &mut warnings).await?
             };
-            let prepared =
+            let mut prepared =
                 review_input::prepare_local_with_context(&config, &target.root, range.as_ref())
                     .await?;
+            for warning in warnings {
+                review_input::push_warning(&mut prepared, warning);
+            }
+            warn_without_hosted_context(&mut prepared, "local");
             Ok((config, prepared))
         }
         ReviewTarget::Codebase { root, paths } => {
             review_input::ensure_git_repository(root)?;
-            let config = local_review_config(root).await?;
+            let mut warnings = Vec::new();
+            let config = local_review_config(root, "codebase", &mut warnings).await?;
             let local = local_git::LocalGit::new(root);
             let revision = scm::ScmProvider::fetch_head_sha(&local).await?;
-            let prepared = review_input::prepare_codebase(&config, &local, revision, paths).await?;
+            let mut prepared =
+                review_input::prepare_codebase(&config, &local, revision, paths).await?;
+            for warning in warnings {
+                review_input::push_warning(&mut prepared, warning);
+            }
+            warn_without_hosted_context(&mut prepared, "codebase");
+            Ok((config, prepared))
+        }
+        ReviewTarget::Files {
+            root,
+            paths,
+            content,
+        } => {
+            let mut warnings = Vec::new();
+            let config = local_review_config(root, "files", &mut warnings).await?;
+            let collection = files_source::collect(paths, content.as_ref(), &config, root)?;
+            let mut prepared = files_source::prepare_files(&config, root, collection).await?;
+            for warning in warnings {
+                review_input::push_warning(&mut prepared, warning);
+            }
+            warn_without_hosted_context(&mut prepared, "files");
             Ok((config, prepared))
         }
     }
+}
+
+/// Non-PR sources never call GitHub; say in the snapshot that hosted context
+/// (prior feedback, resolved threads and repository URL) was left out.
+fn warn_without_hosted_context(prepared: &mut review_input::PreparedReview, source: &str) {
+    review_input::push_warning(
+        prepared,
+        format!(
+            "contexto hospedado indisponível para a fonte {source}: feedback anterior, threads resolvidas e URL do repositório não foram carregados (apenas a fonte pr usa token ou rede); a revisão segue sem eles"
+        ),
+    );
+}
+
+/// Read a pasted snippet from standard input (bounded before it reaches the
+/// source limits, which apply the configured diff limit and warn if exceeded).
+fn read_stdin_snippet() -> anyhow::Result<files_source::Snippet> {
+    use std::io::Read as _;
+    let mut content = String::new();
+    std::io::stdin()
+        .take(1_048_577)
+        .read_to_string(&mut content)
+        .context("failed to read stdin as UTF-8 text (binary input is not supported on stdin)")?;
+    anyhow::ensure!(content.len() <= 1_048_576, "stdin content exceeds 1 MiB");
+    Ok(files_source::Snippet {
+        name: "stdin".into(),
+        content,
+    })
 }
 
 pub(crate) async fn prepare_review_input(
@@ -1349,19 +1458,68 @@ pub(crate) async fn prepare_review_input(
     Ok(prepare_api_review(target).await?.1)
 }
 
-/// Configuration for a local review in `root`: environment defaults, then
-/// the repository's `.cururu.toml` and, when it names one, its shared base,
-/// merged with the same rules as a hosted review.
-async fn local_review_config(root: &std::path::Path) -> anyhow::Result<AppConfig> {
-    let mut config = AppConfig::from_local_env()?;
+/// Configuration for a non-PR review in `root`: environment defaults (never
+/// inspecting `origin`) and the local `.cururu.toml`. A shared GitHub base is
+/// optional: without an explicit `CURURU_SHARED_CONFIG_TOKEN` it is not
+/// fetched, and if it cannot be loaded the review proceeds with the local
+/// file and a warning. Non-PR sources never require a token or network.
+async fn local_review_config(
+    root: &std::path::Path,
+    source: &str,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<AppConfig> {
+    let mut config = AppConfig::from_local_env_without_origin()?;
     match std::fs::read_to_string(root.join(".cururu.toml")) {
         Ok(raw) => {
-            merge_local_config(&mut config, &raw).await?;
+            apply_local_config(&mut config, &raw, source, warnings).await?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("failed to read local configuration"),
     }
     Ok(config)
+}
+
+async fn apply_local_config(
+    config: &mut AppConfig,
+    raw: &str,
+    source: &str,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    let Some(shared) = AppConfig::shared_base_from_toml(raw)? else {
+        config
+            .merge_toml_str(raw)
+            .context("invalid local .cururu.toml")?;
+        return Ok(());
+    };
+    let token = std::env::var("CURURU_SHARED_CONFIG_TOKEN")
+        .ok()
+        .filter(|token| !token.trim().is_empty());
+    let Some(token) = token else {
+        warnings.push(format!(
+            "configuração base compartilhada {}:{} não foi carregada para a fonte {source}: apenas a fonte pr usa token ou rede; usando apenas o .cururu.toml local",
+            shared.repository, shared.path
+        ));
+        config
+            .merge_toml_str(raw)
+            .context("invalid local .cururu.toml")?;
+        return Ok(());
+    };
+    let mut trial = config.clone();
+    match merge_review_config(&mut trial, raw, Some(&token)).await {
+        Ok(_) => {
+            *config = trial;
+        }
+        Err(error) => {
+            warnings.push(format!(
+                "não foi possível carregar a configuração base compartilhada {}:{} para a fonte {source}: {error:#}; a revisão segue sem ela, usando apenas o .cururu.toml local",
+                shared.repository, shared.path
+            ));
+            config
+                .merge_toml_str(raw)
+                .context("invalid local .cururu.toml")?;
+        }
+    }
+    Ok(())
 }
 
 /// Merge a local `.cururu.toml` into `config`. A shared base is read with
@@ -1936,6 +2094,26 @@ all_paths = ["docs/**"]
         assert!(
             error.contains("declared in the repository file .cururu.toml"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn prepare_review_accepts_files_and_stdin_flags() {
+        let files =
+            super::Cli::try_parse_from(["cururu", "prepare-review", "--files", "a.rs", "b.rs"])
+                .unwrap();
+        let super::Command::PrepareReview { files, stdin, .. } = files.command else {
+            panic!("expected prepare-review");
+        };
+        assert_eq!(files, ["a.rs", "b.rs"]);
+        assert!(!stdin);
+        let stdin = super::Cli::try_parse_from(["cururu", "prepare-review", "--stdin"]).unwrap();
+        assert!(matches!(
+            stdin.command,
+            super::Command::PrepareReview { stdin: true, .. }
+        ));
+        assert!(
+            super::Cli::try_parse_from(["cururu", "prepare-review", "--local", "--stdin"]).is_err()
         );
     }
 

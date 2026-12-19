@@ -4,8 +4,35 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- New review source `files`: MCP `source: "files"` with `paths` (absolute
+  paths, directories or globs) and/or `content` (`{name, content}` or string +
+  `name`), and CLI `cururu prepare-review --files <path>...` plus `--stdin` for
+  a pasted snippet. Reads files from disk with or without Git, tracked or not,
+  treats them as existing code (`line` is the file line), uses the same diff
+  and chunk limits (180000/45000), skips binary or oversized files with a
+  warning, respects `.gitignore` only inside a repository for directory/glob
+  selections and never drops a literally named path. `validate_review` and
+  `assemble_review` accept `source: "files"` with the same snapshot hash.
+- `cururu status` outside a GitHub workflow now shows the local checkout path
+  and its `origin` remote instead of "(unknown repository)", and states that
+  only `source: "pr"` needs a GitHub token.
+- `cururu review-local --runner opencode --model <provider/model> [--base X
+  --head Y]` prepares the local snapshot, runs each chunk through `opencode run
+  -m <model> --auto`, extracts the review JSON (failing clearly on malformed or
+  cut output), validates it, assembles with `assemble_review` and prints the
+  result without publishing. The requested model is preserved.
+
 ### Fixed
 
+- Non-PR sources (`local`, `codebase`, `files`) no longer require or inspect
+  `origin`, a GitHub token or the network. A configured shared base is loaded
+  only with an explicit `CURURU_SHARED_CONFIG_TOKEN`; if absent or unavailable
+  the review proceeds with the local `.cururu.toml` and reports it in
+  `warnings`. Unavailable repository context or hosted context (prior
+  feedback, resolved threads, repository URL) is skipped with a warning
+  instead of failing the review.
 - A repository `.cururu.toml` that extends a shared base can now declare only
   `[[review.model_routing.rules]]` and inherit `allowed_models` from the base.
   `allowed_models` is checked after the files are merged and still fails when
@@ -32,13 +59,6 @@ All notable changes to this project will be documented in this file.
   `external-agent`. It now keeps a single reported model, returns
   `model: "mixed"` with the per-chunk models in the summary when chunks report
   different models, and uses `external-agent` only when none is reported.
-### Added
-
-- `cururu review-local --runner opencode --model <provider/model> [--base X
-  --head Y]` prepares the local snapshot, runs each chunk through `opencode run
-  -m <model> --auto`, extracts the review JSON (failing clearly on malformed or
-  cut output), validates it, assembles with `assemble_review` and prints the
-  result without publishing. The requested model is preserved.
 
 ## [6.6.0] - 2026-12-04
 

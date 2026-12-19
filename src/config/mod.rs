@@ -226,6 +226,17 @@ impl AppConfig {
     }
 
     pub fn from_local_env() -> anyhow::Result<Self> {
+        Self::from_local_env_inner(true)
+    }
+
+    /// Environment configuration for a non-PR source: unlike
+    /// [`Self::from_local_env`], never reads the Git `origin` remote.
+    pub fn from_local_env_without_origin() -> anyhow::Result<Self> {
+        Self::from_local_env_inner(false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn from_local_env_inner(inspect_origin: bool) -> anyhow::Result<Self> {
         // Tests that change the environment hold the write side.
         #[cfg(test)]
         let _env = test_env::read();
@@ -262,7 +273,11 @@ impl AppConfig {
 
         let scm_provider =
             std::env::var("CURURU_SCM_PROVIDER").unwrap_or_else(|_| "github".to_string());
-        let identity = crate::repository::github_identity_from_environment()?;
+        let identity = if inspect_origin {
+            crate::repository::github_identity_from_environment()?
+        } else {
+            crate::repository::github_identity_from_env_vars()?
+        };
         if let Some(identity) = &identity {
             crate::repository::validate_github_adapter(identity, &scm_provider)?;
         }
