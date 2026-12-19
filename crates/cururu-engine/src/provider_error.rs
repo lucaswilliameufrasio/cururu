@@ -202,6 +202,47 @@ pub fn redact_words(text: &str) -> String {
         .join(" ")
 }
 
+/// Safe, bounded one-line provider text for opted-in local runs.
+#[must_use]
+pub fn sanitize_provider_text(text: &str, max_chars: usize) -> String {
+    let redacted = redact_words(text);
+    let clean: String = redacted
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut out: String = clean.trim().chars().take(max_chars).collect();
+    if clean.trim().chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+/// Message and code fields of a provider error object, if it has one.
+pub(crate) fn provider_error_value_fields(
+    error: &serde_json::Value,
+) -> (Option<&str>, Option<&str>) {
+    match error {
+        serde_json::Value::String(message) => (Some(message.as_str()), None),
+        serde_json::Value::Object(fields) => (
+            fields.get("message").and_then(serde_json::Value::as_str),
+            fields.get("code").and_then(serde_json::Value::as_str),
+        ),
+        _ => (None, None),
+    }
+}
+
+/// Only documented public error codes from an already-parsed provider error.
+#[must_use]
+pub fn known_error_code(error: &serde_json::Value) -> Option<&'static str> {
+    let (message, code) = provider_error_value_fields(error);
+    let _ = message;
+    let code = code?;
+    KNOWN_ERROR_CODES
+        .iter()
+        .find(|known| **known == code)
+        .copied()
+}
+
 /// Whether a local run opted in to repeating provider text.
 pub(crate) fn provider_text_shown() -> bool {
     SHOW_PROVIDER_TEXT.load(Ordering::Relaxed)
@@ -223,6 +264,17 @@ fn looks_like_credential(code: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_error_values_keep_only_known_codes_and_sanitize_text() {
+        let value = serde_json::json!({"message": "failed sk_test_0123456789abcdef\ninternal host", "code": "rate_limit_exceeded"});
+        assert_eq!(known_error_code(&value), Some("rate_limit_exceeded"));
+        let other = serde_json::json!({"message": "x", "code": "internal_secret_code"});
+        assert_eq!(known_error_code(&other), None);
+        let text = sanitize_provider_text("key sk_test_0123456789abcdef\nnext line", 400);
+        assert!(!text.contains("sk_test_0123456789abcdef"), "{text}");
+        assert!(!text.contains('\n'), "{text}");
+    }
 
     #[test]
     fn credit_error_names_the_cause_and_the_setting() {
