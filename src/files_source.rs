@@ -5,7 +5,7 @@
 //! named literally is never dropped by `.gitignore` or `review.ignore`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -52,7 +52,26 @@ fn display_path(path: &Path, absolute_input: bool, root: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// Bound on entries visited while walking directories for `files`.
+const MAX_WALK_ENTRIES: usize = 10_000;
+/// Bound on directory depth while walking for `files`.
+const MAX_WALK_DEPTH: usize = 64;
+
 fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+    let mut seen = 0usize;
+    walk_files_limited(dir, out, &mut seen, 0, MAX_WALK_ENTRIES)
+}
+
+fn walk_files_limited(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    seen: &mut usize,
+    depth: usize,
+    max_entries: usize,
+) -> anyhow::Result<()> {
+    if depth > MAX_WALK_DEPTH {
+        anyhow::bail!("directory walk exceeds the depth limit of {MAX_WALK_DEPTH}");
+    }
     let entries = std::fs::read_dir(dir)
         .with_context(|| format!("failed to read directory {}", dir.display()))?;
     let mut entries: Vec<_> = entries.collect::<Result<_, _>>()?;
@@ -62,21 +81,20 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
         if name == ".git" {
             continue;
         }
-        let path = entry.path();
+        *seen += 1;
+        if *seen > max_entries {
+            anyhow::bail!(
+                "directory walk exceeds {max_entries} entries; select fewer paths or a narrower glob"
+            );
+        }
         let file_type = entry.file_type()?;
+        let path = entry.path();
         if file_type.is_dir() {
-            walk_files(&path, out)?;
+            walk_files_limited(&path, out, seen, depth + 1, max_entries)?;
         } else if file_type.is_file() {
             out.push(path);
-        } else if file_type.is_symlink()
-            && let Ok(metadata) = std::fs::metadata(&path)
-        {
-            if metadata.is_file() {
-                out.push(path);
-            } else if metadata.is_dir() {
-                // Do not follow directory symlinks: they can loop or escape.
-            }
         }
+        // Symlinks are never followed: they can escape the selected tree or loop.
     }
     Ok(())
 }
@@ -193,16 +211,18 @@ fn add_file(
         skipped.push(display);
         return;
     }
-    let bytes = match std::fs::read(fs_path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            warnings.push(format!(
-                "arquivo ignorado por não poder ser lido: {display} ({error})"
-            ));
-            skipped.push(display);
-            return;
-        }
-    };
+    let mut bytes = Vec::new();
+    let read_result = std::fs::File::open(fs_path).and_then(|file| {
+        file.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
+            .read_to_end(&mut bytes)
+    });
+    if let Err(error) = read_result {
+        warnings.push(format!(
+            "arquivo ignorado por não poder ser lido: {display} ({error})"
+        ));
+        skipped.push(display);
+        return;
+    }
     add_bytes(map, skipped, warnings, display, bytes, limit);
 }
 
@@ -246,6 +266,7 @@ fn add_bytes(
 
 /// Collect the selected files (and optional snippet). Literal paths named by
 /// the person are never filtered by `.gitignore` or `review.ignore`.
+#[allow(clippy::too_many_lines)]
 pub fn collect(
     paths: &[String],
     snippet: Option<&Snippet>,
@@ -286,6 +307,14 @@ pub fn collect(
         } else {
             root.join(input)
         };
+        let symlink_metadata = std::fs::symlink_metadata(&fs_path)
+            .with_context(|| format!("arquivo ou diretório não encontrado: {input}"))?;
+        if symlink_metadata.file_type().is_symlink() {
+            let display = display_path(&fs_path, absolute_input, root);
+            warnings.push(format!("arquivo ignorado por ser symlink: {display}"));
+            skipped.push(display);
+            continue;
+        }
         let metadata = std::fs::metadata(&fs_path)
             .with_context(|| format!("arquivo ou diretório não encontrado: {input}"))?;
         if metadata.is_file() {
@@ -599,6 +628,65 @@ mod tests {
                 .iter()
                 .any(|file| matches!(file, CodebaseFile::Text { path, .. } if path == "skip.rs"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walks_and_literal_inputs_do_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "private token\n").unwrap();
+        std::fs::write(dir.path().join("ok.txt"), "ok\n").unwrap();
+        symlink(&secret, dir.path().join("linked.txt")).unwrap();
+        let collection = collect(&[".".into()], None, &config(), dir.path()).unwrap();
+        let paths: Vec<&str> = collection
+            .files
+            .iter()
+            .filter_map(|file| match file {
+                CodebaseFile::Text { path, .. } => Some(path.as_str()),
+                CodebaseFile::Binary { .. } => None,
+            })
+            .collect();
+        assert!(paths.contains(&"ok.txt"), "{paths:?}");
+        assert!(!paths.contains(&"linked.txt"), "{paths:?}");
+
+        let collection = collect(
+            &[dir.path().join("linked.txt").to_string_lossy().into_owned()],
+            None,
+            &config(),
+            Path::new("."),
+        )
+        .unwrap();
+        assert!(collection.files.is_empty());
+        assert!(
+            collection
+                .skipped
+                .iter()
+                .any(|path| path.contains("linked.txt"))
+        );
+    }
+
+    #[test]
+    fn walk_stops_at_the_entry_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..5 {
+            std::fs::write(dir.path().join(format!("{index}.txt")), "x").unwrap();
+        }
+        let mut out = Vec::new();
+        let mut seen = 0usize;
+        let error = walk_files_limited(dir.path(), &mut out, &mut seen, 0, 10)
+            .err()
+            .map(|error| error.to_string());
+        assert!(error.is_none(), "a limit of ten fits five files");
+        // A tiny entry budget fails instead of walking everything.
+        let mut out = Vec::new();
+        let mut seen = 0usize;
+        let error = walk_files_limited(dir.path(), &mut out, &mut seen, 0, 3)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exceeds 3 entries"), "{error}");
     }
 
     #[test]
