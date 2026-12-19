@@ -79,6 +79,16 @@ All notable changes to this project will be documented in this file.
   warning in `files`); file reads are capped with `take(limit + 1)` so a huge
   or changing file cannot exhaust memory.
 
+## [Unreleased]
+
+### Bug Fixes
+
+- When a non-PR review cannot load its shared configuration base, the local
+  `.cururu.toml` is merged as a layer instead of being validated as a complete
+  configuration: a file declaring only `[[review.model_routing.rules]]`
+  (inheriting `allowed_models` from the base) no longer fails hard; those rules
+  are discarded with a warning while the rest of the local file applies.
+
 ## [6.7.0] - 2026-12-19
 
 ### Upgrade notes
