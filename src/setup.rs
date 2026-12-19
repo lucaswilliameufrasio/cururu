@@ -418,8 +418,15 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
     };
     let shared = match &raw {
         Some(raw) => {
-            config.merge_toml_str(raw)?;
-            AppConfig::shared_base_from_toml(raw)?
+            let shared = AppConfig::shared_base_from_toml(raw)?;
+            // The shared base is not loaded here: check this file as one
+            // layer, which may leave fields such as allowed_models to the base.
+            if shared.is_some() {
+                config.merge_toml_layer(raw)?;
+            } else {
+                config.merge_toml_str(raw)?;
+            }
+            shared
         }
         None => None,
     };
@@ -648,6 +655,18 @@ mod tests {
                 .await
                 .is_err()
         );
+        status(&path).unwrap();
+    }
+
+    #[test]
+    fn status_accepts_routing_rules_that_inherit_allowed_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".cururu.toml");
+        std::fs::write(
+            &path,
+            "version = 1\n[config]\nbase = \"org/shared\"\nbase_ref = \"main\"\nbase_path = \"cururu.toml\"\n[[review.model_routing.rules]]\nid = \"docs\"\nmodel = \"x/cheap\"\nall_paths = [\"docs/**\"]\n",
+        )
+        .unwrap();
         status(&path).unwrap();
     }
 }

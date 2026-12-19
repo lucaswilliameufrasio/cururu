@@ -122,17 +122,22 @@ impl ModelRouting {
     /// Validate a parsed `[review.model_routing]` section.
     pub fn from_toml(section: cururu_engine::config::ModelRoutingToml) -> anyhow::Result<Self> {
         const FIELD: &str = "review.model_routing";
+        let Some(allowed_models) = section.allowed_models else {
+            anyhow::bail!(
+                "{FIELD}: missing field `allowed_models`; declare it in .cururu.toml or in the shared base it extends (a list in .cururu.toml replaces the base's)"
+            );
+        };
         anyhow::ensure!(
-            !section.allowed_models.is_empty(),
+            !allowed_models.is_empty(),
             "{FIELD}.allowed_models must list at least one model"
         );
-        for (index, model) in section.allowed_models.iter().enumerate() {
+        for (index, model) in allowed_models.iter().enumerate() {
             anyhow::ensure!(
                 !model.trim().is_empty() && model.trim() == model,
                 "{FIELD}.allowed_models[{index}] must be a model id without surrounding spaces"
             );
             anyhow::ensure!(
-                !section.allowed_models[..index].contains(model),
+                !allowed_models[..index].contains(model),
                 "{FIELD}.allowed_models lists `{model}` twice"
             );
         }
@@ -146,7 +151,7 @@ impl ModelRouting {
                 rule.id
             );
             anyhow::ensure!(
-                section.allowed_models.contains(&rule.model),
+                allowed_models.contains(&rule.model),
                 "{field}.model `{}` is not in {FIELD}.allowed_models",
                 rule.model
             );
@@ -176,7 +181,7 @@ impl ModelRouting {
             });
         }
         Ok(Self {
-            allowed_models: section.allowed_models,
+            allowed_models,
             rules,
         })
     }
@@ -297,7 +302,7 @@ mod tests {
 
     fn routing() -> ModelRouting {
         ModelRouting::from_toml(ModelRoutingToml {
-            allowed_models: vec![TERRA.into(), FLASH.into()],
+            allowed_models: Some(vec![TERRA.into(), FLASH.into()]),
             rules: Some(vec![ModelRuleToml {
                 id: "docs-pequenas".into(),
                 model: FLASH.into(),
@@ -401,7 +406,7 @@ mod tests {
         assert!(error.contains("allowed_models"), "{error}");
         assert!(routing().choose("x/other", None, &docs, false).is_err());
         let error = ModelRouting::from_toml(ModelRoutingToml {
-            allowed_models: vec![TERRA.into()],
+            allowed_models: Some(vec![TERRA.into()]),
             rules: Some(vec![ModelRuleToml {
                 id: "r".into(),
                 model: FLASH.into(),
@@ -425,12 +430,12 @@ mod tests {
             max_changed_lines: None,
         };
         let section = |rules| ModelRoutingToml {
-            allowed_models: vec![TERRA.into()],
+            allowed_models: Some(vec![TERRA.into()]),
             rules: Some(rules),
         };
         assert!(
             ModelRouting::from_toml(ModelRoutingToml {
-                allowed_models: vec![],
+                allowed_models: Some(vec![]),
                 rules: None,
             })
             .is_err()
