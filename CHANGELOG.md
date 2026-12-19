@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- `--base-file <FILE>` (global CLI flag) and `CURURU_SHARED_CONFIG_FILE` let
+  `print-config`, `status`, `prepare-review`, `review-local` and local
+  `api-review` test a reusable shared configuration TOML from disk, composed
+  with `.cururu.toml`, without a token or network access. The base file is
+  validated as a layer and the composed configuration gets the same
+  `allowed_models` and model-routing checks as a review.
+
 ## [6.8.0] - 2026-12-19
 
 ### Bug Fixes

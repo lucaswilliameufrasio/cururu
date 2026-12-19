@@ -7,6 +7,71 @@ use wiremock::{
 };
 
 #[test]
+fn print_config_tests_a_local_shared_base_file_without_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.toml");
+    std::fs::write(
+        &base,
+        "version = 1\n[provider]\nmodel = \"deepseek/deepseek-v4.1-flash-1214\"\n[review.model_routing]\nallowed_models = [\"deepseek/deepseek-v4.1-flash-1214\", \"x/cheap\"]\n",
+    )
+    .unwrap();
+    let local = "version = 1\n[config]\nbase = \"org/shared\"\nbase_ref = \"main\"\nbase_path = \"configs/cururu/base.toml\"\n[provider]\nmodel = \"foo/not-allowed\"\n";
+    std::fs::write(dir.path().join(".cururu.toml"), local).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cururu"))
+            .args(args)
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .output()
+            .unwrap()
+    };
+    let output = run(&["print-config", "--base-file", base.to_str().unwrap()]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("foo/not-allowed"), "{stderr}");
+    assert!(stderr.contains("allowed_models"), "{stderr}");
+    assert!(stderr.contains("local shared base file"), "{stderr}");
+
+    std::fs::write(
+        dir.path().join(".cururu.toml"),
+        "version = 1\n[config]\nbase = \"org/shared\"\nbase_ref = \"main\"\nbase_path = \"configs/cururu/base.toml\"\n[[review.model_routing.rules]]\nid = \"docs\"\nmodel = \"x/cheap\"\nall_paths = [\"docs/**\"]\n",
+    )
+    .unwrap();
+    let output = run(&["print-config", "--base-file", base.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Local shared base") || stdout.contains("local shared base file"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("review.model_routing.rules[0]: id docs"),
+        "{stdout}"
+    );
+
+    // A base file alone can be validated without a .cururu.toml.
+    let standalone = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cururu"))
+        .args(["print-config", "--base-file", base.to_str().unwrap()])
+        .current_dir(standalone.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("deepseek/deepseek-v4.1-flash-1214"));
+}
+
+#[test]
 fn commands_do_not_load_dotenv_files() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
