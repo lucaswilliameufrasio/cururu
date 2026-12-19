@@ -51,6 +51,15 @@ All notable changes to this project will be documented in this file.
   review pages (failing closed if the pagination limit is exceeded) instead of
   checking only the first 100 reviews.
 
+## [Unreleased]
+
+### Bug Fixes
+
+- Count and inspect only `Cururu review` check runs published by Cururu's own
+  app (matching its bot login/app slug); another app reusing the check name can
+  no longer inject usage records, consume `review.max_reviews_per_pr`, or offer
+  a forged candidate check.
+
 ## [6.7.0] - 2026-12-19
 
 ### Upgrade notes
