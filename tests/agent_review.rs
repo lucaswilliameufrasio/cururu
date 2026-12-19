@@ -7,6 +7,31 @@ use wiremock::{
 };
 
 #[test]
+fn commands_do_not_load_dotenv_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(".env"),
+        "CURURU_PROVIDER=openai\nLLM_MODEL=evil/model\nLLM_BASE_URL=http://127.0.0.1:9\nCURURU_REPOSITORY=evil/repo\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cururu"))
+        .arg("print-config")
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("evil"), "{stdout}");
+    assert!(stdout.contains("openai/gpt-6-luna"), "{stdout}");
+}
+
+#[test]
 fn signed_webhook_observe_completes_and_rejects_changed_config() {
     let status = Command::new("python3")
         .arg(concat!(

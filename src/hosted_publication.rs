@@ -327,7 +327,8 @@ pub async fn ensure_candidate_current(
 /// approval off, or auto-approved) as a completed `Cururu review` check. It
 /// carries the run's usage marker, so the PR's cost totals keep counting it.
 /// The review is already published, so a failure is retried briefly and then
-/// only reported. Retrying is safe: totals count each run once by its id.
+/// only reported. Not retried: a lost response may already have created the
+/// check, and the totals deduplicate by run id but not duplicate checks.
 pub async fn record_published(
     candidate: &HostedCandidate,
     source_control: &dyn ScmProvider,
@@ -357,9 +358,7 @@ pub async fn record_published(
         approval_action: false,
         conclusion: "success",
     };
-    if let Err(error) =
-        crate::retry::retry_with_backoff(|| source_control.create_candidate_check(&check), 2).await
-    {
+    if let Err(error) = source_control.create_candidate_check(&check).await {
         tracing::warn!(%error, "could not record the published review check; its usage is missing from PR totals");
     }
 }
@@ -370,6 +369,9 @@ pub async fn publish_candidate(
     bot_login: Option<&str>,
 ) -> anyhow::Result<()> {
     let head = candidate.head_sha.as_str();
+    // Verify the head before the first write, including inline comments; the
+    // final check before the summary still guards the rest of the sequence.
+    review::ensure_review_head_unchanged(head, &source_control.fetch_head_sha().await?)?;
     if candidate.reconcile_inline {
         source_control
             .reconcile_review_comments(head, &candidate.inline_comments)
@@ -440,6 +442,39 @@ pub mod tests {
         }
     }
 
+    struct MovedHead {
+        reconciled: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ScmProvider for MovedHead {
+        async fn fetch_head_sha(&self) -> anyhow::Result<String> {
+            Ok("other-head".into())
+        }
+        async fn fetch_diff_with_limit(&self, _: usize) -> anyhow::Result<(String, bool)> {
+            Ok((String::new(), false))
+        }
+        async fn reconcile_review_comments(
+            &self,
+            _head: &str,
+            _desired: &[ReviewCommentDraft],
+        ) -> anyhow::Result<()> {
+            self.reconciled
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_moved_head_blocks_publication_before_inline_comments() {
+        let scm = MovedHead {
+            reconciled: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let candidate = sample("en-US");
+        assert!(publish_candidate(&candidate, &scm, None).await.is_err());
+        assert_eq!(scm.reconciled.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     /// Fails the first check creation, as a transient API error would.
     struct FlakyChecks {
         calls: std::sync::atomic::AtomicUsize,
@@ -471,17 +506,15 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn a_published_review_is_recorded_with_its_usage_despite_a_transient_failure() {
+    async fn a_failed_published_check_is_not_retried() {
         let scm = FlakyChecks {
             calls: std::sync::atomic::AtomicUsize::new(0),
             recorded: std::sync::Mutex::new(Vec::new()),
         };
         let candidate = sample("en-US");
         record_published(&candidate, &scm, "Published.").await;
-        let recorded = scm.recorded.lock().unwrap().clone();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].0, "success");
-        assert!(recorded[0].1.contains(&candidate.usage.marker()));
+        assert_eq!(scm.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(scm.recorded.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

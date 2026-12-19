@@ -14,6 +14,14 @@ pub struct CandidateCheckRun {
     pub external_id: Option<String>,
     #[serde(default)]
     pub output: CheckRunOutput,
+    #[serde(default)]
+    pub app: Option<CheckRunApp>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CheckRunApp {
+    #[serde(default)]
+    pub slug: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -303,6 +311,15 @@ impl GitHubClient {
     ) -> anyhow::Result<Vec<CandidateCheckRun>> {
         const PAGE_SIZE: usize = 100;
         const MAX_PAGES: usize = 10;
+        let own_app_slugs: Vec<String> = super::fallback_bot_logins()
+            .into_iter()
+            .map(|login| {
+                login
+                    .strip_suffix("[bot]")
+                    .unwrap_or(&login)
+                    .to_ascii_lowercase()
+            })
+            .collect();
         let mut runs = Vec::new();
         let mut complete = false;
         for page in 1..=MAX_PAGES {
@@ -324,7 +341,18 @@ impl GitHubClient {
                 .await
                 .context("failed to parse candidate checks")?;
             let end_of_page = list.check_runs.len() < PAGE_SIZE;
-            runs.extend(list.check_runs);
+            // Only checks published by Cururu's own app count; another app can
+            // reuse the same check name and forge usage markers or candidates.
+            runs.extend(list.check_runs.into_iter().filter(|run| {
+                run.app
+                    .as_ref()
+                    .and_then(|app| app.slug.as_deref())
+                    .is_some_and(|slug| {
+                        own_app_slugs
+                            .iter()
+                            .any(|own| slug.eq_ignore_ascii_case(own))
+                    })
+            }));
             if end_of_page {
                 complete = true;
                 break;
@@ -555,14 +583,14 @@ mod tests {
             .await;
         for (sha, record) in [("c1", &first), ("c2", &second)] {
             let markers = if sha == "c1" {
-                format!("{} {}", record.marker(), foreign.marker())
+                format!("{}\n{}", record.marker(), foreign.marker())
             } else {
                 record.marker()
             };
             Mock::given(method("GET"))
                 .and(path(format!("/repos/owner/repo/commits/{sha}/check-runs")))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "check_runs": [{"id": 1, "output": {"summary": format!("text {markers}")}}]
+                    "check_runs": [{"id": 1, "output": {"summary": format!("text\n{markers}")}, "app": {"slug": "cururu"}}]
                 })))
                 .mount(&server)
                 .await;
@@ -677,7 +705,9 @@ mod tests {
     #[tokio::test]
     async fn candidate_check_list_reads_later_pages() {
         let server = MockServer::start().await;
-        let runs: Vec<_> = (0..100).map(|id| serde_json::json!({"id": id})).collect();
+        let runs: Vec<_> = (0..100)
+            .map(|id| serde_json::json!({"id": id, "app": {"slug": "cururu"}}))
+            .collect();
         Mock::given(method("GET"))
             .and(path("/repos/owner/repo/commits/head/check-runs"))
             .and(query_param("page", "1"))
@@ -691,7 +721,7 @@ mod tests {
             .and(path("/repos/owner/repo/commits/head/check-runs"))
             .and(query_param("page", "2"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "check_runs": [{"id": 100}]
+                "check_runs": [{"id": 100, "app": {"slug": "cururu"}}]
             })))
             .expect(1)
             .mount(&server)
@@ -701,6 +731,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(checks.len(), 101);
+    }
+
+    #[tokio::test]
+    async fn candidate_checks_ignore_another_app_with_the_same_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/commits/head/check-runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "check_runs": [
+                    {"id": 1, "external_id": "own", "app": {"slug": "cururu"}},
+                    {"id": 2, "external_id": "foreign", "app": {"slug": "other-app"}},
+                    {"id": 3, "external_id": "missing"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let checks = client(&server)
+            .list_candidate_check_runs("head")
+            .await
+            .unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].external_id.as_deref(), Some("own"));
     }
 
     #[tokio::test]

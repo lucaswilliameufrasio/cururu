@@ -131,6 +131,9 @@ fn load_sarif_paths(
     Ok(findings)
 }
 
+const MAX_ANALYSIS_WALK_ENTRIES: usize = 20_000;
+const MAX_ANALYSIS_WALK_DEPTH: usize = 64;
+
 fn expand_paths(patterns: &[String]) -> anyhow::Result<Vec<PathBuf>> {
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
@@ -140,11 +143,12 @@ fn expand_paths(patterns: &[String]) -> anyhow::Result<Vec<PathBuf>> {
     let matcher = builder.build()?;
     for pattern in patterns {
         let direct = PathBuf::from(pattern);
-        if direct.is_file() {
+        if std::fs::symlink_metadata(&direct).is_ok_and(|metadata| metadata.file_type().is_file()) {
             files.push(direct);
         }
     }
-    collect_files(Path::new("."), &matcher, &mut files)?;
+    let mut seen = 0usize;
+    collect_files(Path::new("."), &matcher, &mut files, &mut seen, 0)?;
     files.sort();
     files.dedup();
     Ok(files)
@@ -154,15 +158,33 @@ fn collect_files(
     directory: &Path,
     matcher: &globset::GlobSet,
     files: &mut Vec<PathBuf>,
+    seen: &mut usize,
+    depth: usize,
 ) -> anyhow::Result<()> {
+    if depth > MAX_ANALYSIS_WALK_DEPTH {
+        anyhow::bail!(
+            "analyzer evidence path walk exceeds the depth limit of {MAX_ANALYSIS_WALK_DEPTH}"
+        );
+    }
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        *seen += 1;
+        if *seen > MAX_ANALYSIS_WALK_ENTRIES {
+            anyhow::bail!(
+                "analyzer evidence path walk exceeds {MAX_ANALYSIS_WALK_ENTRIES} entries; use narrower analyzer paths"
+            );
+        }
+        let file_type = entry.file_type()?;
         let path = entry.path();
-        if path.is_dir() {
-            collect_files(&path, matcher, files)?;
-        } else if matcher.is_match(&path) {
+        if file_type.is_dir() {
+            collect_files(&path, matcher, files, seen, depth + 1)?;
+        } else if file_type.is_file() && matcher.is_match(&path) {
             files.push(path);
         }
+        // Symlinks are skipped, never followed.
     }
     Ok(())
 }
@@ -173,6 +195,31 @@ mod tests {
     use crate::config::GitHubConfig;
     use crate::github::GitHubClient;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn analysis_path_walk_skips_symlinks_and_is_bounded() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("secret.json");
+        std::fs::write(&secret, "{}").unwrap();
+        std::fs::write(dir.path().join("own.json"), "{}").unwrap();
+        symlink(&secret, dir.path().join("linked.json")).unwrap();
+        let mut builder = GlobSetBuilder::new();
+        builder.add(globset::Glob::new("**/*.json").unwrap());
+        let matcher = builder.build().unwrap();
+        let mut files = Vec::new();
+        let mut seen = 0usize;
+        collect_files(dir.path(), &matcher, &mut files, &mut seen, 0).unwrap();
+        assert_eq!(files, [dir.path().join("own.json")]);
+        let mut files = Vec::new();
+        let mut seen = 19_999usize;
+        let error = collect_files(dir.path(), &matcher, &mut files, &mut seen, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exceeds 20000 entries"), "{error}");
+    }
 
     #[test]
     fn analysis_input_rejects_oversized_and_invalid_utf8() {

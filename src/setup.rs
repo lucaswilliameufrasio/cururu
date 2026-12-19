@@ -409,6 +409,34 @@ fn print_auto_approval(config: &AppConfig, shared_base: bool) {
     }
 }
 
+/// Where `status` runs when no hosted repository is configured: the local
+/// Git checkout path and its `origin` remote, if any; otherwise the directory.
+fn repository_location(dir: &Path) -> String {
+    let git = |args: &[&str]| -> Option<String> {
+        let output = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    if let Some(root) = git(&["rev-parse", "--show-toplevel"]) {
+        return git(&["remote", "get-url", "origin"]).map_or_else(
+            || format!("{root} (local Git checkout)"),
+            |origin| format!("{root} (origin: {origin})"),
+        );
+    }
+    format!("{} (not a Git repository)", dir.display())
+}
+
+#[allow(clippy::too_many_lines)]
 pub fn status(path: &Path) -> anyhow::Result<()> {
     let mut config = AppConfig::from_local_env()?;
     let raw = match std::fs::read_to_string(path) {
@@ -418,15 +446,23 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
     };
     let shared = match &raw {
         Some(raw) => {
-            config.merge_toml_str(raw)?;
-            AppConfig::shared_base_from_toml(raw)?
+            let shared = AppConfig::shared_base_from_toml(raw)?;
+            // The shared base is not loaded here: check this file as one
+            // layer, which may leave fields such as allowed_models to the base.
+            if shared.is_some() {
+                config.merge_toml_layer(raw)?;
+            } else {
+                config.merge_toml_str(raw)?;
+            }
+            shared
         }
         None => None,
     };
     let repository = if config.source_control.repository.is_empty() {
-        "(unknown repository)"
+        let cwd = std::env::current_dir().context("failed to determine current directory")?;
+        repository_location(&cwd)
     } else {
-        config.source_control.repository.as_str()
+        config.source_control.repository.clone()
     };
     println!("Cururu status for {repository}");
     match (&raw, &shared) {
@@ -442,6 +478,29 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
             shared.describe_reference()
         ),
         (Some(_), None) => println!("  Configuration: {}", path.display()),
+    }
+    println!(
+        "  Review sources: local, codebase and files read disk or local Git without a token or network; only source pr needs a GitHub token"
+    );
+    if shared.is_none()
+        && let Some(routing) = &mut config.review.model_routing
+    {
+        routing.allowed_models_source = Some("the repository file .cururu.toml".into());
+    }
+    // The check a review makes before any model call; with a shared base it
+    // runs only when this file declares the list (the base is not loaded).
+    crate::model_routing::check_configuration(&config)?;
+    match (&config.review.model_routing, &shared) {
+        (Some(routing), _) => println!(
+            "  Model routing: {} allowed model(s), {} rule(s); default model {} is allowed",
+            routing.allowed_models.len(),
+            routing.rules.len(),
+            config.configured_model
+        ),
+        (None, Some(_)) => println!(
+            "  Model routing: not set in this file; the shared configuration may set it (check `cururu print-config`)"
+        ),
+        (None, None) => println!("  Model routing: off"),
     }
     let review = &config.review;
     println!(
@@ -634,6 +693,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn status_names_the_local_checkout_and_origin_outside_github() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(dir.path())
+                    .args(args)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?}"
+            );
+        };
+        run(&["init", "-q"]);
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let location = super::repository_location(&root);
+        assert!(location.contains(&root.display().to_string()), "{location}");
+        assert!(location.contains("local Git checkout"), "{location}");
+        run(&["remote", "add", "origin", "git@github.com:owner/demo.git"]);
+        let location = super::repository_location(&root);
+        assert!(
+            location.contains("origin: git@github.com:owner/demo.git"),
+            "{location}"
+        );
+        let plain = tempfile::tempdir().unwrap();
+        let location = super::repository_location(plain.path());
+        assert!(
+            location.contains(&plain.path().display().to_string()),
+            "{location}"
+        );
+        assert!(location.contains("not a Git repository"), "{location}");
+    }
+
     #[tokio::test]
     async fn preview_never_writes_and_existing_section_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -649,5 +746,36 @@ mod tests {
                 .is_err()
         );
         status(&path).unwrap();
+    }
+
+    #[test]
+    fn status_accepts_routing_rules_that_inherit_allowed_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".cururu.toml");
+        std::fs::write(
+            &path,
+            "version = 1\n[config]\nbase = \"org/shared\"\nbase_ref = \"main\"\nbase_path = \"cururu.toml\"\n[[review.model_routing.rules]]\nid = \"docs\"\nmodel = \"x/cheap\"\nall_paths = [\"docs/**\"]\n",
+        )
+        .unwrap();
+        status(&path).unwrap();
+    }
+
+    #[test]
+    fn status_rejects_a_default_model_outside_allowed_models() {
+        // The default model is checked first, whatever LLM_MODEL holds.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".cururu.toml");
+        std::fs::write(
+            &path,
+            "version = 1\n[provider]\nmodel = \"foo/not-allowed\"\n[review.model_routing]\nallowed_models = [\"x/allowed\"]\n",
+        )
+        .unwrap();
+        let error = status(&path).unwrap_err().to_string();
+        assert!(error.contains("foo/not-allowed"), "{error}");
+        assert!(error.contains("allowed_models (x/allowed"), "{error}");
+        assert!(
+            error.contains("declared in the repository file .cururu.toml"),
+            "{error}"
+        );
     }
 }
