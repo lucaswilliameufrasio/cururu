@@ -73,10 +73,9 @@ async fn config_at(
     if !github.user_can_review(login).await? {
         return Ok(None);
     }
-    anyhow::ensure!(
-        !config.llm.api_key.is_empty(),
-        "LLM_API_KEY is required by the Cururu GitHub App worker"
-    );
+    config.require_llm_api_key().map_err(|error| {
+        error.context("LLM credentials are required by the Cururu GitHub App worker")
+    })?;
     let revision = match revision {
         Some(revision) => revision,
         None => github.default_branch_head().await?,

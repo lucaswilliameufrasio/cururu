@@ -835,12 +835,39 @@ impl GitHubClient {
 
     /// Match a comment user against Cururu's own identity.
     ///
-    /// Prefers the authenticated login when available; otherwise matches bots
-    /// whose comments carry the exclusive Cururu marker.
+    /// Prefers the authenticated login when available; otherwise requires the
+    /// bot login this process can identify (the GitHub App slug, or the
+    /// Actions bot). Without one, fail closed instead of trusting any bot.
     fn user_is_cururu(user: Option<&ScmIdentity>, own_login: Option<&str>) -> bool {
-        let user_login = user.map(|u| u.login.as_str());
-        let is_bot = user.is_some_and(|u| u.kind == "Bot");
-        own_login.is_some_and(|own| user_login == Some(own)) || (own_login.is_none() && is_bot)
+        let fallbacks = fallback_bot_logins();
+        let Some(user) = user else {
+            return false;
+        };
+        if let Some(own) = own_login {
+            return user.login.eq_ignore_ascii_case(own);
+        }
+        user.kind == "Bot"
+            && fallbacks
+                .iter()
+                .any(|bot| user.login.eq_ignore_ascii_case(bot))
+    }
+
+    #[cfg(test)]
+    fn user_is_cururu_with(
+        user: Option<&ScmIdentity>,
+        own_login: Option<&str>,
+        fallback_bot: Option<&str>,
+    ) -> bool {
+        let Some(user) = user else {
+            return false;
+        };
+        if let Some(own) = own_login {
+            return user.login.eq_ignore_ascii_case(own);
+        }
+        let Some(bot) = fallback_bot.filter(|bot| !bot.is_empty()) else {
+            return false;
+        };
+        user.kind == "Bot" && user.login.eq_ignore_ascii_case(bot)
     }
 
     pub(crate) fn comment_is_cururu(comment: &ReviewComment, own_login: Option<&str>) -> bool {
@@ -848,7 +875,7 @@ impl GitHubClient {
             && comment
                 .body
                 .as_deref()
-                .is_some_and(|b| b.contains(output::finding_marker()))
+                .is_some_and(|b| b.starts_with(output::finding_marker()))
     }
 
     fn issue_comment_is_cururu(comment: &IssueComment, own_login: Option<&str>) -> bool {
@@ -856,7 +883,7 @@ impl GitHubClient {
             && comment
                 .body
                 .as_deref()
-                .is_some_and(|b| b.contains(output::marker()))
+                .is_some_and(|b| b.starts_with(output::marker()))
     }
 
     #[allow(dead_code)]
@@ -1447,32 +1474,36 @@ impl GitHubClient {
             line,
             subject_type,
         };
-        retry_with_backoff(
-            || async {
-                let resp = self
-                    .client
-                    .post(&url)
-                    .timeout(Duration::from_secs(15))
-                    .header("Accept", "application/vnd.github+json")
-                    .header("X-GitHub-Api-Version", "2026-03-10")
-                    .bearer_auth(&self.cfg.token)
-                    .json(&payload)
-                    .send()
-                    .await
-                    .context("failed to send create review comment request")?;
-                let status = resp.status();
-                if !status.is_success() {
-                    let detail = resp
-                        .text()
-                        .await
-                        .unwrap_or_else(|_| "(unreadable body)".to_string());
-                    anyhow::bail!("failed to create review comment ({status}): {detail}");
+        // Not retried: a lost response may already have created the comment.
+        let mut resp = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(15))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2026-03-10")
+            .bearer_auth(&self.cfg.token)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "review comment submission outcome is unknown; check the PR before retrying"
+                )
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = read_response_prefix(&mut resp, 4096).await;
+            let detail = self.safe_provider_detail(&String::from_utf8_lossy(&body));
+            anyhow::bail!(
+                "failed to create review comment ({status}){}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
                 }
-                Ok(())
-            },
-            3,
-        )
-        .await
+            );
+        }
+        Ok(())
     }
 
     pub async fn create_pending_formal_review(
@@ -1563,35 +1594,45 @@ impl GitHubClient {
         marker: &str,
         bot_login: &str,
     ) -> anyhow::Result<bool> {
-        let url = format!(
-            "{}/repos/{}/{}/pulls/{}/reviews?per_page=100",
-            self.cfg.api_url, self.cfg.owner, self.cfg.repo, self.cfg.pr_number
-        );
-        let reviews: Vec<PullRequestReview> = self
-            .client
-            .get(&url)
-            .timeout(Duration::from_secs(15))
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2026-03-10")
-            .bearer_auth(&self.cfg.token)
-            .send()
-            .await
-            .context("failed to list pull request reviews")?
-            .error_for_status()
-            .context("GitHub rejected pull request review listing")?
-            .json()
-            .await
-            .context("invalid pull request review list")?;
-        Ok(reviews.iter().any(|review| {
-            review
-                .body
-                .as_deref()
-                .is_some_and(|body| body.contains(marker))
-                && review
-                    .user
-                    .as_ref()
-                    .is_some_and(|user| user.login.eq_ignore_ascii_case(bot_login))
-        }))
+        const PAGE_SIZE: usize = 100;
+        const MAX_PAGES: usize = 100;
+        for page in 1..=MAX_PAGES {
+            let url = format!(
+                "{}/repos/{}/{}/pulls/{}/reviews?per_page={PAGE_SIZE}&page={page}",
+                self.cfg.api_url, self.cfg.owner, self.cfg.repo, self.cfg.pr_number
+            );
+            let reviews: Vec<PullRequestReview> = self
+                .client
+                .get(&url)
+                .timeout(Duration::from_secs(15))
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2026-03-10")
+                .bearer_auth(&self.cfg.token)
+                .send()
+                .await
+                .context("failed to list pull request reviews")?
+                .error_for_status()
+                .context("GitHub rejected pull request review listing")?
+                .json()
+                .await
+                .context("invalid pull request review list")?;
+            if reviews.iter().any(|review| {
+                review
+                    .body
+                    .as_deref()
+                    .is_some_and(|body| output::contains_marker_line(body, marker))
+                    && review
+                        .user
+                        .as_ref()
+                        .is_some_and(|user| user.login.eq_ignore_ascii_case(bot_login))
+            }) {
+                return Ok(true);
+            }
+            if reviews.len() < PAGE_SIZE {
+                return Ok(false);
+            }
+        }
+        anyhow::bail!("pull request reviews exceed the supported pagination limit")
     }
 
     /// Attempt to request the Cururu App bot as a reviewer. GitHub documents
@@ -1724,7 +1765,7 @@ impl GitHubClient {
                     && comment
                         .body
                         .as_deref()
-                        .is_some_and(|value| value.contains(marker))
+                        .is_some_and(|value| value.lines().any(|line| line.starts_with(marker)))
                 {
                     return self.update_issue_comment(comment.id, body).await;
                 }
@@ -1740,12 +1781,13 @@ impl GitHubClient {
         let comments = self.list_issue_comments().await?;
         let own_login = self.current_login().await;
         let state = format!("<!-- cururu:state:v1 head={head_sha} -->");
+        let legacy = format!("{}{state}", output::marker());
         Ok(comments.iter().any(|comment| {
             Self::issue_comment_is_cururu(comment, own_login.as_deref())
                 && comment
                     .body
                     .as_deref()
-                    .is_some_and(|body| body.contains(&state))
+                    .is_some_and(|body| summary_header_matches(body, &state, &legacy))
         }))
     }
 
@@ -1777,7 +1819,7 @@ impl GitHubClient {
                 && comment
                     .body
                     .as_deref()
-                    .is_some_and(|body| body.contains(&marker))
+                    .is_some_and(|body| output::contains_marker_line(body, &marker))
         });
         if exists {
             return Ok(());
@@ -1900,34 +1942,36 @@ impl GitHubClient {
             "{}/repos/{}/{}/issues/{}/comments",
             self.cfg.api_url, self.cfg.owner, self.cfg.repo, self.cfg.pr_number
         );
-        retry_with_backoff(
-            || async {
-                let resp = self
-                    .client
-                    .post(&url)
-                    .timeout(Duration::from_secs(15))
-                    .header("Accept", "application/vnd.github+json")
-                    .header("X-GitHub-Api-Version", "2026-03-10")
-                    .bearer_auth(&self.cfg.token)
-                    .json(&CreateIssueComment { body })
-                    .send()
-                    .await
-                    .context("failed to send create comment request")?;
-                let status = resp.status();
-                if !status.is_success() {
-                    let detail = resp
-                        .text()
-                        .await
-                        .unwrap_or_else(|_| "(unreadable body)".to_string());
-                    anyhow::bail!(
-                        "failed to create GitHub PR summary comment ({status}): {detail}"
-                    );
+        // Not retried: a lost response may already have created the comment.
+        let mut resp = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(15))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2026-03-10")
+            .bearer_auth(&self.cfg.token)
+            .json(&CreateIssueComment { body })
+            .send()
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "comment submission outcome is unknown; check the PR before retrying"
+                )
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = read_response_prefix(&mut resp, 4096).await;
+            let detail = self.safe_provider_detail(&String::from_utf8_lossy(&body));
+            anyhow::bail!(
+                "failed to create GitHub PR summary comment ({status}){}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
                 }
-                Ok(())
-            },
-            3,
-        )
-        .await
+            );
+        }
+        Ok(())
     }
 
     /// Never retry: a lost response can mean the comment was already created.
@@ -2191,6 +2235,56 @@ impl ScmProvider for GitHubClient {
     fn is_cururu_review_comment(&self, comment: &ReviewComment, login: Option<&str>) -> bool {
         Self::comment_is_cururu(comment, login)
     }
+}
+
+/// Whether a summary body has `state_marker` where Cururu writes it: on the
+/// second line after the summary marker, or concatenated on the first line in
+/// summaries published before the marker got its own line.
+fn summary_header_matches(body: &str, state_marker: &str, legacy_first_line: &str) -> bool {
+    let mut lines = body.lines();
+    let Some(first) = lines.next().map(str::trim_end) else {
+        return false;
+    };
+    if first == output::marker() {
+        return lines
+            .next()
+            .is_some_and(|line| line.trim_end() == state_marker);
+    }
+    first == legacy_first_line
+}
+
+/// Bot login this process can safely attribute to Cururu when `GET /user`
+/// is unavailable (GitHub App installation tokens and Actions tokens).
+fn fallback_bot_logins() -> Vec<String> {
+    if let Ok(login) = std::env::var("CURURU_BOT_LOGIN") {
+        let login = login.trim();
+        if !login.is_empty()
+            && login.len() <= 100
+            && login
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_[]".contains(c))
+        {
+            return vec![login.to_owned()];
+        }
+    }
+    if let Ok(slug) = std::env::var("GITHUB_APP_SLUG") {
+        let slug = slug.trim().to_ascii_lowercase();
+        if !slug.is_empty()
+            && slug
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return vec![format!("{slug}[bot]")];
+        }
+    }
+    if std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value.eq_ignore_ascii_case("true")) {
+        // The stock Action uses GITHUB_TOKEN; some users supply an App token
+        // without GITHUB_APP_SLUG, whose default Cururu slug is `cururu`.
+        return vec!["github-actions[bot]".into(), "cururu[bot]".into()];
+    }
+    // Local/CLI runs default to the Cururu App's login rather than trusting
+    // any bot carrying a marker.
+    vec!["cururu[bot]".into()]
 }
 
 async fn read_response_prefix(response: &mut reqwest::Response, max_bytes: usize) -> Vec<u8> {
@@ -2667,6 +2761,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(latest, Some(state("newest")));
+    }
+
+    #[tokio::test]
+    async fn summary_has_head_accepts_the_new_line_and_legacy_concatenated_summary() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"login":"cururu[bot]","type":"Bot"})),
+            )
+            .mount(&server)
+            .await;
+        let comments = serde_json::json!([
+            {"id":1,"body":"<!-- cururu:summary -->\n<!-- cururu:state:v1 head=new -->\nbody","user":{"login":"cururu[bot]","type":"Bot"}},
+            {"id":2,"body":"<!-- cururu:summary --><!-- cururu:state:v1 head=legacy -->\nbody","user":{"login":"cururu[bot]","type":"Bot"}},
+            {"id":3,"body":"<!-- cururu:summary -->\nbody\n<!-- cururu:state:v1 head=forged -->","user":{"login":"cururu[bot]","type":"Bot"}},
+        ]);
+        mount_feedback(&server, Vec::new(), comments).await;
+        let client = feedback_client(&server);
+        assert!(client.summary_has_head("new").await.unwrap());
+        assert!(client.summary_has_head("legacy").await.unwrap());
+        assert!(!client.summary_has_head("forged").await.unwrap());
     }
 
     #[tokio::test]
@@ -3306,6 +3423,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn summary_and_inline_comment_creation_fail_once_without_retrying() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/repos/owner/repo/issues/1/comments"))
+            .respond_with(ResponseTemplate::new(500).set_body_string(format!(
+                "{{\"message\":\"upstream failed for token {}\"}}",
+                "fixture-token"
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/repos/owner/repo/pulls/1/comments"))
+            .respond_with(ResponseTemplate::new(502).set_body_string("bad gateway"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new(&GitHubConfig {
+            token: "fixture-token".into(),
+            repository: "owner/repo".into(),
+            owner: "owner".into(),
+            repo: "repo".into(),
+            pr_number: 1,
+            api_url: server.uri(),
+            server_url: "https://github.com".into(),
+        })
+        .unwrap();
+        let issue = client
+            .create_issue_comment("body")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(issue.contains("500"), "{issue}");
+        assert!(!issue.contains("fixture-token"), "{issue}");
+        let inline = client
+            .create_review_comment("head", "a.rs", Some(1), "body")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(inline.contains("502"), "{inline}");
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn confirmed_comment_failure_is_not_retried() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -3872,6 +4033,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn formal_review_exists_reads_later_pages() {
+        let server = MockServer::start().await;
+        let first_page: Vec<_> = (0..100)
+            .map(|_| serde_json::json!({"body":"other", "user":{"login":"someone","type":"User"}}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/pulls/1/reviews"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(first_page)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/pulls/1/reviews"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"body":"<!-- cururu:formal-review:v1 head=abc -->\nCururu", "user":{"login":"cururu[bot]","type":"Bot"}}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new(&GitHubConfig {
+            token: "token".into(),
+            repository: "owner/repo".into(),
+            owner: "owner".into(),
+            repo: "repo".into(),
+            pr_number: 1,
+            api_url: server.uri(),
+            server_url: "https://example.invalid".into(),
+        })
+        .unwrap();
+        assert!(
+            client
+                .formal_review_exists("<!-- cururu:formal-review:v1 head=abc -->", "cururu[bot]")
+                .await
+                .unwrap()
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn failed_formal_review_submission_discards_the_pending_review() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -4036,9 +4238,61 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_bot_with_marker_when_login_unavailable() {
+    fn issue_comment_requires_its_marker_at_the_start() {
+        let user = || {
+            Some(ScmIdentity {
+                login: "cururu[bot]".into(),
+                kind: "Bot".into(),
+            })
+        };
+        let valid = IssueComment {
+            id: 1,
+            body: Some(format!("{}\nbody", output::marker())),
+            user: user(),
+        };
+        assert!(GitHubClient::issue_comment_is_cururu(
+            &valid,
+            Some("cururu[bot]")
+        ));
+        let spliced = IssueComment {
+            id: 2,
+            body: Some(format!("look\n{}", output::marker())),
+            user: user(),
+        };
+        assert!(!GitHubClient::issue_comment_is_cururu(
+            &spliced,
+            Some("cururu[bot]")
+        ));
+        let mention = IssueComment {
+            id: 3,
+            body: Some(format!("reply\n{}", output::marker())),
+            user: user(),
+        };
+        assert!(!GitHubClient::issue_comment_is_cururu(
+            &mention,
+            Some("cururu[bot]")
+        ));
+    }
+
+    #[test]
+    fn falls_back_only_to_the_expected_bot_when_login_is_unavailable() {
         let c = finding_comment("github-actions[bot]", "Bot");
-        assert!(GitHubClient::comment_is_cururu(&c, None));
+        assert!(GitHubClient::user_is_cururu_with(
+            c.user.as_ref(),
+            None,
+            Some("github-actions[bot]")
+        ));
+        let other = finding_comment("other[bot]", "Bot");
+        assert!(!GitHubClient::user_is_cururu_with(
+            other.user.as_ref(),
+            None,
+            Some("github-actions[bot]")
+        ));
+        assert!(!GitHubClient::user_is_cururu_with(
+            c.user.as_ref(),
+            None,
+            None
+        ));
     }
 
     #[test]

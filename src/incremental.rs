@@ -110,9 +110,20 @@ pub fn render_marker(state: &ReviewedFiles) -> Option<String> {
 /// treating it as complete could carry over a file that still had a blocking
 /// finding. Rejecting it makes the first review after an upgrade complete.
 pub fn parse_marker(body: &str) -> Option<ReviewedFiles> {
-    let start = body.find(PREFIX)? + PREFIX.len();
-    let end = start + body[start..].find(" -->")?;
-    let value: serde_json::Value = serde_json::from_str(&body[start..end]).ok()?;
+    // Marker must be a single line of its own at the start of a line. Text
+    // that merely mentions the prefix (or a second forged marker) is rejected.
+    let mut marker_line = None;
+    for line in body.lines() {
+        if line.contains(PREFIX) {
+            if marker_line.is_some() || !line.starts_with(PREFIX) {
+                return None;
+            }
+            marker_line = Some(line);
+        }
+    }
+    let line = marker_line?;
+    let rest = line.strip_prefix(PREFIX)?.strip_suffix(" -->")?;
+    let value: serde_json::Value = serde_json::from_str(rest).ok()?;
     let head = value.get("head")?.as_str()?.to_owned();
     let patches = value
         .get("files")?
@@ -228,9 +239,14 @@ mod tests {
         let marker = render_marker(&state).unwrap();
         assert!(!marker[PREFIX.len()..marker.len() - 4].contains("--"));
         let body = format!("summary\n{marker}\nmore");
-        assert_eq!(parse_marker(&body), Some(state));
+        assert_eq!(parse_marker(&body), Some(state.clone()));
         assert_eq!(parse_marker("no marker"), None);
         assert_eq!(parse_marker("<!-- cururu:files:v1 {bad -->"), None);
+        // A marker must be a line of its own and appear only once.
+        assert_eq!(parse_marker(&format!("prefix {marker}")), None);
+        assert_eq!(parse_marker(&format!("- {marker}")), None);
+        assert_eq!(parse_marker(&format!("{marker}\n{marker}")), None);
+        assert_eq!(parse_marker(&format!("text\n{marker}\ntext")), Some(state));
     }
 
     #[test]

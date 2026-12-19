@@ -5,6 +5,7 @@ mod analysis;
 mod anthropic;
 mod app;
 mod auto_approval;
+mod bedrock;
 mod codebase;
 mod codebase_action;
 mod commands;
@@ -13,6 +14,7 @@ mod context;
 mod diagnostics;
 mod diff;
 mod evaluation;
+mod files_source;
 mod github;
 mod hosted_approval;
 mod hosted_publication;
@@ -30,6 +32,7 @@ mod retry;
 mod review;
 mod review_input;
 mod review_limit;
+mod review_local;
 mod review_usage;
 mod scm;
 mod setup;
@@ -231,20 +234,27 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         assemble: Option<std::path::PathBuf>,
         /// Review tracked staged and unstaged changes against HEAD, not untracked files.
-        #[arg(long, conflicts_with_all = ["pr", "codebase"], required_unless_present_any = ["pr", "codebase"])]
+        #[arg(long, conflicts_with_all = ["pr", "codebase", "files", "stdin"], required_unless_present_any = ["pr", "codebase", "files", "stdin"])]
         local: bool,
         /// Review the configured hosted change request.
-        #[arg(long, conflicts_with_all = ["local", "codebase"], required_unless_present_any = ["local", "codebase"])]
+        #[arg(long, conflicts_with_all = ["local", "codebase", "files", "stdin"], required_unless_present_any = ["local", "codebase", "files", "stdin"])]
         pr: bool,
         /// Review the committed files at HEAD as existing code, not a change.
-        #[arg(long, conflicts_with_all = ["local", "pr"])]
+        #[arg(long, conflicts_with_all = ["local", "pr", "files", "stdin"])]
         codebase: bool,
+        /// Review explicit files, directories or globs from disk as existing
+        /// code, with or without a Git repository (repeatable).
+        #[arg(long = "files", value_name = "PATH", num_args = 1.., conflicts_with_all = ["local", "pr", "codebase"])]
+        files: Vec<String>,
+        /// Review a pasted snippet read from standard input as existing code.
+        #[arg(long, conflicts_with_all = ["local", "pr", "codebase"])]
+        stdin: bool,
         /// Limit a codebase review to files matching this glob (repeatable).
         #[arg(long = "path")]
         paths: Vec<String>,
         /// Local only: review the committed changes from the merge base of
         /// this branch, tag or commit to --head, as a PR into it shows them.
-        #[arg(long, conflicts_with_all = ["pr", "codebase"])]
+        #[arg(long, conflicts_with_all = ["pr", "codebase", "files", "stdin"])]
         base: Option<String>,
         /// Local only, with --base: the head of the reviewed range (default HEAD).
         #[arg(long, requires = "base")]
@@ -277,6 +287,23 @@ enum Command {
         /// Explicit local manifest tied to the reviewed revision.
         #[arg(long, requires = "sarif")]
         analysis_manifest: Option<std::path::PathBuf>,
+    },
+    /// Review local changes with an external CLI runner (`opencode run`),
+    /// validate and assemble the results, and print the JSON without publishing.
+    ReviewLocal {
+        /// External runner to invoke for each chunk.
+        #[arg(long, value_enum, default_value_t = review_local::Runner::Opencode)]
+        runner: review_local::Runner,
+        /// Model passed to the runner (`opencode run -m <model>`).
+        #[arg(long)]
+        model: String,
+        /// Review the committed changes from the merge base of this branch,
+        /// tag or commit to --head, as a PR into it shows them.
+        #[arg(long)]
+        base: Option<String>,
+        /// With --base: the head of the reviewed range (default HEAD).
+        #[arg(long, requires = "base")]
+        head: Option<String>,
     },
     /// Review local changes or a hosted PR using the configured API, without publishing.
     ApiReview {
@@ -421,24 +448,6 @@ async fn main() -> anyhow::Result<()> {
             );
         }
     }
-    if !matches!(
-        cli.command,
-        Command::Mcp
-            | Command::PrepareReview { .. }
-            | Command::AgentReview { .. }
-            | Command::ApiReview { .. }
-            | Command::PublishAgentReview { .. }
-            | Command::ApproveHostedReview { .. }
-            | Command::InstallMcp { .. }
-            | Command::InstallSkill { .. }
-            | Command::CheckMcp { .. }
-            | Command::PreviewMcpMerge { .. }
-            | Command::UpdateCodexMcp { .. }
-            | Command::WriteMcpMerge { .. }
-            | Command::UpdateJsoncMcp { .. }
-    ) {
-        dotenvy::dotenv().ok();
-    }
     fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -458,6 +467,20 @@ async fn main() -> anyhow::Result<()> {
             target: SetupTarget::AutoApproval { write },
         } => return setup::auto_approval(std::path::Path::new(".cururu.toml"), *write, true).await,
         Command::Status => return setup::status(std::path::Path::new(".cururu.toml")),
+        Command::ReviewLocal {
+            runner,
+            model,
+            base,
+            head,
+        } => {
+            return Box::pin(review_local::run_local(
+                *runner,
+                model,
+                base.as_deref(),
+                head.as_deref(),
+            ))
+            .await;
+        }
         Command::ReviewCodebase => return codebase_action::review().await,
         // A codebase report has no change request, so it is published before
         // the change-request configuration is loaded.
@@ -523,6 +546,8 @@ async fn main() -> anyhow::Result<()> {
             assemble,
             local,
             codebase,
+            files,
+            stdin,
             paths,
             base,
             head,
@@ -530,9 +555,16 @@ async fn main() -> anyhow::Result<()> {
             analysis_manifest,
             ..
         } => {
+            let snippet = if *stdin {
+                Some(read_stdin_snippet()?)
+            } else {
+                None
+            };
             let target = ReviewTarget::from_flags(
                 *local,
                 *codebase,
+                files,
+                snippet,
                 paths,
                 base.as_deref(),
                 head.as_deref(),
@@ -579,15 +611,32 @@ async fn main() -> anyhow::Result<()> {
                 "sending source code requires --confirm-send; inspect prepare-review first"
             );
             let target = if *pr {
-                ReviewTarget::from_flags(false, false, paths, base.as_deref(), head.as_deref())?
+                ReviewTarget::from_flags(
+                    false,
+                    false,
+                    &[],
+                    None,
+                    paths,
+                    base.as_deref(),
+                    head.as_deref(),
+                )?
             } else {
-                ReviewTarget::from_flags(true, *codebase, paths, base.as_deref(), head.as_deref())?
+                ReviewTarget::from_flags(
+                    true,
+                    *codebase,
+                    &[],
+                    None,
+                    paths,
+                    base.as_deref(),
+                    head.as_deref(),
+                )?
             };
             let (config, mut prepared) = prepare_api_review(&target).await?;
             if let (Some(sarif), Some(manifest)) = (sarif, analysis_manifest) {
                 review_input::attach_local_analysis(&mut prepared, sarif, manifest)?;
             }
             config.require_llm_api_key()?;
+            crate::model_routing::check_configuration(&config)?;
             if let Some(expected) = expected_snapshot {
                 anyhow::ensure!(
                     expected == &prepared.snapshot_sha256,
@@ -802,6 +851,8 @@ async fn main() -> anyhow::Result<()> {
             }
             Err(error) => return Err(error).context("failed to read .cururu.toml"),
         }
+        // The same check a review makes before any model call.
+        model_routing::check_configuration(&config)?;
         print_redacted_config(&config);
         return Ok(());
     }
@@ -846,6 +897,7 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 println!("No .cururu.toml found at the trusted base commit.");
             }
+            model_routing::check_configuration(&config)?;
             print_redacted_config(&config);
             return Ok(());
         }
@@ -868,6 +920,7 @@ async fn main() -> anyhow::Result<()> {
         | Command::Status
         | Command::ReviewCodebase
         | Command::PrepareReview { .. }
+        | Command::ReviewLocal { .. }
         | Command::AgentReview { .. }
         | Command::ApiReview { .. }
         | Command::PublishAgentReview { .. }
@@ -1100,28 +1153,39 @@ pub(crate) struct ApiReviewRun {
 
 /// Review every chunk of `prepared` with the configured provider, retrying
 /// inconsistent or cut-off chunks; the caller assembles and revalidates.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn review_with_api(
     config: &AppConfig,
     prepared: &review_input::PreparedReview,
 ) -> anyhow::Result<ApiReviewRun> {
     review_input::ensure_reviewable(prepared)?;
+    // Reject a configured model outside `allowed_models` before any model
+    // call. Advisory api-review also applies routing rules; codebase reviews
+    // only enforce the list (their selection is already filtered).
+    let routed_config;
+    let config = if prepared.source == "codebase" {
+        crate::model_routing::check_configuration(config)?;
+        config
+    } else {
+        let model_choice = crate::model_routing::resolve_advisory(config, &prepared.routing_input)?;
+        routed_config = model_choice
+            .as_ref()
+            .and_then(|choice| crate::model_routing::apply(config, choice));
+        routed_config.as_ref().unwrap_or(config)
+    };
     let evidence = serde_json::json!({"repository_context":prepared.repository_context, "prior_feedback":prepared.prior_feedback, "analyzer_evidence":prepared.analyzer_evidence, "suggested_changes":prepared.policy.suggested_changes});
     let evidence_text = serde_json::to_string(&evidence)?;
     anyhow::ensure!(
         evidence_text.len() <= 768 * 1024,
         "review evidence exceeds byte limit"
     );
-    let agent: Box<dyn cururu_engine::ReviewAgent> = if matches!(
-        config.llm.provider,
-        config::LlmProvider::Anthropic
-    ) {
-        Box::new(anthropic::AnthropicAgent::new(
-            &config.llm,
-            prepared.review_instructions.into(),
-            Some(
-                serde_json::json!({"preferences":prepared.review_preferences, "evidence":evidence}),
-            ),
-        )?)
+    let native = agent::native_agent(
+        &config.llm,
+        || prepared.review_instructions.into(),
+        Some(serde_json::json!({"preferences":prepared.review_preferences, "evidence":evidence})),
+    )?;
+    let agent: Box<dyn cururu_engine::ReviewAgent> = if let Some(native) = native {
+        native
     } else {
         Box::new(
             cururu_engine::OpenAiCompatibleAgent::new(
@@ -1213,6 +1277,11 @@ pub(crate) enum ReviewTarget {
         root: std::path::PathBuf,
         paths: Vec<String>,
     },
+    Files {
+        root: std::path::PathBuf,
+        paths: Vec<String>,
+        content: Option<files_source::Snippet>,
+    },
 }
 
 /// A local review: the repository directory and, optionally, a commit range.
@@ -1227,9 +1296,12 @@ pub(crate) struct LocalTarget {
 impl ReviewTarget {
     /// clap counts a boolean flag's default as present, so `requires` cannot
     /// tie `--path` to `--codebase`; reject a path filter here instead.
+    #[allow(clippy::too_many_arguments)]
     fn from_flags(
         local: bool,
         codebase: bool,
+        files: &[String],
+        content: Option<files_source::Snippet>,
         paths: &[String],
         base: Option<&str>,
         head: Option<&str>,
@@ -1242,7 +1314,22 @@ impl ReviewTarget {
             (local && !codebase) || (base.is_none() && head.is_none()),
             "--base and --head select a local commit range; use them with a local review"
         );
-        Ok(if codebase {
+        let uses_files = !files.is_empty() || content.is_some();
+        anyhow::ensure!(
+            uses_files || (local || codebase || base.is_none()),
+            "--local, --codebase, --pr or --files/--stdin is required"
+        );
+        anyhow::ensure!(
+            !uses_files || base.is_none(),
+            "--base and --head select a local commit range; they do not apply to --files/--stdin"
+        );
+        Ok(if uses_files {
+            Self::Files {
+                root: ".".into(),
+                paths: files.to_vec(),
+                content,
+            }
+        } else if codebase {
             Self::Codebase {
                 root: ".".into(),
                 paths: paths.to_vec(),
@@ -1286,30 +1373,83 @@ async fn prepare_api_review(
                     review_input::resolve_local_range(&target.root, base, target.head.as_deref())
                 })
                 .transpose()?;
+            let mut warnings = Vec::new();
             let config = if let Some(range) = &range {
                 let git = local_git::LocalGit::new(&target.root);
-                let mut config = AppConfig::from_local_env()?;
+                let mut config = AppConfig::from_local_env_without_origin()?;
                 if let Some(raw) = scm::ScmProvider::fetch_config_toml(&git, &range.base).await? {
-                    merge_local_config(&mut config, &raw).await?;
+                    apply_local_config(&mut config, &raw, "local", &mut warnings).await?;
                 }
                 config
             } else {
-                local_review_config(&target.root).await?
+                local_review_config(&target.root, "local", &mut warnings).await?
             };
-            let prepared =
+            let mut prepared =
                 review_input::prepare_local_with_context(&config, &target.root, range.as_ref())
                     .await?;
+            for warning in warnings {
+                review_input::push_warning(&mut prepared, warning);
+            }
+            warn_without_hosted_context(&mut prepared, "local");
             Ok((config, prepared))
         }
         ReviewTarget::Codebase { root, paths } => {
             review_input::ensure_git_repository(root)?;
-            let config = local_review_config(root).await?;
+            let mut warnings = Vec::new();
+            let config = local_review_config(root, "codebase", &mut warnings).await?;
             let local = local_git::LocalGit::new(root);
             let revision = scm::ScmProvider::fetch_head_sha(&local).await?;
-            let prepared = review_input::prepare_codebase(&config, &local, revision, paths).await?;
+            let mut prepared =
+                review_input::prepare_codebase(&config, &local, revision, paths).await?;
+            for warning in warnings {
+                review_input::push_warning(&mut prepared, warning);
+            }
+            warn_without_hosted_context(&mut prepared, "codebase");
+            Ok((config, prepared))
+        }
+        ReviewTarget::Files {
+            root,
+            paths,
+            content,
+        } => {
+            let mut warnings = Vec::new();
+            let config = local_review_config(root, "files", &mut warnings).await?;
+            let collection = files_source::collect(paths, content.as_ref(), &config, root)?;
+            let mut prepared = files_source::prepare_files(&config, root, collection).await?;
+            for warning in warnings {
+                review_input::push_warning(&mut prepared, warning);
+            }
+            warn_without_hosted_context(&mut prepared, "files");
             Ok((config, prepared))
         }
     }
+}
+
+/// Non-PR sources never call GitHub; say in the snapshot that hosted context
+/// (prior feedback, resolved threads and repository URL) was left out.
+fn warn_without_hosted_context(prepared: &mut review_input::PreparedReview, source: &str) {
+    review_input::push_warning(
+        prepared,
+        format!(
+            "contexto hospedado indisponível para a fonte {source}: feedback anterior, threads resolvidas e URL do repositório não foram carregados (apenas a fonte pr usa token ou rede); a revisão segue sem eles"
+        ),
+    );
+}
+
+/// Read a pasted snippet from standard input (bounded before it reaches the
+/// source limits, which apply the configured diff limit and warn if exceeded).
+fn read_stdin_snippet() -> anyhow::Result<files_source::Snippet> {
+    use std::io::Read as _;
+    let mut content = String::new();
+    std::io::stdin()
+        .take(1_048_577)
+        .read_to_string(&mut content)
+        .context("failed to read stdin as UTF-8 text (binary input is not supported on stdin)")?;
+    anyhow::ensure!(content.len() <= 1_048_576, "stdin content exceeds 1 MiB");
+    Ok(files_source::Snippet {
+        name: "stdin".into(),
+        content,
+    })
 }
 
 pub(crate) async fn prepare_review_input(
@@ -1318,19 +1458,83 @@ pub(crate) async fn prepare_review_input(
     Ok(prepare_api_review(target).await?.1)
 }
 
-/// Configuration for a local review in `root`: environment defaults, then
-/// the repository's `.cururu.toml` and, when it names one, its shared base,
-/// merged with the same rules as a hosted review.
-async fn local_review_config(root: &std::path::Path) -> anyhow::Result<AppConfig> {
-    let mut config = AppConfig::from_local_env()?;
+/// Configuration for a non-PR review in `root`: environment defaults (never
+/// inspecting `origin`) and the local `.cururu.toml`. A shared GitHub base is
+/// optional: without an explicit `CURURU_SHARED_CONFIG_TOKEN` it is not
+/// fetched, and if it cannot be loaded the review proceeds with the local
+/// file and a warning. Non-PR sources never require a token or network.
+async fn local_review_config(
+    root: &std::path::Path,
+    source: &str,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<AppConfig> {
+    let mut config = AppConfig::from_local_env_without_origin()?;
     match std::fs::read_to_string(root.join(".cururu.toml")) {
         Ok(raw) => {
-            merge_local_config(&mut config, &raw).await?;
+            apply_local_config(&mut config, &raw, source, warnings).await?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("failed to read local configuration"),
     }
     Ok(config)
+}
+
+async fn apply_local_config(
+    config: &mut AppConfig,
+    raw: &str,
+    source: &str,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    let Some(shared) = AppConfig::shared_base_from_toml(raw)? else {
+        config
+            .merge_toml_str(raw)
+            .context("invalid local .cururu.toml")?;
+        return Ok(());
+    };
+    let token = std::env::var("CURURU_SHARED_CONFIG_TOKEN")
+        .ok()
+        .filter(|token| !token.trim().is_empty());
+    let Some(token) = token else {
+        warnings.push(format!(
+            "configuração base compartilhada {}:{} não foi carregada para a fonte {source}: apenas a fonte pr usa token ou rede; usando apenas o .cururu.toml local",
+            shared.repository, shared.path
+        ));
+        return merge_local_layer_without_shared(config, raw, warnings);
+    };
+    let mut trial = config.clone();
+    match merge_review_config(&mut trial, raw, Some(&token)).await {
+        Ok(_) => {
+            *config = trial;
+        }
+        Err(error) => {
+            warnings.push(format!(
+                "não foi possível carregar a configuração base compartilhada {}:{} para a fonte {source}: {error:#}; a revisão segue sem ela, usando apenas o .cururu.toml local",
+                shared.repository, shared.path
+            ));
+            merge_local_layer_without_shared(config, raw, warnings)?;
+        }
+    }
+    Ok(())
+}
+
+/// Merge `.cururu.toml` alone when its shared base is not loaded. Validate it
+/// as one layer: fields that depend on the base (such as `allowed_models`)
+/// are skipped instead of making the offline review fail hard.
+fn merge_local_layer_without_shared(
+    config: &mut AppConfig,
+    raw: &str,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    config
+        .merge_toml_layer(raw)
+        .context("invalid local .cururu.toml")?;
+    if raw.contains("review.model_routing") && !crate::model_routing::declares_allowed_models(raw) {
+        warnings.push(
+            "as regras de [review.model_routing] do .cururu.toml local dependem de allowed_models da base compartilhada e foram descartadas nesta revisão"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Merge a local `.cururu.toml` into `config`. A shared base is read with
@@ -1383,54 +1587,89 @@ async fn merge_review_config(
     local_raw: &str,
     shared_token: Option<&str>,
 ) -> anyhow::Result<Option<config::SharedConfigSnapshot>> {
-    let mut validation = config.clone();
-    validation.merge_toml_str(local_raw)?;
-    if let Some(shared) = AppConfig::shared_base_from_toml(local_raw)? {
-        let mut shared_github_config = config.source_control.clone();
-        shared_github_config
-            .repository
-            .clone_from(&shared.repository);
-        if let Some(token) = shared_token {
-            shared_github_config.token = token.to_string();
-        }
-        anyhow::ensure!(
-            !shared_github_config.token.is_empty(),
-            "GITHUB_TOKEN or CURURU_SHARED_CONFIG_TOKEN is required to read the shared configuration base"
-        );
-        let shared_github: std::sync::Arc<dyn scm::ScmProvider> = std::sync::Arc::new(
-            github::GitHubClient::from_scm_config(&shared_github_config)?,
-        );
-        // Resolve a branch or tag once: everything after this, including the
-        // pre-publication revalidation, reads this one commit.
-        let shared_commit = shared_github
-            .resolve_repository_ref(&shared.repository, &shared.reference)
-            .await
-            .context("failed to resolve shared config base_ref; verify source-control access")?;
-        let shared_raw = shared_github
-            .fetch_repository_file_at_ref(&shared.repository, &shared.path, &shared_commit)
-            .await
-            .context("failed to load shared config; verify source-control access")?;
-        if AppConfig::shared_base_from_toml(&shared_raw)?.is_some() {
-            anyhow::bail!(
-                "shared configuration cannot extend another base (recursive references are disabled)"
-            );
-        }
-        validation
-            .merge_toml_str(&shared_raw)
-            .context("invalid shared base configuration")?;
-        let effective = AppConfig::compose_toml(&shared_raw, local_raw)?;
-        config.merge_toml_str(&effective)?;
-        Ok(Some(config::SharedConfigSnapshot {
-            source: shared,
-            commit: shared_commit,
-            hash: review::trusted_config_hash(&shared_raw),
-            client: shared_github,
-        }))
-    } else {
+    let Some(shared) = AppConfig::shared_base_from_toml(local_raw)? else {
         config.merge_toml_str(local_raw)?;
-        Ok(None)
+        if let Some(routing) = &mut config.review.model_routing {
+            routing.allowed_models_source = Some(LOCAL_CONFIG_LABEL.into());
+        }
+        return Ok(None);
+    };
+    // Validate the repository file on its own first, so its errors name it.
+    config.clone().merge_toml_layer(local_raw)?;
+    let mut shared_github_config = config.source_control.clone();
+    shared_github_config
+        .repository
+        .clone_from(&shared.repository);
+    if let Some(token) = shared_token {
+        shared_github_config.token = token.to_string();
     }
+    anyhow::ensure!(
+        !shared_github_config.token.is_empty(),
+        "GITHUB_TOKEN or CURURU_SHARED_CONFIG_TOKEN is required to read the shared configuration base"
+    );
+    let shared_github: std::sync::Arc<dyn scm::ScmProvider> = std::sync::Arc::new(
+        github::GitHubClient::from_scm_config(&shared_github_config)?,
+    );
+    // Resolve a branch or tag once: everything after this, including the
+    // pre-publication revalidation, reads this one commit.
+    let shared_commit = shared_github
+        .resolve_repository_ref(&shared.repository, &shared.reference)
+        .await
+        .context("failed to resolve shared config base_ref; verify source-control access")?;
+    let shared_raw = shared_github
+        .fetch_repository_file_at_ref(&shared.repository, &shared.path, &shared_commit)
+        .await
+        .context("failed to load shared config; verify source-control access")?;
+    if AppConfig::shared_base_from_toml(&shared_raw)?.is_some() {
+        anyhow::bail!(
+            "shared configuration cannot extend another base (recursive references are disabled)"
+        );
+    }
+    let label = format!(
+        "the shared base {}:{} at {shared_commit}",
+        shared.repository, shared.path
+    );
+    merge_composed_config(config, &shared_raw, local_raw, &label)?;
+    Ok(Some(config::SharedConfigSnapshot {
+        source: shared,
+        commit: shared_commit,
+        hash: review::trusted_config_hash(&shared_raw),
+        client: shared_github,
+    }))
 }
+
+/// Merge a repository file over its shared base. Each file is validated as
+/// one layer (the base's errors are labelled as such); fields one layer may
+/// leave to the other, such as `review.model_routing.allowed_models`, are
+/// required only in the composed result. Arrays the repository file sets
+/// replace the base's, except the lists [`AppConfig::compose_toml`] unions.
+fn merge_composed_config(
+    config: &mut AppConfig,
+    shared_raw: &str,
+    local_raw: &str,
+    shared_label: &str,
+) -> anyhow::Result<()> {
+    config
+        .clone()
+        .merge_toml_layer(shared_raw)
+        .context("invalid shared base configuration")?;
+    let effective = AppConfig::compose_toml(shared_raw, local_raw)?;
+    config.merge_toml_str(&effective)?;
+    if let Some(routing) = &mut config.review.model_routing {
+        routing.allowed_models_source = Some(
+            if model_routing::declares_allowed_models(local_raw) {
+                LOCAL_CONFIG_LABEL
+            } else {
+                shared_label
+            }
+            .into(),
+        );
+    }
+    Ok(())
+}
+
+/// How errors name the repository's own configuration file.
+const LOCAL_CONFIG_LABEL: &str = "the repository file .cururu.toml";
 
 fn initialize_repository() -> anyhow::Result<()> {
     initialize_repository_at(std::path::Path::new("."))
@@ -1666,6 +1905,14 @@ fn print_redacted_config(config: &AppConfig) {
         config.review.suggestion_detail
     );
     println!("review.comment_mode: {:?}", config.review.comment_mode);
+    match &config.review.model_routing {
+        Some(routing) => {
+            for line in model_routing::describe(routing) {
+                println!("{line}");
+            }
+        }
+        None => println!("review.model_routing: not configured"),
+    }
     println!("policy: {:#?}", config.review.policy);
     println!("context: {:#?}", config.context);
     println!("summary: {:#?}", config.summary);
@@ -1718,6 +1965,203 @@ mod cli_tests {
         ] {
             assert!(!provider_text_allowed(&command(args), false), "{args:?}");
         }
+    }
+
+    const SHARED_WITH_ROUTING: &str = r#"
+version = 1
+
+[provider]
+model = "deepseek/deepseek-v4.1-flash-1214"
+
+[review.model_routing]
+allowed_models = ["deepseek/deepseek-v4.1-flash-1214", "openai/gpt-6.1-terra"]
+"#;
+
+    const LOCAL_RULES_ONLY: &str = r#"
+version = 1
+
+[config]
+base = "org/shared-config"
+base_ref = "main"
+base_path = "configs/cururu/base.toml"
+
+[[review.model_routing.rules]]
+id = "docs"
+model = "openai/gpt-6.1-terra"
+all_paths = ["docs/**"]
+"#;
+
+    fn config_without_model_override() -> crate::AppConfig {
+        let mut config = crate::AppConfig::from_local_env().unwrap();
+        config.model_override = None;
+        config
+    }
+
+    #[test]
+    fn local_routing_rules_inherit_allowed_models_from_the_shared_base() {
+        let mut config = config_without_model_override();
+        // The repository file alone is a valid layer.
+        config.clone().merge_toml_layer(LOCAL_RULES_ONLY).unwrap();
+        super::merge_composed_config(
+            &mut config,
+            SHARED_WITH_ROUTING,
+            LOCAL_RULES_ONLY,
+            "the shared base",
+        )
+        .unwrap();
+        let routing = config.review.model_routing.unwrap();
+        assert_eq!(
+            routing.allowed_models,
+            ["deepseek/deepseek-v4.1-flash-1214", "openai/gpt-6.1-terra"]
+        );
+        assert_eq!(routing.rules[0].id, "docs");
+    }
+
+    #[test]
+    fn allowed_models_missing_from_both_layers_still_fails() {
+        let shared = "version = 1\n[provider]\nmodel = \"openai/gpt-6.1-terra\"\n";
+        let error = super::merge_composed_config(
+            &mut config_without_model_override(),
+            shared,
+            LOCAL_RULES_ONLY,
+            "the shared base",
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("missing field `allowed_models`"),
+            "{message}"
+        );
+        // A repository file without a base keeps the error as well.
+        let standalone = LOCAL_RULES_ONLY.replace("[config]", "[ignored_config]");
+        let standalone: String = standalone
+            .lines()
+            .filter(|line| !line.starts_with("base") && !line.starts_with("[ignored"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let error = config_without_model_override()
+            .merge_toml_str(&standalone)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("missing field `allowed_models`"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_local_allowed_models_list_replaces_the_base_list() {
+        let local = format!(
+            "{LOCAL_RULES_ONLY}\n[review.model_routing]\nallowed_models = [\"openai/gpt-6.1-terra\", \"deepseek/deepseek-v4.1-flash-1214\", \"x/local-only\"]\n"
+        );
+        let mut config = config_without_model_override();
+        super::merge_composed_config(&mut config, SHARED_WITH_ROUTING, &local, "the shared base")
+            .unwrap();
+        assert_eq!(
+            config.review.model_routing.unwrap().allowed_models,
+            [
+                "openai/gpt-6.1-terra",
+                "deepseek/deepseek-v4.1-flash-1214",
+                "x/local-only"
+            ]
+        );
+    }
+
+    #[test]
+    fn local_config_fallback_accepts_rules_only_without_the_shared_base() {
+        let raw = "version = 1\n[config]\nbase = \"org/shared\"\nbase_ref = \"main\"\nbase_path = \"base.toml\"\n[review]\ntone = \"direct\"\n[[review.model_routing.rules]]\nid = \"docs\"\nmodel = \"x/cheap\"\nall_paths = [\"docs/**\"]\n";
+        let mut config = config_without_model_override();
+        let mut warnings = Vec::new();
+        super::merge_local_layer_without_shared(&mut config, raw, &mut warnings).unwrap();
+        assert!(config.review.model_routing.is_none());
+        assert_eq!(config.review.tone, "direct");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("regras de [review.model_routing]")),
+            "{warnings:?}"
+        );
+        // A list declared locally still applies as one layer.
+        let raw_with_list =
+            format!("{raw}\n[review.model_routing]\nallowed_models = [\"x/cheap\"]\n");
+        let mut config = config_without_model_override();
+        let mut warnings = Vec::new();
+        super::merge_local_layer_without_shared(&mut config, &raw_with_list, &mut warnings)
+            .unwrap();
+        assert_eq!(
+            config.review.model_routing.unwrap().allowed_models,
+            ["x/cheap"]
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.contains("descartadas"))
+        );
+    }
+
+    #[test]
+    fn a_default_model_outside_inherited_allowed_models_names_the_shared_base() {
+        let local = format!("{LOCAL_RULES_ONLY}\n[provider]\nmodel = \"foo/not-allowed\"\n");
+        let mut config = config_without_model_override();
+        super::merge_composed_config(
+            &mut config,
+            SHARED_WITH_ROUTING,
+            &local,
+            "the shared base org/shared-config:configs/cururu/base.toml at abc",
+        )
+        .unwrap();
+        let error = crate::model_routing::check_configuration(&config)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("the default model ([provider].model) `foo/not-allowed`"),
+            "{error}"
+        );
+        assert!(
+            error
+                .contains("declared in the shared base org/shared-config:configs/cururu/base.toml"),
+            "{error}"
+        );
+        // print-config shows the list, where it came from and the rules.
+        let lines = crate::model_routing::describe(config.review.model_routing.as_ref().unwrap());
+        assert!(lines[0].starts_with("review.model_routing.allowed_models: [deepseek/deepseek-v4.1-flash-1214, openai/gpt-6.1-terra] (from the shared base"), "{lines:?}");
+        assert_eq!(
+            lines[1],
+            "review.model_routing.rules[0]: id docs, model openai/gpt-6.1-terra, all_paths [docs/**]"
+        );
+        // Declared in the repository file, the error names that file.
+        let own = format!(
+            "{local}\n[review.model_routing]\nallowed_models = [\"openai/gpt-6.1-terra\"]\n"
+        );
+        let mut config = config_without_model_override();
+        super::merge_composed_config(&mut config, SHARED_WITH_ROUTING, &own, "the shared base")
+            .unwrap();
+        let error = crate::model_routing::check_configuration(&config)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("declared in the repository file .cururu.toml"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn prepare_review_accepts_files_and_stdin_flags() {
+        let files =
+            super::Cli::try_parse_from(["cururu", "prepare-review", "--files", "a.rs", "b.rs"])
+                .unwrap();
+        let super::Command::PrepareReview { files, stdin, .. } = files.command else {
+            panic!("expected prepare-review");
+        };
+        assert_eq!(files, ["a.rs", "b.rs"]);
+        assert!(!stdin);
+        let stdin = super::Cli::try_parse_from(["cururu", "prepare-review", "--stdin"]).unwrap();
+        assert!(matches!(
+            stdin.command,
+            super::Command::PrepareReview { stdin: true, .. }
+        ));
+        assert!(
+            super::Cli::try_parse_from(["cururu", "prepare-review", "--local", "--stdin"]).is_err()
+        );
     }
 
     #[test]

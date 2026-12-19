@@ -18,6 +18,7 @@ pub use analysis::AnalysisConfig;
 pub use auto_approval::{AutoApprovalConfig, AutoApprovalMode, AutoApprovalRule, Rereview};
 pub use codebase::CodebaseConfig;
 pub use context::ContextConfig;
+pub use env::env_optional;
 pub use github::GitHubConfig;
 pub use provider::{LlmConfig, LlmProvider};
 pub use publication::PublicationConfig;
@@ -226,6 +227,17 @@ impl AppConfig {
     }
 
     pub fn from_local_env() -> anyhow::Result<Self> {
+        Self::from_local_env_inner(true)
+    }
+
+    /// Environment configuration for a non-PR source: unlike
+    /// [`Self::from_local_env`], never reads the Git `origin` remote.
+    pub fn from_local_env_without_origin() -> anyhow::Result<Self> {
+        Self::from_local_env_inner(false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn from_local_env_inner(inspect_origin: bool) -> anyhow::Result<Self> {
         // Tests that change the environment hold the write side.
         #[cfg(test)]
         let _env = test_env::read();
@@ -234,8 +246,8 @@ impl AppConfig {
                 .context("unsupported CURURU_PROVIDER; refusing to select a different provider")?,
             None => LlmProvider::OpenRouter,
         };
-        let base_url = env::env_optional("LLM_BASE_URL")
-            .unwrap_or_else(|| provider.default_base_url().to_string());
+        let base_url =
+            env::env_optional("LLM_BASE_URL").unwrap_or_else(|| provider.default_base_url());
         let model_override = env::env_optional("LLM_MODEL");
         let model = model_override
             .clone()
@@ -262,7 +274,11 @@ impl AppConfig {
 
         let scm_provider =
             std::env::var("CURURU_SCM_PROVIDER").unwrap_or_else(|_| "github".to_string());
-        let identity = crate::repository::github_identity_from_environment()?;
+        let identity = if inspect_origin {
+            crate::repository::github_identity_from_environment()?
+        } else {
+            crate::repository::github_identity_from_env_vars()?
+        };
         if let Some(identity) = &identity {
             crate::repository::validate_github_adapter(identity, &scm_provider)?;
         }
@@ -475,6 +491,9 @@ impl AppConfig {
     }
 
     pub fn require_llm_api_key(&self) -> anyhow::Result<()> {
+        if self.llm.provider == LlmProvider::Bedrock {
+            return crate::bedrock::check_configuration(&self.llm.api_key);
+        }
         anyhow::ensure!(
             !self.llm.api_key.is_empty(),
             "LLM_API_KEY is required for review generation"
@@ -482,8 +501,20 @@ impl AppConfig {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     pub fn merge_toml_str(&mut self, raw: &str) -> anyhow::Result<()> {
+        self.merge_toml(raw, false)
+    }
+
+    /// Validate one layer of a composed configuration (a repository file that
+    /// extends a shared base, or the base itself): fields that may come from
+    /// the other layer, such as `review.model_routing.allowed_models`, are
+    /// checked only once the layers are composed with [`Self::merge_toml_str`].
+    pub fn merge_toml_layer(&mut self, raw: &str) -> anyhow::Result<()> {
+        self.merge_toml(raw, true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn merge_toml(&mut self, raw: &str, layer: bool) -> anyhow::Result<()> {
         // Environment variables take precedence over the file.
         #[cfg(test)]
         let _env = test_env::read();
@@ -504,7 +535,7 @@ impl AppConfig {
                 self.llm.provider = p;
                 p.default_model().clone_into(&mut self.configured_model);
                 if env::env_optional("LLM_BASE_URL").is_none() {
-                    self.llm.base_url = p.default_base_url().to_string();
+                    self.llm.base_url = p.default_base_url();
                 }
                 if env::env_optional("LLM_MODEL").is_none() {
                     self.llm.model = p.default_model().to_string();
@@ -534,7 +565,9 @@ impl AppConfig {
         }
 
         if let Some(tr) = parsed.review {
-            if let Some(routing) = tr.model_routing {
+            if let Some(routing) = tr.model_routing
+                && !(layer && routing.allowed_models.is_none())
+            {
                 self.review.model_routing = Some(
                     crate::model_routing::ModelRouting::from_toml(routing)
                         .context("invalid [review.model_routing]")?,

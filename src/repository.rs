@@ -204,6 +204,15 @@ pub fn github_host_urls(identity: &RepositoryIdentity) -> (String, String) {
 }
 
 pub fn github_identity_from_environment() -> anyhow::Result<Option<RepositoryIdentity>> {
+    if let Some(identity) = github_identity_from_env_vars()? {
+        return Ok(Some(identity));
+    }
+    RepositoryIdentity::from_origin_remote()
+}
+
+/// Like [`github_identity_from_environment`], but never inspects the `origin`
+/// remote: non-PR review sources must not depend on or contact it.
+pub fn github_identity_from_env_vars() -> anyhow::Result<Option<RepositoryIdentity>> {
     if let Ok(value) = std::env::var("CURURU_REPOSITORY")
         && !value.trim().is_empty()
     {
@@ -220,7 +229,7 @@ pub fn github_identity_from_environment() -> anyhow::Result<Option<RepositoryIde
         }
         return Ok(Some(identity));
     }
-    RepositoryIdentity::from_origin_remote()
+    Ok(None)
 }
 
 pub fn validate_github_adapter(

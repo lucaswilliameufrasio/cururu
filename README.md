@@ -61,18 +61,30 @@ from the merge base. Use `--pr` for hosted PR threads and replies.
 
 `cururu prepare-review --local` emits a bounded JSON snapshot of tracked staged
 and unstaged changes relative to HEAD. It excludes untracked files and lists
-paths ignored by Cururu. `cururu prepare-review --pr` uses the configured GitHub
+paths ignored by Cururu. If the Git index has unmerged entries (`git ls-files
+-u`), preparation fails with a Portuguese error listing the files and asking
+to resolve the conflict and stage the result; a conflicting tree is never sent
+to a reviewer. Conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) in added diff
+lines without unmerged entries do not block: they are reported in the
+snapshot's `warnings` field. `cururu prepare-review --pr` uses the configured GitHub
 change request and checks that its head did not change during collection.
 Both commands only prepare input: they do not call an agent or publish. Their
-output contains source code; treat it as sensitive. When `[config] base` is
-configured, local preparation resolves and merges it with the same rules as
-hosted review. Set `CURURU_SHARED_CONFIG_TOKEN` or a source-control token
-with read access to the shared repository.
+output contains source code; treat it as sensitive. Non-PR sources never
+require a GitHub token, network or the `origin` remote; only `source: "pr"`
+reads GitHub. When `[config] base` is configured in `.cururu.toml`, local
+preparation loads it only if `CURURU_SHARED_CONFIG_TOKEN` is explicitly set; if
+the token is absent or the base cannot be loaded, Cururu proceeds with the
+local `.cururu.toml` alone and reports that in the snapshot's `warnings`.
+Hosted context (prior feedback, resolved threads and repository URL) is not
+loaded for non-PR sources and is likewise reported in `warnings`.
 
 `cururu mcp` offers the same read-only `prepare_review` tool to MCP hosts over
 stdio, plus `validate_review` to check finding shape and anchors against a
 fresh matching effective snapshot hash. `assemble_review` combines exactly one
 validated result for each chunk; incomplete, duplicated or stale results fail.
+The assembled result preserves the model reported by the chunk results: one
+model is kept, distinct models yield `model: "mixed"` with the per-chunk models
+in the summary, and only results that report no model use `external-agent`.
 It strips agent-supplied analyzer provenance and follows the configured policy
 for executable suggestions.
 Validation does not establish correctness or approve
@@ -96,8 +108,31 @@ fails without contacting the server, even when `--confirm-send` is supplied.
 Use `api-review` with your own configured API credentials, or ask your agent to
 use Cururu's MCP tools with the agent's own authentication and permissions.
 
+To run a local review with a chosen agent model without configuring
+`LLM_API_KEY`, use `cururu review-local`:
+
+```sh
+cururu review-local --runner opencode --model opencode-go/deepseek-v4.1-flash
+# optional commit range, like a PR into the base branch:
+cururu review-local --runner opencode --model opencode-go/deepseek-v4.1-flash \
+  --base main --head HEAD
+```
+
+`review-local` prepares the same local snapshot as `prepare-review --local`,
+then invokes `opencode run -m <model> --auto` for each chunk with Cururu's
+`review_instructions` and the chunk `text` (plus the files list and the strict
+JSON contract), passed as a private temporary file attached to the runner
+rather than in argv. Runner output is capped at 1 MiB (the process is killed on
+overflow). It extracts the last complete review JSON object from the runner's
+reply (plain, fenced or prose-wrapped), revalidates every finding and coverage
+count against the chunk, assembles the result with `assemble_review`, preserves
+the model given in `--model`, and prints the JSON. Nothing is published. A malformed or
+truncated JSON reply fails with the chunk index and a clear message, without
+assembling partial chunks. If `[review.model_routing]` is configured, `--model`
+must be in `allowed_models`.
+
 The existing API review pipeline uses `CURURU_PROVIDER` (`openrouter`, `openai`,
-`groq`, `deepseek`, `zai`, or `anthropic`) and `LLM_API_KEY`; `LLM_MODEL` and `LLM_BASE_URL`
+`groq`, `deepseek`, `zai`, `anthropic`, or `bedrock`) and `LLM_API_KEY`; `LLM_MODEL` and `LLM_BASE_URL`
 can override the selected defaults. Treat the key as a secret and configure it
 through your environment or secret manager, not in repository files. An unknown
 provider is rejected instead of silently sending data to a different service.
@@ -117,6 +152,40 @@ Anthropic uses its native Messages API with an Anthropic API key; this initial
 adapter has not been verified against a live account. `api-review` includes
 token usage when every chunk reports it; otherwise the total is omitted. For
 Anthropic, input totals include cache writes and reads, and cost is unavailable.
+
+Amazon Bedrock (`CURURU_PROVIDER=bedrock`) uses the native Converse API, so the
+same adapter serves every Bedrock model family (Anthropic, Amazon Nova, Meta
+Llama, DeepSeek, Mistral and others). Credentials, first match wins: a Bedrock
+API key in `LLM_API_KEY` or `AWS_BEARER_TOKEN_BEDROCK`, sent as a bearer token;
+otherwise `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and optional
+`AWS_SESSION_TOKEN`, signed with SigV4. In GitHub Actions, prefer OIDC: run
+`aws-actions/configure-aws-credentials` before Cururu, leave `llm_api_key`
+empty, and the temporary credentials it exports reach the action. Profiles,
+SSO and instance metadata are not read; export credentials instead.
+Temporary credentials are read once and not refreshed: a review that outlives
+them (one hour by default from `configure-aws-credentials`) fails with an
+expired-token error, so raise `role-duration-seconds` for long reviews. The
+endpoint is `https://bedrock-runtime.<region>.amazonaws.com`, with the region
+from `AWS_REGION`, then `AWS_DEFAULT_REGION`, then `us-east-1`; an invalid
+region stops the review instead of falling back to another region. `LLM_BASE_URL`
+overrides it (for example a VPC endpoint). The default model is the
+cross-region inference profile `global.anthropic.claude-sonnet-4-6`; set
+`LLM_MODEL` to another model ID, inference profile or ARN available in your
+account and region. Inference profiles (`global.`, `us.`, `eu.`, `apac.`)
+spread load across regions and are less often throttled. For Anthropic, Amazon
+Nova and Amazon Ergo models the adapter marks the system prompt and the review evidence,
+which repeat in every chunk, as prompt-cache points, so later chunks of the
+same review read them from cache; other model families do not get cache
+points. `temperature` is not sent to Anthropic models, which reject it from
+Claude Opus 4.7 on; a model given as an ARN hides its family, so it gets neither
+`temperature` nor cache points. Throttling (429), HTTP 408 and server errors, and connections that fail
+before the request is sent, are retried with bounded backoff. A request that
+gets no answer within five minutes, or whose response breaks, is not retried,
+since Bedrock may already have run and billed it. The base URL must use https;
+plain http is accepted only for a loopback host. Earlier Claude models without
+prompt caching (Claude 3, Claude 3.5 Sonnet, Claude 2 and Instant) get no cache
+points. Input totals include cache writes and reads, and
+cost is unavailable. This adapter has not been verified against a live account.
 An
 agent's subscription or login is used by that agent through MCP, not by this API
 pipeline.
@@ -217,9 +286,12 @@ receipt is not cryptographic proof that an agent performed the work: read the pr
 The GitHub comment API cannot atomically condition posting on a PR revision, so
 a change between the final check and the POST can still make the comment stale.
 Submission is never automatically retried; on an uncertain result, check the PR
-before retrying. The
-MCP process uses its working directory and explicit environment, and does not
-automatically load `.env`.
+before retrying. Review comments, summary/issue comments and published check
+runs are also created once: a transport error may mean GitHub already created
+the comment or check, and failures include only a bounded, sanitized detail. Cururu uses its working directory and explicit environment and does not
+automatically load `.env` for any command (a repository `.env` could redirect
+credentials or the provider URL); load variables from your shell or secret
+manager instead.
 
 Add [`docs/examples/cururu-review.yml`](docs/examples/cururu-review.yml) as
 `.github/workflows/cururu-review.yml` (or run `cururu init`), set `LLM_API_KEY`
@@ -277,6 +349,33 @@ in `[auto_approval]`. It is disabled by default and never merges. Start with
 requirements, and `cururu status` to see which features are enabled. See
 [auto-approval](docs/auto-approval.md), including workflow outputs for your own
 chat notifications.
+
+### Standalone files and snippets
+
+Source `files` reviews explicit files, directories or globs from disk as
+existing code, with or without a Git repository and whether tracked or not:
+
+```bash
+cururu prepare-review --files src/lib.rs /tmp/repro.rs 'docs/**/*.md'
+cat snippet.rs | cururu prepare-review --stdin
+```
+
+MCP clients use `"source": "files"` with `paths` (absolute paths, directories
+or globs) and/or `content: {"name": "snippet.rs", "content": "..."}` (a string
+`content` plus optional top-level `name` is also accepted). The pasted snippet
+is shown under `name`. Files are added to an empty tree like `codebase`, so
+`line` in findings is the file line; `validate_review` and `assemble_review`
+accept the same `source`, `paths`/`content` and `snapshot_sha256`. Limits and
+chunking are the same as the other sources: `review.max_diff_bytes` (180000 by
+default) and `review.chunk_bytes` (45000). A binary file or one above that
+limit is skipped and reported in `warnings` (and `unreviewable_paths`). A path
+named literally is never dropped by `.gitignore` or `review.ignore`; a
+directory/glob selection respects `.gitignore` only inside a Git repository.
+No token, network or `origin` remote is needed: hosted context (prior
+feedback, resolved threads and repository URL) is skipped with a warning.
+Only `source: "pr"` requires a GitHub token; `cururu status` shows this and,
+outside a GitHub workflow, names the local checkout path and its `origin`
+remote when no repository setting is configured.
 
 ### Codebase review
 
@@ -403,10 +502,19 @@ limit, the log warns with the reasoning share, and such models usually need
 `16000` or more.
 When the provider refuses a request, the error names the likely cause and the
 setting to change, plus the provider's error code when it is one of the documented public codes
-(for example `invalid_request_error`). The provider's own text is not repeated, because it
+(for example `invalid_request_error`). Responses without `choices` follow the
+same rule: only documented public error codes are named by default. The provider's own text is not repeated, because it
 can name internal hosts and these errors reach Action logs and check runs. To
 see it while diagnosing locally, run `dry-run` or `api-review` with
 `CURURU_SHOW_PROVIDER_ERRORS=1`; other commands and CI runs ignore it.
+When a model response cannot be parsed, the error and the retry log name the
+kind of failure (empty response, truncated JSON, invalid JSON, missing field,
+null field or field of the wrong type), the JSON field when there is one, the
+response size in bytes, the finish reason, the output tokens and the effective
+model. They never repeat the response text by default, because it can contain
+repository code; with `CURURU_SHOW_PROVIDER_ERRORS=1` on `dry-run` or
+`api-review` a bounded start-and-end excerpt is added on one line, with
+key-shaped words redacted.
 `cururu setup limits` samples recent PRs and the token usage Cururu recorded on
 their checks, and suggests higher limits when they would help. A chunk whose
 response stops at the limit is requested once more with twice the limit (at
@@ -478,14 +586,21 @@ commit SHA.**
   configuration content changed since the candidate was made, publication is
   refused and a fresh review is needed.
 
-`cururu status` shows which mode is in use and `cururu print-config` prints
-the commit a branch or tag resolved to.
+`cururu status` shows which mode is in use (and, outside a GitHub workflow,
+the local checkout path and `origin` remote when no repository is configured),
+and `cururu print-config` prints the commit a branch or tag resolved to. Only
+`source: pr` requires a GitHub token or network; local, codebase and files
+sources read disk or local Git without either.
 
 Scalars in the local file override the base. Review ignore patterns, policy
 focus, context paths, and automatic-context include/exclude patterns append
 unique local entries after base entries. Other arrays, including allowed
-severities and analyzer paths, replace the base array. The merged TOML is
-validated before Cururu applies it.
+severities, analyzer paths, `review.model_routing.allowed_models` and
+`[[review.model_routing.rules]]`, replace the base array when the local file
+sets them, and are inherited from the base when it does not. Each file is
+checked on its own first; fields one file may leave to the other, such as
+`review.model_routing.allowed_models`, are required only in the merged
+result. The merged TOML is validated before Cururu applies it.
 
 For private bases, the token supplied as `github_token` must be able to read
 the consuming repository and write its PR comments. When the base is in a
@@ -662,6 +777,25 @@ max_changed_lines = 150                    # optional; added plus removed lines
   `allowed_models`. A model outside the list fails the review before any model
   call. Only the model name changes: the provider, base URL and API key stay
   the configured ones.
+- **Shared base.** The list and the rules follow the shared configuration
+  rules: a repository can declare only `[[review.model_routing.rules]]` and
+  inherit `allowed_models` from its base. A list (or rules) set in
+  `.cururu.toml` replaces the base's whole list, it is not appended, so repeat
+  the base's models you still want. The configuration fails when no layer
+  declares `allowed_models`.
+- **Every model call.** The same check runs before `api-review`, codebase
+  reviews (Action and App), mention replies and truncation recommendations; no
+  provider call is made with a model outside `allowed_models` for the loaded
+  configuration. `api-review` is advisory and also applies the allowed routing
+  rules for its input; codebase reviews enforce the list without rule rewrites
+  because their selection is already filtered.
+- **Check before CI.** `cururu print-config` makes the same check as a
+  review (the default model and any `LLM_MODEL` override must be in
+  `allowed_models`; each rule's model is checked when the section is read),
+  fails with the review's error and says whether the list came from
+  `.cururu.toml` or the shared base. It also prints `allowed_models` and the
+  rules. `cururu status` runs the check too when `.cururu.toml` declares the
+  list; it does not load the shared base.
 - **Precedence.** An allowed explicit override wins. Otherwise rules are
   evaluated in the order declared and the first whose conditions all hold
   picks the model; with no match, the default model is used.
@@ -682,6 +816,16 @@ max_changed_lines = 150                    # optional; added plus removed lines
   the effective model differs from the one recorded by the last review, that
   review is not reused: no incremental selection, no carry-over, and the same
   head is reviewed again, completely, within the existing limits.
+
+### Hidden markers and comment ownership
+
+Cururu neutralizes `<!--` in model-written text before publishing findings,
+reports, summaries and mention replies, so repository text cannot forge its
+hidden state markers. State markers are accepted only as a single line of their
+own, summary comments must start with the Cururu summary marker, and comments
+count as Cururu's only when authored by the configured bot login (the GitHub App
+slug when `GITHUB_APP_SLUG` is set, `github-actions[bot]` in Actions, or
+`cururu[bot]`; override with `CURURU_BOT_LOGIN`).
 
 ### Prior review feedback
 
@@ -888,6 +1032,7 @@ through repository configuration.
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `GITHUB_TOKEN` | yes | — | GitHub API token (automatic in Actions) |
+| `CURURU_BOT_LOGIN` | no | App slug / `github-actions[bot]` / `cururu[bot]` | Bot login accepted as Cururu's own when GitHub cannot resolve `/user` |
 | `LLM_API_KEY` | yes | — | LLM provider API key |
 | `LLM_BASE_URL` | no | provider default | Override API base URL |
 | `LLM_MODEL` | no | provider default | Override model name (with `[review.model_routing]`, it must be in `allowed_models` and wins over the rules) |

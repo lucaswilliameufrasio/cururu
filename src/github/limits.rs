@@ -129,7 +129,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/repos/owner/repo/commits/h1/check-runs"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "check_runs": [{"id": 1, "output": {"summary": record.marker()}}]
+                "check_runs": [{"id": 1, "output": {"summary": record.marker()}, "app": {"slug": "cururu"}}]
             })))
             .mount(&server)
             .await;
