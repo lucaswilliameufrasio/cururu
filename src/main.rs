@@ -59,6 +59,39 @@ struct Cli {
     base_file: Option<std::path::PathBuf>,
 }
 
+/// Source selection shared by the local review commands, so the same flags
+/// work in `prepare-review`, `api-review` and `review-local`.
+#[derive(Debug, Default, clap::Args)]
+#[allow(clippy::struct_excessive_bools)]
+struct SourceArgs {
+    /// Review tracked staged and unstaged changes against HEAD, not untracked files.
+    #[arg(long, conflicts_with_all = ["pr", "codebase", "files", "stdin"])]
+    local: bool,
+    /// Review the configured hosted change request.
+    #[arg(long, conflicts_with_all = ["local", "codebase", "files", "stdin"])]
+    pr: bool,
+    /// Review the committed files at HEAD as existing code, not a change.
+    #[arg(long, conflicts_with_all = ["local", "pr", "files", "stdin"])]
+    codebase: bool,
+    /// Review explicit files, directories or globs from disk as existing
+    /// code, with or without a Git repository (repeatable).
+    #[arg(long = "files", value_name = "PATH", num_args = 1.., conflicts_with_all = ["local", "pr", "codebase"])]
+    files: Vec<String>,
+    /// Review a pasted snippet read from standard input as existing code.
+    #[arg(long, conflicts_with_all = ["local", "pr", "codebase"])]
+    stdin: bool,
+    /// Limit a codebase review to files matching this glob (repeatable).
+    #[arg(long = "path")]
+    paths: Vec<String>,
+    /// Local only: review the committed changes from the merge base of
+    /// this branch, tag or commit to --head, as a PR into it shows them.
+    #[arg(long, conflicts_with_all = ["pr", "codebase", "files", "stdin"])]
+    base: Option<String>,
+    /// Local only, with --base: the head of the reviewed range (default HEAD).
+    #[arg(long, requires = "base")]
+    head: Option<String>,
+}
+
 static BASE_FILE_OVERRIDE: std::sync::OnceLock<Option<std::path::PathBuf>> =
     std::sync::OnceLock::new();
 
@@ -260,32 +293,8 @@ enum Command {
         /// Assemble and validate saved `{snapshot_sha256, reviews}` against this target.
         #[arg(long, value_name = "FILE")]
         assemble: Option<std::path::PathBuf>,
-        /// Review tracked staged and unstaged changes against HEAD, not untracked files.
-        #[arg(long, conflicts_with_all = ["pr", "codebase", "files", "stdin"], required_unless_present_any = ["pr", "codebase", "files", "stdin"])]
-        local: bool,
-        /// Review the configured hosted change request.
-        #[arg(long, conflicts_with_all = ["local", "codebase", "files", "stdin"], required_unless_present_any = ["local", "codebase", "files", "stdin"])]
-        pr: bool,
-        /// Review the committed files at HEAD as existing code, not a change.
-        #[arg(long, conflicts_with_all = ["local", "pr", "files", "stdin"])]
-        codebase: bool,
-        /// Review explicit files, directories or globs from disk as existing
-        /// code, with or without a Git repository (repeatable).
-        #[arg(long = "files", value_name = "PATH", num_args = 1.., conflicts_with_all = ["local", "pr", "codebase"])]
-        files: Vec<String>,
-        /// Review a pasted snippet read from standard input as existing code.
-        #[arg(long, conflicts_with_all = ["local", "pr", "codebase"])]
-        stdin: bool,
-        /// Limit a codebase review to files matching this glob (repeatable).
-        #[arg(long = "path")]
-        paths: Vec<String>,
-        /// Local only: review the committed changes from the merge base of
-        /// this branch, tag or commit to --head, as a PR into it shows them.
-        #[arg(long, conflicts_with_all = ["pr", "codebase", "files", "stdin"])]
-        base: Option<String>,
-        /// Local only, with --base: the head of the reviewed range (default HEAD).
-        #[arg(long, requires = "base")]
-        head: Option<String>,
+        #[command(flatten)]
+        source: SourceArgs,
         /// Preview an explicitly selected local SARIF file.
         #[arg(long, requires = "analysis_manifest")]
         sarif: Option<std::path::PathBuf>,
@@ -315,8 +324,9 @@ enum Command {
         #[arg(long, requires = "sarif")]
         analysis_manifest: Option<std::path::PathBuf>,
     },
-    /// Review local changes with an external CLI runner (`opencode run`),
-    /// validate and assemble the results, and print the JSON without publishing.
+    /// Review a local source (local changes by default, files/stdin,
+    /// codebase or PR) with an external CLI runner (`opencode run`), validate
+    /// and assemble the results, and print the JSON without publishing.
     ReviewLocal {
         /// External runner to invoke for each chunk.
         #[arg(long, value_enum, default_value_t = review_local::Runner::Opencode)]
@@ -324,32 +334,14 @@ enum Command {
         /// Model passed to the runner (`opencode run -m <model>`).
         #[arg(long)]
         model: String,
-        /// Review the committed changes from the merge base of this branch,
-        /// tag or commit to --head, as a PR into it shows them.
-        #[arg(long)]
-        base: Option<String>,
-        /// With --base: the head of the reviewed range (default HEAD).
-        #[arg(long, requires = "base")]
-        head: Option<String>,
+        #[command(flatten)]
+        source: SourceArgs,
     },
-    /// Review local changes or a hosted PR using the configured API, without publishing.
+    /// Review a local source (local changes by default, files/stdin, codebase)
+    /// or a hosted PR using the configured API, without publishing.
     ApiReview {
-        /// Review the configured hosted PR instead of local tracked changes.
-        #[arg(long, conflicts_with = "codebase")]
-        pr: bool,
-        /// Review the committed files at HEAD as existing code, not a change.
-        #[arg(long, conflicts_with = "pr")]
-        codebase: bool,
-        /// Limit a codebase review to files matching this glob (repeatable).
-        #[arg(long = "path")]
-        paths: Vec<String>,
-        /// Local only: review the committed changes from the merge base of
-        /// this branch, tag or commit to --head, as a PR into it shows them.
-        #[arg(long, conflicts_with_all = ["pr", "codebase"])]
-        base: Option<String>,
-        /// Local only, with --base: the head of the reviewed range (default HEAD).
-        #[arg(long, requires = "base")]
-        head: Option<String>,
+        #[command(flatten)]
+        source: SourceArgs,
         /// Output format: the JSON receipt, or a readable report of the findings.
         #[arg(long, value_enum, default_value_t = ReportFormat::Json)]
         format: ReportFormat,
@@ -498,16 +490,10 @@ async fn main() -> anyhow::Result<()> {
         Command::ReviewLocal {
             runner,
             model,
-            base,
-            head,
+            source,
         } => {
-            return Box::pin(review_local::run_local(
-                *runner,
-                model,
-                base.as_deref(),
-                head.as_deref(),
-            ))
-            .await;
+            let target = target_from_source(source, false)?;
+            return Box::pin(review_local::run_local(*runner, model, &target)).await;
         }
         Command::ReviewCodebase => return codebase_action::review().await,
         // A codebase report has no change request, so it is published before
@@ -572,31 +558,12 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::PrepareReview {
             assemble,
-            local,
-            codebase,
-            files,
-            stdin,
-            paths,
-            base,
-            head,
+            source,
             sarif,
             analysis_manifest,
             ..
         } => {
-            let snippet = if *stdin {
-                Some(read_stdin_snippet()?)
-            } else {
-                None
-            };
-            let target = ReviewTarget::from_flags(
-                *local,
-                *codebase,
-                files,
-                snippet,
-                paths,
-                base.as_deref(),
-                head.as_deref(),
-            )?;
+            let target = target_from_source(source, true)?;
             let mut prepared = prepare_review_input(&target).await?;
             if let (Some(sarif), Some(manifest)) = (sarif, analysis_manifest) {
                 review_input::attach_local_analysis(&mut prepared, sarif, manifest)?;
@@ -623,11 +590,7 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Command::ApiReview {
-            pr,
-            codebase,
-            paths,
-            base,
-            head,
+            source,
             format,
             confirm_send,
             expected_snapshot,
@@ -638,27 +601,7 @@ async fn main() -> anyhow::Result<()> {
                 *confirm_send,
                 "sending source code requires --confirm-send; inspect prepare-review first"
             );
-            let target = if *pr {
-                ReviewTarget::from_flags(
-                    false,
-                    false,
-                    &[],
-                    None,
-                    paths,
-                    base.as_deref(),
-                    head.as_deref(),
-                )?
-            } else {
-                ReviewTarget::from_flags(
-                    true,
-                    *codebase,
-                    &[],
-                    None,
-                    paths,
-                    base.as_deref(),
-                    head.as_deref(),
-                )?
-            };
+            let target = target_from_source(source, false)?;
             let (config, mut prepared) = prepare_api_review(&target).await?;
             if let (Some(sarif), Some(manifest)) = (sarif, analysis_manifest) {
                 review_input::attach_local_analysis(&mut prepared, sarif, manifest)?;
@@ -1344,56 +1287,67 @@ pub(crate) struct LocalTarget {
 }
 
 impl ReviewTarget {
-    /// clap counts a boolean flag's default as present, so `requires` cannot
-    /// tie `--path` to `--codebase`; reject a path filter here instead.
-    #[allow(clippy::too_many_arguments)]
-    fn from_flags(
-        local: bool,
-        codebase: bool,
-        files: &[String],
+    /// Build the target selected by the shared source flags. `default_local`
+    /// is true for `api-review`/`review-local` (no source flag means local);
+    /// `require_source` is true for `prepare-review`.
+    fn from_source(
+        source: &SourceArgs,
         content: Option<files_source::Snippet>,
-        paths: &[String],
-        base: Option<&str>,
-        head: Option<&str>,
+        require_source: bool,
+        default_local: bool,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            codebase || paths.is_empty(),
+            source.codebase || source.paths.is_empty(),
             "--path selects files for a codebase review; add --codebase"
         );
+        let uses_files = !source.files.is_empty() || content.is_some();
+        let explicit = source.local || source.pr || source.codebase || uses_files;
+        if require_source {
+            anyhow::ensure!(
+                explicit,
+                "--local, --codebase, --pr or --files/--stdin is required"
+            );
+        }
+        let local = source.local || (default_local && !explicit);
         anyhow::ensure!(
-            (local && !codebase) || (base.is_none() && head.is_none()),
+            local || (source.base.is_none() && source.head.is_none()),
             "--base and --head select a local commit range; use them with a local review"
         );
-        let uses_files = !files.is_empty() || content.is_some();
         anyhow::ensure!(
-            uses_files || (local || codebase || base.is_none()),
-            "--local, --codebase, --pr or --files/--stdin is required"
-        );
-        anyhow::ensure!(
-            !uses_files || base.is_none(),
+            !uses_files || source.base.is_none(),
             "--base and --head select a local commit range; they do not apply to --files/--stdin"
         );
         Ok(if uses_files {
             Self::Files {
                 root: ".".into(),
-                paths: files.to_vec(),
+                paths: source.files.clone(),
                 content,
             }
-        } else if codebase {
+        } else if source.codebase {
             Self::Codebase {
                 root: ".".into(),
-                paths: paths.to_vec(),
+                paths: source.paths.clone(),
             }
-        } else if local {
+        } else if source.pr {
+            Self::Pr
+        } else {
             Self::Local(LocalTarget {
                 root: ".".into(),
-                base: base.map(str::to_owned),
-                head: head.map(str::to_owned),
+                base: source.base.clone(),
+                head: source.head.clone(),
             })
-        } else {
-            Self::Pr
         })
     }
+}
+
+/// Read stdin when `--stdin` was given, then build the review target.
+fn target_from_source(source: &SourceArgs, require_source: bool) -> anyhow::Result<ReviewTarget> {
+    let content = if source.stdin {
+        Some(read_stdin_snippet()?)
+    } else {
+        None
+    };
+    ReviewTarget::from_source(source, content, require_source, true)
 }
 
 /// Output of `api-review`.
@@ -2281,19 +2235,83 @@ all_paths = ["docs/**"]
         let files =
             super::Cli::try_parse_from(["cururu", "prepare-review", "--files", "a.rs", "b.rs"])
                 .unwrap();
-        let super::Command::PrepareReview { files, stdin, .. } = files.command else {
+        let super::Command::PrepareReview { source, .. } = files.command else {
             panic!("expected prepare-review");
         };
-        assert_eq!(files, ["a.rs", "b.rs"]);
-        assert!(!stdin);
+        assert_eq!(source.files, ["a.rs", "b.rs"]);
+        assert!(!source.stdin);
         let stdin = super::Cli::try_parse_from(["cururu", "prepare-review", "--stdin"]).unwrap();
         assert!(matches!(
             stdin.command,
-            super::Command::PrepareReview { stdin: true, .. }
+            super::Command::PrepareReview { ref source, .. } if source.stdin
         ));
+        let review_local = super::Cli::try_parse_from([
+            "cururu",
+            "review-local",
+            "--runner",
+            "opencode",
+            "--model",
+            "m",
+            "--files",
+            "a.rs",
+        ])
+        .unwrap();
+        assert!(matches!(
+            review_local.command,
+            super::Command::ReviewLocal { ref source, .. } if source.files == ["a.rs"]
+        ));
+        let api_files = super::Cli::try_parse_from([
+            "cururu",
+            "api-review",
+            "--confirm-send",
+            "--files",
+            "a.rs",
+        ])
+        .unwrap();
+        assert!(matches!(
+            api_files.command,
+            super::Command::ApiReview { ref source, .. } if source.files == ["a.rs"]
+        ));
+        assert!(
+            super::Cli::try_parse_from([
+                "cururu",
+                "api-review",
+                "--confirm-send",
+                "--pr",
+                "--files",
+                "a.rs"
+            ])
+            .is_err()
+        );
         assert!(
             super::Cli::try_parse_from(["cururu", "prepare-review", "--local", "--stdin"]).is_err()
         );
+    }
+
+    #[test]
+    fn shared_source_flags_build_files_and_default_local_targets() {
+        let files = super::SourceArgs {
+            files: vec!["a.rs".into()],
+            ..Default::default()
+        };
+        let target = super::ReviewTarget::from_source(&files, None, true, true).unwrap();
+        assert!(matches!(target, super::ReviewTarget::Files { .. }));
+        let default = super::SourceArgs::default();
+        let target = super::ReviewTarget::from_source(&default, None, false, true).unwrap();
+        assert!(matches!(target, super::ReviewTarget::Local(_)));
+        assert!(super::ReviewTarget::from_source(&default, None, true, true).is_err());
+        let stdin = super::SourceArgs {
+            stdin: true,
+            ..Default::default()
+        };
+        let snippet = super::files_source::Snippet {
+            name: "stdin".into(),
+            content: "fn x() {}\n".into(),
+        };
+        assert!(matches!(
+            super::ReviewTarget::from_source(&stdin, Some(snippet), false, true).unwrap(),
+            super::ReviewTarget::Files { .. }
+        ));
     }
 
     #[test]

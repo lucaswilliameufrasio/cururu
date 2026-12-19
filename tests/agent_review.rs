@@ -76,6 +76,54 @@ fn print_config_tests_a_local_shared_base_file_without_tokens() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("deepseek/deepseek-v4.1-flash-1214"));
 }
 
+#[cfg(unix)]
+#[test]
+fn review_local_reviews_files_outside_git_without_tokens() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn loose() -> i32 { 1 }\n").unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let script = bin.join("opencode");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf '%s' '{\"files_reviewed\":1,\"summary\":\"ok\",\"findings\":[]}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_cururu"))
+        .args([
+            "review-local",
+            "--runner",
+            "opencode",
+            "--model",
+            "provider/test-model",
+            "--files",
+        ])
+        .arg(&file)
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"model\": \"provider/test-model\""),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn commands_do_not_load_dotenv_files() {
     let dir = tempfile::tempdir().unwrap();
