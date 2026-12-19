@@ -2,15 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [6.10.0] - 2026-12-19
 
-### Added
+### Upgrade notes
 
-- `review-local` and `api-review` now accept the same source flags as
-  `prepare-review`: `--files` (files/directories/globs from disk, with or
-  without Git), `--stdin` snippets, `--codebase`, and `--pr` (`api-review`);
-  all three share one source selector, and `api-review`/`review-local` keep
-  defaulting to local changes. `review-local --files` works in any folder.
+- `prepare-review`, `api-review` and `review-local` now share one source
+  selector: `--local`, `--files PATH...`, `--stdin`, `--codebase` (+ `--path`)
+  and `--pr` (`api-review`/`review-local` default to local changes;
+  `prepare-review` still requires an explicit source).
+- `review-local` and `api-review` accept `--files` and `--stdin`, so a file or
+  pasted snippet outside Git can be reviewed directly with
+  `cururu review-local --files ./main.rs`. `--base`/`--head` remain local-only
+  commit ranges.
+
+### Chores
+
+- Pin v6.9.0 OCI digest
+
+### Features
+
+- *(cli)* Share source flags across local review commands
 
 ## [6.9.0] - 2026-12-19
 

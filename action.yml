@@ -115,7 +115,7 @@ outputs:
 runs:
   using: "docker"
   # v6.6.0, pinned to the published manifest digest so the tag cannot change the code consumers run.
-  image: docker://ghcr.io/lucaswilliameufrasio/cururu@sha256:b1face8f704cf6f37307d8f9e6208402f22e8c0139ae842658ab91faf0cef559
+  image: docker://ghcr.io/lucaswilliameufrasio/cururu:v6.10.0
   args:
     - ${{ inputs.mode == 'publish' && 'publish-approved-review' || inputs.mode == 'codebase' && 'review-codebase' || 'review' }}
   env:
