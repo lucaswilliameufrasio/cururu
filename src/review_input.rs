@@ -2378,6 +2378,30 @@ diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n-old\n+new\n";
     }
 
     #[test]
+    fn a_single_chunk_keeps_the_reported_model() {
+        let config = AppConfig::from_local_env().unwrap();
+        let prepared = prepare(
+            &config,
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
+            "head".into(),
+            "local",
+        )
+        .unwrap();
+        assert_eq!(prepared.chunks.len(), 1);
+        let result = assemble_review(
+            &prepared,
+            &prepared.snapshot_sha256,
+            vec![ChunkReview {
+                chunk_index: 0,
+                review: review("provider/only-one", "a.rs"),
+            }],
+        )
+        .unwrap();
+        assert_eq!(result.model, "provider/only-one");
+        assert!(!result.summary.contains("Model per chunk"));
+    }
+
+    #[test]
     fn one_chunk_keeps_the_reported_model() {
         let prepared = prepared_with_two_chunks();
         let result = assemble_review(
