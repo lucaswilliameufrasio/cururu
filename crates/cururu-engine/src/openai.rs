@@ -604,19 +604,31 @@ mod tests {
     }
 
     #[test]
-    fn response_without_choices_reports_provider_error_detail() {
+    fn response_without_choices_does_not_repeat_free_provider_text_by_default() {
         let response: ChatResponse = serde_json::from_str(
-            r#"{"error":{"message":"No endpoints found for this model"},"request_id":"req-123"}"#,
+            r#"{"error":{"message":"No endpoints found for this model at https://internal.example"},"request_id":"req-123"}"#,
         )
         .unwrap();
         let error = response
             .first_choice("LLM returned no choices")
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(
-            error
-                .to_string()
-                .contains("No endpoints found for this model")
+            error.contains("provider returned an error without choices"),
+            "{error}"
         );
+        assert!(!error.contains("No endpoints found"), "{error}");
+        assert!(!error.contains("internal.example"), "{error}");
+        let known: ChatResponse = serde_json::from_str(
+            r#"{"error":{"message":"slow down","code":"rate_limit_exceeded"}}"#,
+        )
+        .unwrap();
+        let error = known
+            .first_choice("LLM returned no choices")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("code rate_limit_exceeded"), "{error}");
+        assert!(!error.contains("slow down"), "{error}");
     }
 
     #[tokio::test]
@@ -924,7 +936,8 @@ mod tests {
             .await;
 
         let message = format!("{:#}", result.unwrap_err());
-        assert!(message.contains("No endpoints found for this model"));
+        assert!(message.contains("provider returned an error without choices"));
+        assert!(!message.contains("No endpoints found for this model"));
         assert!(!message.contains("missing field `choices`"));
         // A permanent provider error is not retried.
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -1012,7 +1025,7 @@ mod tests {
         assert!(error.contains("HTTP 401"), "{error}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
 
-        // Exhausted retries keep the provider's message.
+        // Exhausted retries do not echo the provider's free text.
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
@@ -1025,7 +1038,11 @@ mod tests {
             .with_retry_delays(fast);
         let error = agent.review_chunk(&chunk).await.unwrap_err().to_string();
         assert!(
-            error.contains("temporarily rate-limited upstream"),
+            error.contains("provider returned an error without choices"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("temporarily rate-limited upstream"),
             "{error}"
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 5);

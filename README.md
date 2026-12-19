@@ -465,7 +465,8 @@ limit, the log warns with the reasoning share, and such models usually need
 `16000` or more.
 When the provider refuses a request, the error names the likely cause and the
 setting to change, plus the provider's error code when it is one of the documented public codes
-(for example `invalid_request_error`). The provider's own text is not repeated, because it
+(for example `invalid_request_error`). Responses without `choices` follow the
+same rule: only documented public error codes are named by default. The provider's own text is not repeated, because it
 can name internal hosts and these errors reach Action logs and check runs. To
 see it while diagnosing locally, run `dry-run` or `api-review` with
 `CURURU_SHOW_PROVIDER_ERRORS=1`; other commands and CI runs ignore it.

@@ -70,17 +70,27 @@ impl ChatResponse {
             return Ok(choice);
         }
 
-        let provider_message = self.error.as_ref().and_then(|error| match error {
-            serde_json::Value::String(message) => Some(message.as_str()),
-            serde_json::Value::Object(fields) => fields
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| fields.get("code").and_then(serde_json::Value::as_str)),
-            _ => None,
-        });
-        if let Some(message) = provider_message {
-            let message: String = message.chars().take(400).collect();
-            anyhow::bail!("{empty_message}: provider returned an error without choices: {message}");
+        if let Some(error) = &self.error {
+            let mut parts = Vec::new();
+            if let Some(code) = crate::provider_error::known_error_code(error) {
+                parts.push(format!("code {code}"));
+            }
+            if crate::provider_error::provider_text_shown() {
+                let (message, code) = crate::provider_error::provider_error_value_fields(error);
+                if let Some(message) = message.or(code) {
+                    let text = crate::provider_error::sanitize_provider_text(message, 400);
+                    if !text.is_empty() {
+                        parts.push(format!("provider message \"{text}\""));
+                    }
+                }
+            }
+            if parts.is_empty() {
+                anyhow::bail!("{empty_message}: provider returned an error without choices");
+            }
+            anyhow::bail!(
+                "{empty_message}: provider returned an error without choices ({})",
+                parts.join("; ")
+            );
         }
 
         anyhow::bail!(

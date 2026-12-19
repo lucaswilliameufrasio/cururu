@@ -24,6 +24,15 @@ All notable changes to this project will be documented in this file.
   already created (duplicates). Create failures now read a bounded, sanitized
   error detail instead of embedding an unbounded response body.
 
+## [Unreleased]
+
+### Bug Fixes
+
+- Responses without `choices` no longer repeat free provider error text by
+  default; errors keep the message generic and only add documented public error
+  codes (or the sanitized message when local `CURURU_SHOW_PROVIDER_ERRORS=1` is
+  enabled).
+
 ## [6.7.0] - 2026-12-19
 
 ### Upgrade notes
