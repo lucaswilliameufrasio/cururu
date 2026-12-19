@@ -1,12 +1,15 @@
 //! Local review orchestrated by an external CLI runner (`opencode run`):
 //! prepare the snapshot, send each chunk, parse the JSON result, validate and
 //! assemble it, and publish nothing.
+#![allow(clippy::large_futures)]
 
+use std::io::Write as _;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use cururu_core::{DiffChunk, ReviewResult};
 use serde_json::Value;
+use tokio::io::AsyncReadExt as _;
 
 use crate::config::AppConfig;
 use crate::review_input::{ChunkReview, PreparedReview};
@@ -26,6 +29,10 @@ impl Runner {
 }
 
 const RUNNER_TIMEOUT: Duration = Duration::from_mins(10);
+/// Largest runner stdout accepted, matching the review response bound.
+const MAX_RUNNER_OUTPUT_BYTES: usize = 1_048_576;
+/// Largest runner stderr kept for error messages.
+const MAX_RUNNER_STDERR_BYTES: usize = 64 * 1024;
 
 /// The prompt sent to the runner for one chunk: Cururu's review instructions,
 /// the chunk's files and its diff text, and the strict JSON reply contract.
@@ -74,25 +81,90 @@ pub async fn review_with_program(
 }
 
 async fn run_program(program: &str, model: &str, prompt: &str) -> anyhow::Result<String> {
-    let child = tokio::process::Command::new(program)
-        .args(["run", "-m", model, "--auto", prompt])
+    // The prompt contains source code and can exceed argv limits: keep it in
+    // a private temporary file, never in the process command line.
+    let mut prompt_file = tempfile::Builder::new()
+        .prefix("cururu-review-")
+        .suffix(".md")
+        .tempfile()
+        .context("failed to create the private prompt file")?;
+    prompt_file
+        .write_all(prompt.as_bytes())
+        .context("failed to write the private prompt file")?;
+    prompt_file
+        .flush()
+        .context("failed to flush the private prompt file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ =
+            std::fs::set_permissions(prompt_file.path(), std::fs::Permissions::from_mode(0o600));
+    }
+    let mut child = tokio::process::Command::new(program)
+        .args(["run", "-m", model, "--auto", "--file"])
+        .arg(prompt_file.path())
+        .arg("Siga as instruções no arquivo anexado e responda somente com o objeto JSON de revisão.")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("failed to start `{program}`"))?;
-    let output = tokio::time::timeout(RUNNER_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| anyhow::anyhow!("`{program}` timed out after 10 minutes"))?
-        .context("failed to read runner output")?;
+    let mut stdout = child.stdout.take().context("runner stdout unavailable")?;
+    let mut stderr = child.stderr.take().context("runner stderr unavailable")?;
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut out_eof = false;
+    let mut err_eof = false;
+    let mut out_buf = [0u8; 8192];
+    let mut err_buf = [0u8; 8192];
+    let deadline = tokio::time::sleep(RUNNER_TIMEOUT);
+    tokio::pin!(deadline);
+    while !(out_eof && err_eof) {
+        tokio::select! {
+            () = &mut deadline => {
+                let _ = child.kill().await;
+                anyhow::bail!("`{program}` timed out after 10 minutes");
+            }
+            read = stdout.read(&mut out_buf), if !out_eof => {
+                let count = read.context("failed to read runner output")?;
+                if count == 0 {
+                    out_eof = true;
+                } else {
+                    if out.len().saturating_add(count) > MAX_RUNNER_OUTPUT_BYTES {
+                        let _ = child.kill().await;
+                        anyhow::bail!(
+                            "`{program}` output exceeds {MAX_RUNNER_OUTPUT_BYTES} bytes; nothing was published"
+                        );
+                    }
+                    out.extend_from_slice(&out_buf[..count]);
+                }
+            }
+            read = stderr.read(&mut err_buf), if !err_eof => {
+                let count = read.context("failed to read runner error output")?;
+                if count == 0 {
+                    err_eof = true;
+                } else if err.len() < MAX_RUNNER_STDERR_BYTES {
+                    let room = MAX_RUNNER_STDERR_BYTES - err.len();
+                    err.extend_from_slice(&err_buf[..count.min(room)]);
+                }
+            }
+        }
+    }
+    let status = tokio::select! {
+        () = &mut deadline => {
+            let _ = child.kill().await;
+            anyhow::bail!("`{program}` timed out after 10 minutes");
+        }
+        status = child.wait() => status.context("failed to wait for runner")?,
+    };
+    drop(prompt_file);
     anyhow::ensure!(
-        output.status.success(),
-        "`{program}` exited with {}: {}",
-        output.status,
-        safe_stderr(&output.stderr)
+        status.success(),
+        "`{program}` exited with {status}: {}",
+        safe_stderr(&err)
     );
-    String::from_utf8(output.stdout).context("runner output is not UTF-8")
+    String::from_utf8(out).context("runner output is not UTF-8")
 }
 
 fn safe_stderr(stderr: &[u8]) -> String {
@@ -113,7 +185,7 @@ fn safe_stderr(stderr: &[u8]) -> String {
 }
 
 /// Extract the review JSON from a runner transcript: the whole output, a
-/// fenced JSON block, or the first balanced JSON object that matches the
+/// fenced JSON block, or the last balanced JSON object that matches the
 /// review shape. Fails clearly when it is malformed or cut off.
 pub fn parse_runner_response(output: &str) -> anyhow::Result<ReviewResult> {
     let cleaned = strip_ansi(output);
@@ -132,18 +204,23 @@ pub fn parse_runner_response(output: &str) -> anyhow::Result<ReviewResult> {
     if let Some(review) = parse(trimmed) {
         return Ok(review);
     }
-    // JSON embedded in prose or a ```json fence: try every balanced object
-    // that starts with '{', preferring one that deserializes as a review.
+    // JSON embedded in prose or a ```json fence: choose the last complete
+    // object that deserializes as a review, so an earlier draft or quoted
+    // object does not win over the final answer.
     let bytes = trimmed.as_bytes();
     let mut start = 0;
+    let mut last = None;
     while let Some(offset) = trimmed[start..].find('{') {
         let begin = start + offset;
         if let Some(end) = matching_brace(bytes, begin)
             && let Some(review) = parse(&trimmed[begin..=end])
         {
-            return Ok(review);
+            last = Some(review);
         }
         start = begin + 1;
+    }
+    if let Some(review) = last {
+        return Ok(review);
     }
     let cut =
         trimmed.contains('{') && matching_brace(bytes, trimmed.find('{').unwrap_or(0)).is_none();
@@ -312,6 +389,15 @@ mod tests {
     }
 
     #[test]
+    fn final_review_json_wins_over_an_earlier_object() {
+        let decoy = r#"{"files_reviewed":1,"summary":"draft","findings":[]}"#;
+        let real = r#"{"model":"m","files_reviewed":1,"summary":"final","findings":[]}"#;
+        let parsed =
+            parse_runner_response(&format!("reasoning {decoy}\n```json\n{real}\n```")).unwrap();
+        assert_eq!(parsed.summary, "final");
+    }
+
+    #[test]
     fn chunk_prompt_carries_instructions_and_diff() {
         let prepared = prepared();
         let prompt = chunk_prompt(&prepared, &prepared.chunks[0]);
@@ -344,6 +430,53 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.model, "opencode-go/deepseek-v4.1-flash");
+    }
+
+    #[tokio::test]
+    async fn prompt_is_passed_in_a_private_file_not_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("opencode");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprev=''\nfound=0\nfor arg in \"$@\"; do\n  case \"$arg\" in *'Diff do chunk'*) echo 'prompt leaked in argv' >&2; exit 9;; esac\n  if [ \"$prev\" = '--file' ] && [ -r \"$arg\" ] && grep -q 'Diff do chunk' \"$arg\"; then found=1; fi\n  prev=\"$arg\"\ndone\n[ \"$found\" = 1 ] || exit 8\nprintf '%s' '```json\n{VALID}\n```'\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let prepared = prepared();
+        let result = review_with_program(&prepared, "m", script.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(result.model, "m");
+    }
+
+    #[tokio::test]
+    async fn oversized_runner_output_is_rejected_and_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("opencode");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nhead -c 1200000 /dev/zero | tr '\\0' x\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let prepared = prepared();
+        let error = review_with_program(&prepared, "m", script.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("exceeds 1048576 bytes"),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]
