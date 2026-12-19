@@ -437,7 +437,7 @@ fn repository_location(dir: &Path) -> String {
 }
 
 #[allow(clippy::too_many_lines)]
-pub fn status(path: &Path) -> anyhow::Result<()> {
+pub async fn status(path: &Path) -> anyhow::Result<()> {
     let mut config = AppConfig::from_local_env()?;
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => Some(raw),
@@ -445,14 +445,28 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
         Err(error) => return Err(error).context("failed to read .cururu.toml"),
     };
     let base_file = crate::shared_config_file_override();
+    let mut shared_loaded = false;
     let shared = if let Some(raw) = &raw {
         let shared = AppConfig::shared_base_from_toml(raw)?;
         if let Some(base_file) = &base_file {
             crate::compose_shared_base_file(&mut config, raw, base_file)?;
+            shared_loaded = true;
         } else if shared.is_some() {
-            // The shared base is not loaded here: check this file as one
-            // layer, which may leave fields such as allowed_models to the base.
-            config.merge_toml_layer(raw)?;
+            let has_token = config.source_control.token.trim() != ""
+                || std::env::var("CURURU_SHARED_CONFIG_TOKEN")
+                    .is_ok_and(|token| !token.trim().is_empty());
+            if has_token {
+                // Validate the same composed configuration a review will see,
+                // including allowed_models declared only in the shared base.
+                let mut trial = config.clone();
+                crate::merge_local_config(&mut trial, raw).await?;
+                config = trial;
+                shared_loaded = true;
+            } else {
+                // Offline without --base-file: check this file as one layer,
+                // which may leave fields such as allowed_models to the base.
+                config.merge_toml_layer(raw)?;
+            }
         } else {
             config.merge_toml_str(raw)?;
         }
@@ -462,6 +476,7 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
             let base_raw = crate::read_shared_base_file(base_file)?;
             config.merge_toml_layer(&base_raw)?;
             config.merge_toml_str(&base_raw)?;
+            shared_loaded = true;
         }
         None
     };
@@ -484,8 +499,15 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
                 .as_ref()
                 .map_or_else(String::new, |path| path.display().to_string())
         ),
+        (Some(_), Some(shared)) if shared_loaded => println!(
+            "  Configuration: {} extending {}:{} at {} (shared base loaded)",
+            path.display(),
+            shared.repository,
+            shared.path,
+            shared.describe_reference()
+        ),
         (Some(_), Some(shared)) => println!(
-            "  Configuration: {} extending {}:{} at {} (shared values not loaded here; use `cururu print-config`)",
+            "  Configuration: {} extending {}:{} at {} (shared values not loaded here; set a token, use `--base-file`, or run `cururu print-config`)",
             path.display(),
             shared.repository,
             shared.path,
@@ -512,9 +534,15 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
             routing.rules.len(),
             config.configured_model
         ),
-        (None, Some(_)) => println!(
-            "  Model routing: not set in this file; the shared configuration may set it (check `cururu print-config`)"
-        ),
+        (None, Some(_)) => {
+            if shared_loaded {
+                println!("  Model routing: off");
+            } else {
+                println!(
+                    "  Model routing: not set in this file; the shared configuration may set it (check `cururu print-config` or use `--base-file`)"
+                );
+            }
+        }
         (None, None) => println!("  Model routing: off"),
     }
     let review = &config.review;
@@ -760,11 +788,11 @@ mod tests {
                 .await
                 .is_err()
         );
-        status(&path).unwrap();
+        status(&path).await.unwrap();
     }
 
-    #[test]
-    fn status_accepts_routing_rules_that_inherit_allowed_models() {
+    #[tokio::test]
+    async fn status_accepts_routing_rules_that_inherit_allowed_models() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".cururu.toml");
         std::fs::write(
@@ -772,11 +800,11 @@ mod tests {
             "version = 1\n[config]\nbase = \"org/shared\"\nbase_ref = \"main\"\nbase_path = \"cururu.toml\"\n[[review.model_routing.rules]]\nid = \"docs\"\nmodel = \"x/cheap\"\nall_paths = [\"docs/**\"]\n",
         )
         .unwrap();
-        status(&path).unwrap();
+        status(&path).await.unwrap();
     }
 
-    #[test]
-    fn status_rejects_a_default_model_outside_allowed_models() {
+    #[tokio::test]
+    async fn status_rejects_a_default_model_outside_allowed_models() {
         // The default model is checked first, whatever LLM_MODEL holds.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".cururu.toml");
@@ -785,7 +813,7 @@ mod tests {
             "version = 1\n[provider]\nmodel = \"foo/not-allowed\"\n[review.model_routing]\nallowed_models = [\"x/allowed\"]\n",
         )
         .unwrap();
-        let error = status(&path).unwrap_err().to_string();
+        let error = status(&path).await.unwrap_err().to_string();
         assert!(error.contains("foo/not-allowed"), "{error}");
         assert!(error.contains("allowed_models (x/allowed"), "{error}");
         assert!(

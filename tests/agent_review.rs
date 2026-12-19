@@ -32,6 +32,11 @@ fn print_config_tests_a_local_shared_base_file_without_tokens() {
     assert!(stderr.contains("foo/not-allowed"), "{stderr}");
     assert!(stderr.contains("allowed_models"), "{stderr}");
     assert!(stderr.contains("local shared base file"), "{stderr}");
+    let status = run(&["status", "--base-file", base.to_str().unwrap()]);
+    assert!(!status.status.success());
+    let status_err = String::from_utf8_lossy(&status.stderr);
+    assert!(status_err.contains("foo/not-allowed"), "{status_err}");
+    assert!(status_err.contains("allowed_models"), "{status_err}");
 
     std::fs::write(
         dir.path().join(".cururu.toml"),

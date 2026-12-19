@@ -810,8 +810,9 @@ max_changed_lines = 150                    # optional; added plus removed lines
   `allowed_models`; each rule's model is checked when the section is read),
   fails with the review's error and says whether the list came from
   `.cururu.toml` or the shared base. It also prints `allowed_models` and the
-  rules. `cururu status` runs the check too when `.cururu.toml` declares the
-  list; it does not load the shared base.
+  rules. `cururu status` runs the same validation: it loads the shared base
+  when a token or `--base-file` is available, and otherwise validates the
+  local layer and says the shared base was not loaded.
 - **Precedence.** An allowed explicit override wins. Otherwise rules are
   evaluated in the order declared and the first whose conditions all hold
   picks the model; with no match, the default model is used.
