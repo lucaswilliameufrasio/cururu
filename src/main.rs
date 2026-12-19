@@ -447,25 +447,6 @@ async fn main() -> anyhow::Result<()> {
             );
         }
     }
-    if !matches!(
-        cli.command,
-        Command::Mcp
-            | Command::PrepareReview { .. }
-            | Command::ReviewLocal { .. }
-            | Command::AgentReview { .. }
-            | Command::ApiReview { .. }
-            | Command::PublishAgentReview { .. }
-            | Command::ApproveHostedReview { .. }
-            | Command::InstallMcp { .. }
-            | Command::InstallSkill { .. }
-            | Command::CheckMcp { .. }
-            | Command::PreviewMcpMerge { .. }
-            | Command::UpdateCodexMcp { .. }
-            | Command::WriteMcpMerge { .. }
-            | Command::UpdateJsoncMcp { .. }
-    ) {
-        dotenvy::dotenv().ok();
-    }
     fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
