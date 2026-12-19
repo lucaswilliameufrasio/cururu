@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- CLI clarity: `--codebase-path` is the preferred spelling for the codebase
+  glob filter (the old `--path` remains as a hidden alias), and the retired
+  `agent-review` command is hidden from `--help` (it still fails with the
+  migration message). Command help now names the shared source flags clearly.
+
 ## [6.10.0] - 2026-12-19
 
 ### Upgrade notes
