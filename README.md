@@ -252,9 +252,10 @@ a change between the final check and the POST can still make the comment stale.
 Submission is never automatically retried; on an uncertain result, check the PR
 before retrying. Review comments, summary/issue comments and published check
 runs are also created once: a transport error may mean GitHub already created
-the comment or check, and failures include only a bounded, sanitized detail. The
-MCP process uses its working directory and explicit environment, and does not
-automatically load `.env`.
+the comment or check, and failures include only a bounded, sanitized detail. Cururu uses its working directory and explicit environment and does not
+automatically load `.env` for any command (a repository `.env` could redirect
+credentials or the provider URL); load variables from your shell or secret
+manager instead.
 
 Add [`docs/examples/cururu-review.yml`](docs/examples/cururu-review.yml) as
 `.github/workflows/cururu-review.yml` (or run `cururu init`), set `LLM_API_KEY`

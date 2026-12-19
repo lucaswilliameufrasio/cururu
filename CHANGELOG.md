@@ -33,6 +33,15 @@ All notable changes to this project will be documented in this file.
   codes (or the sanitized message when local `CURURU_SHOW_PROVIDER_ERRORS=1` is
   enabled).
 
+## [Unreleased]
+
+### Bug Fixes
+
+- Cururu no longer auto-loads `.env` from the working directory for any
+  command. A repository `.env` could otherwise override `GITHUB_API_URL`,
+  `CURURU_SCM_SERVER_URL` or `LLM_BASE_URL` and redirect tokens and diffs to
+  another host; pass environment variables explicitly.
+
 ## [6.7.0] - 2026-12-19
 
 ### Upgrade notes
