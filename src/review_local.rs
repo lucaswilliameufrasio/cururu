@@ -70,12 +70,7 @@ pub async fn review_with_program(
             review,
         });
     }
-    let mut result =
-        crate::review_input::assemble_review(prepared, &prepared.snapshot_sha256, reviews)?;
-    // Keep the model requested with --model even before assemble_review
-    // preserves reported models on its own.
-    model.clone_into(&mut result.model);
-    Ok(result)
+    crate::review_input::assemble_review(prepared, &prepared.snapshot_sha256, reviews)
 }
 
 async fn run_program(program: &str, model: &str, prompt: &str) -> anyhow::Result<String> {

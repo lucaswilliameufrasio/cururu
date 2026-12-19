@@ -334,6 +334,7 @@ mod tests {
                 truncated_paths: vec![],
                 review_instructions: "fixture",
                 review_preferences: json!({}),
+                warnings: vec![],
                 repository_context: None,
                 prior_feedback: vec![],
                 analyzer_evidence: vec![],
