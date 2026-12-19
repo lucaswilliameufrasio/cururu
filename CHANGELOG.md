@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- `cururu status` now loads the shared base when a token (or `--base-file`) is
+  available and validates the composed configuration against `allowed_models`
+  and model routing as a review does; without a token it keeps validating the
+  local layer and says the shared base was not loaded.
+
 ### Added
 
 - `--base-file <FILE>` (global CLI flag) and `CURURU_SHARED_CONFIG_FILE` let

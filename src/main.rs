@@ -494,7 +494,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Setup {
             target: SetupTarget::AutoApproval { write },
         } => return setup::auto_approval(std::path::Path::new(".cururu.toml"), *write, true).await,
-        Command::Status => return setup::status(std::path::Path::new(".cururu.toml")),
+        Command::Status => return setup::status(std::path::Path::new(".cururu.toml")).await,
         Command::ReviewLocal {
             runner,
             model,
