@@ -978,6 +978,8 @@ async fn answer_mention(
         &context,
     )
     .await?;
+    // Model text is untrusted: never let it open a hidden Cururu marker.
+    let answer = crate::output::neutralize_markers(&answer);
     if answer.is_empty() {
         return Ok(());
     }

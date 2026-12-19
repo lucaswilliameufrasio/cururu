@@ -499,7 +499,10 @@ fn portuguese(language: &str) -> bool {
 }
 
 fn code(value: &str) -> String {
-    format!("`{}`", value.replace('`', "'"))
+    format!(
+        "`{}`",
+        crate::output::neutralize_markers(value).replace('`', "'")
+    )
 }
 
 fn location(path: &str, line: Option<u32>) -> String {

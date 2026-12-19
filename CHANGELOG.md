@@ -6,6 +6,13 @@ All notable changes to this project will be documented in this file.
 
 ### Bug Fixes
 
+- Neutralize `<!--` in all model-written text before publishing (findings table,
+  inline findings, reports, mention replies) so a finding or reply cannot forge
+  Cururu's hidden state markers; require every state marker to be a single line
+  of its own, require summary comments to start with the summary marker, and
+  attribute Cururu comments only to the configured bot login (GitHub App slug,
+  `github-actions[bot]`, or `cururu[bot]`; override with `CURURU_BOT_LOGIN`)
+  instead of trusting any bot carrying a marker.
 - Enforce `review.model_routing` (including `allowed_models`) before every
   model call, not only in the hosted PR review: `api-review`, codebase reviews
   from the Action/App and the mention-reply and truncation-recommendation

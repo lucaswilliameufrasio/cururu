@@ -777,6 +777,16 @@ max_changed_lines = 150                    # optional; added plus removed lines
   review is not reused: no incremental selection, no carry-over, and the same
   head is reviewed again, completely, within the existing limits.
 
+### Hidden markers and comment ownership
+
+Cururu neutralizes `<!--` in model-written text before publishing findings,
+reports, summaries and mention replies, so repository text cannot forge its
+hidden state markers. State markers are accepted only as a single line of their
+own, summary comments must start with the Cururu summary marker, and comments
+count as Cururu's only when authored by the configured bot login (the GitHub App
+slug when `GITHUB_APP_SLUG` is set, `github-actions[bot]` in Actions, or
+`cururu[bot]`; override with `CURURU_BOT_LOGIN`).
+
 ### Prior review feedback
 
 Each review reads the replies to earlier Cururu findings and the PR
@@ -982,6 +992,7 @@ through repository configuration.
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `GITHUB_TOKEN` | yes | — | GitHub API token (automatic in Actions) |
+| `CURURU_BOT_LOGIN` | no | App slug / `github-actions[bot]` / `cururu[bot]` | Bot login accepted as Cururu's own when GitHub cannot resolve `/user` |
 | `LLM_API_KEY` | yes | — | LLM provider API key |
 | `LLM_BASE_URL` | no | provider default | Override API base URL |
 | `LLM_MODEL` | no | provider default | Override model name (with `[review.model_routing]`, it must be in `allowed_models` and wins over the rules) |

@@ -555,14 +555,14 @@ mod tests {
             .await;
         for (sha, record) in [("c1", &first), ("c2", &second)] {
             let markers = if sha == "c1" {
-                format!("{} {}", record.marker(), foreign.marker())
+                format!("{}\n{}", record.marker(), foreign.marker())
             } else {
                 record.marker()
             };
             Mock::given(method("GET"))
                 .and(path(format!("/repos/owner/repo/commits/{sha}/check-runs")))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "check_runs": [{"id": 1, "output": {"summary": format!("text {markers}")}}]
+                    "check_runs": [{"id": 1, "output": {"summary": format!("text\n{markers}")}}]
                 })))
                 .mount(&server)
                 .await;
