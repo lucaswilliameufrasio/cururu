@@ -346,6 +346,26 @@ pub fn resolve(
         .map(Some)
 }
 
+/// Like [`resolve`], but for advisory commands that never approve or gate a
+/// PR (`api-review`): rules apply even if the repository also configures
+/// `auto_approval` or `fail_on` for hosted reviews.
+pub fn resolve_advisory(
+    config: &crate::config::AppConfig,
+    input: &RoutingInput,
+) -> anyhow::Result<Option<ModelChoice>> {
+    let Some(routing) = &config.review.model_routing else {
+        return Ok(None);
+    };
+    routing
+        .choose(
+            &config.configured_model,
+            config.model_override.as_deref(),
+            input,
+            false,
+        )
+        .map(Some)
+}
+
 /// `config` with the chosen model, or None when it already uses it.
 #[must_use]
 pub fn apply(
@@ -742,6 +762,71 @@ max_changed_lines = 150
             super::ChoiceSource::Override
         );
         assert_eq!(requested_models(&server).await, [TERRA, FLASH]);
+    }
+
+    #[tokio::test]
+    async fn api_review_rejects_a_disallowed_model_before_any_call() {
+        let server = fake_provider().await;
+        let mut config = config(&server, CONFIG);
+        config.llm.model = "x/expensive".into();
+        config.model_override = Some("x/expensive".into());
+        let prepared = crate::review_input::prepare(
+            &config,
+            &file_diff("src/lib.rs", 4),
+            "head".into(),
+            "local",
+        )
+        .unwrap();
+        let error = crate::review_with_api(&config, &prepared)
+            .await
+            .err()
+            .expect("a disallowed model must fail")
+            .to_string();
+        assert!(error.contains("allowed_models"), "{error}");
+        assert!(error.contains("x/expensive"), "{error}");
+        assert_eq!(requested_models(&server).await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn api_review_applies_an_allowed_routing_rule() {
+        let server = fake_provider().await;
+        let mut config = config(&server, CONFIG);
+        // api-review is advisory even when hosted reviews configure guards.
+        config.auto_approval.enabled = true;
+        let prepared = crate::review_input::prepare(
+            &config,
+            &file_diff("docs/guide/setup.md", 40),
+            "head".into(),
+            "local",
+        )
+        .unwrap();
+        let run = crate::review_with_api(&config, &prepared).await.unwrap();
+        assert_eq!(requested_models(&server).await, [FLASH]);
+        assert_eq!(run.reviews[0].review.model, FLASH);
+    }
+
+    #[tokio::test]
+    async fn codebase_review_checks_allowed_models_without_rewriting_the_model() {
+        let server = fake_provider().await;
+        let config = config(&server, CONFIG);
+        let prepared = crate::review_input::prepare(
+            &config,
+            &file_diff("docs/guide/setup.md", 40),
+            "head".into(),
+            "codebase",
+        )
+        .unwrap();
+        crate::review_with_api(&config, &prepared).await.unwrap();
+        assert_eq!(requested_models(&server).await, [TERRA]);
+        let mut disallowed = config;
+        disallowed.llm.model = "x/expensive".into();
+        disallowed.model_override = Some("x/expensive".into());
+        let error = crate::review_with_api(&disallowed, &prepared)
+            .await
+            .err()
+            .expect("disallowed override must fail")
+            .to_string();
+        assert!(error.contains("allowed_models"), "{error}");
     }
 
     #[tokio::test]

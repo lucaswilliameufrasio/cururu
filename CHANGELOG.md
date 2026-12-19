@@ -13,6 +13,12 @@ All notable changes to this project will be documented in this file.
   attribute Cururu comments only to the configured bot login (GitHub App slug,
   `github-actions[bot]`, or `cururu[bot]`; override with `CURURU_BOT_LOGIN`)
   instead of trusting any bot carrying a marker.
+- Enforce `review.model_routing` (including `allowed_models`) before every
+  model call, not only in the hosted PR review: `api-review`, codebase reviews
+  from the Action/App and the mention-reply and truncation-recommendation
+  helpers now refuse a disallowed default/override before contacting a
+  provider. Advisory `api-review` also applies allowed routing rules; codebase
+  reviews enforce the list without rule rewrites.
 
 ## [6.7.0] - 2026-12-19
 
