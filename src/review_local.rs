@@ -290,11 +290,10 @@ fn strip_ansi(text: &str) -> String {
 pub async fn run_local(
     runner: Runner,
     model: &str,
-    base: Option<&str>,
-    head: Option<&str>,
+    target: &crate::ReviewTarget,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(!model.trim().is_empty(), "--model must not be empty");
-    let (config, prepared) = prepare_for_local_review(base, head).await?;
+    let (config, prepared) = crate::prepare_api_review(target).await?;
     validate_selected_model(&config, &prepared, model)?;
     let result = review_with_program(&prepared, model, runner.executable()).await?;
     println!("{}", serde_json::to_string_pretty(&result)?);
@@ -317,18 +316,6 @@ fn validate_selected_model(
             .context("review.model_routing does not allow this model")?;
     }
     Ok(())
-}
-
-async fn prepare_for_local_review(
-    base: Option<&str>,
-    head: Option<&str>,
-) -> anyhow::Result<(AppConfig, PreparedReview)> {
-    let target = crate::ReviewTarget::Local(crate::LocalTarget {
-        root: ".".into(),
-        base: base.map(str::to_owned),
-        head: head.map(str::to_owned),
-    });
-    crate::prepare_api_review(&target).await
 }
 
 #[cfg(test)]

@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- `review-local` and `api-review` now accept the same source flags as
+  `prepare-review`: `--files` (files/directories/globs from disk, with or
+  without Git), `--stdin` snippets, `--codebase`, and `--pr` (`api-review`);
+  all three share one source selector, and `api-review`/`review-local` keep
+  defaulting to local changes. `review-local --files` works in any folder.
+
 ## [6.9.0] - 2026-12-19
 
 ### Upgrade notes

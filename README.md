@@ -57,6 +57,30 @@ The final command prints the assembled review JSON. The range excludes
 uncommitted changes, uses the target branch's policy, and takes the diff
 from the merge base. Use `--pr` for hosted PR threads and replies.
 
+### Choosing a review source
+
+`prepare-review`, `api-review` and `review-local` share the same source flags,
+so choosing the input is the same in all three:
+
+| Flag | Reads | Needs Git? | Needs GitHub token/network? |
+|---|---|---|---|
+| *(none)* / `--local` | tracked staged and unstaged changes against `HEAD` (default for `api-review`/`review-local`) | yes | no |
+| `--files <PATH>...` | explicit files, directories or globs from disk, tracked, untracked or outside any repository | no | no |
+| `--stdin` | a pasted snippet from standard input (combined with `--files` if needed) | no | no |
+| `--codebase` (+ `--path GLOB`) | committed files at `HEAD` as existing code | yes | no |
+| `--pr` | the configured GitHub PR | no | yes |
+
+`prepare-review` requires one explicit source; `api-review` and `review-local`
+default to the local diff. `--base`/`--head` select a local commit range;
+`--path` is only for `--codebase`. For example, from any folder:
+
+```bash
+cururu prepare-review --files ./main.rs
+cururu review-local --runner opencode --model opencode-go/deepseek-v4.1-flash --files ./main.rs
+cururu api-review --files ./main.rs --confirm-send
+cat trecho.rs | cururu review-local --runner opencode --model opencode-go/deepseek-v4.1-flash --stdin
+```
+
 ### Agent review input (experimental)
 
 `cururu prepare-review --local` emits a bounded JSON snapshot of tracked staged
@@ -116,9 +140,13 @@ cururu review-local --runner opencode --model opencode-go/deepseek-v4.1-flash
 # optional commit range, like a PR into the base branch:
 cururu review-local --runner opencode --model opencode-go/deepseek-v4.1-flash \
   --base main --head HEAD
+# or explicit files / pasted snippet, with or without Git:
+cururu review-local --runner opencode --model opencode-go/deepseek-v4.1-flash \
+  --files ./main.rs
+cat trecho.rs | cururu review-local --runner opencode --model opencode-go/deepseek-v4.1-flash --stdin
 ```
 
-`review-local` prepares the same local snapshot as `prepare-review --local`,
+`review-local` prepares the same snapshot as `prepare-review` for the chosen source (`--files`, `--stdin`, `--codebase` or `--pr` also work),
 then invokes `opencode run -m <model> --auto` for each chunk with Cururu's
 `review_instructions` and the chunk `text` (plus the files list and the strict
 JSON contract), passed as a private temporary file attached to the runner
