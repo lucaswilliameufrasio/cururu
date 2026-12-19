@@ -802,6 +802,8 @@ async fn main() -> anyhow::Result<()> {
             }
             Err(error) => return Err(error).context("failed to read .cururu.toml"),
         }
+        // The same check a review makes before any model call.
+        model_routing::check_configuration(&config)?;
         print_redacted_config(&config);
         return Ok(());
     }
@@ -846,6 +848,7 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 println!("No .cururu.toml found at the trusted base commit.");
             }
+            model_routing::check_configuration(&config)?;
             print_redacted_config(&config);
             return Ok(());
         }
@@ -1385,6 +1388,9 @@ async fn merge_review_config(
 ) -> anyhow::Result<Option<config::SharedConfigSnapshot>> {
     let Some(shared) = AppConfig::shared_base_from_toml(local_raw)? else {
         config.merge_toml_str(local_raw)?;
+        if let Some(routing) = &mut config.review.model_routing {
+            routing.allowed_models_source = Some(LOCAL_CONFIG_LABEL.into());
+        }
         return Ok(None);
     };
     // Validate the repository file on its own first, so its errors name it.
@@ -1418,7 +1424,11 @@ async fn merge_review_config(
             "shared configuration cannot extend another base (recursive references are disabled)"
         );
     }
-    merge_composed_config(config, &shared_raw, local_raw)?;
+    let label = format!(
+        "the shared base {}:{} at {shared_commit}",
+        shared.repository, shared.path
+    );
+    merge_composed_config(config, &shared_raw, local_raw, &label)?;
     Ok(Some(config::SharedConfigSnapshot {
         source: shared,
         commit: shared_commit,
@@ -1436,14 +1446,29 @@ fn merge_composed_config(
     config: &mut AppConfig,
     shared_raw: &str,
     local_raw: &str,
+    shared_label: &str,
 ) -> anyhow::Result<()> {
     config
         .clone()
         .merge_toml_layer(shared_raw)
         .context("invalid shared base configuration")?;
     let effective = AppConfig::compose_toml(shared_raw, local_raw)?;
-    config.merge_toml_str(&effective)
+    config.merge_toml_str(&effective)?;
+    if let Some(routing) = &mut config.review.model_routing {
+        routing.allowed_models_source = Some(
+            if model_routing::declares_allowed_models(local_raw) {
+                LOCAL_CONFIG_LABEL
+            } else {
+                shared_label
+            }
+            .into(),
+        );
+    }
+    Ok(())
 }
+
+/// How errors name the repository's own configuration file.
+const LOCAL_CONFIG_LABEL: &str = "the repository file .cururu.toml";
 
 fn initialize_repository() -> anyhow::Result<()> {
     initialize_repository_at(std::path::Path::new("."))
@@ -1679,6 +1704,14 @@ fn print_redacted_config(config: &AppConfig) {
         config.review.suggestion_detail
     );
     println!("review.comment_mode: {:?}", config.review.comment_mode);
+    match &config.review.model_routing {
+        Some(routing) => {
+            for line in model_routing::describe(routing) {
+                println!("{line}");
+            }
+        }
+        None => println!("review.model_routing: not configured"),
+    }
     println!("policy: {:#?}", config.review.policy);
     println!("context: {:#?}", config.context);
     println!("summary: {:#?}", config.summary);
@@ -1768,7 +1801,13 @@ all_paths = ["docs/**"]
         let mut config = config_without_model_override();
         // The repository file alone is a valid layer.
         config.clone().merge_toml_layer(LOCAL_RULES_ONLY).unwrap();
-        super::merge_composed_config(&mut config, SHARED_WITH_ROUTING, LOCAL_RULES_ONLY).unwrap();
+        super::merge_composed_config(
+            &mut config,
+            SHARED_WITH_ROUTING,
+            LOCAL_RULES_ONLY,
+            "the shared base",
+        )
+        .unwrap();
         let routing = config.review.model_routing.unwrap();
         assert_eq!(
             routing.allowed_models,
@@ -1784,6 +1823,7 @@ all_paths = ["docs/**"]
             &mut config_without_model_override(),
             shared,
             LOCAL_RULES_ONLY,
+            "the shared base",
         )
         .unwrap_err();
         let message = format!("{error:#}");
@@ -1813,7 +1853,8 @@ all_paths = ["docs/**"]
             "{LOCAL_RULES_ONLY}\n[review.model_routing]\nallowed_models = [\"openai/gpt-6.1-terra\", \"deepseek/deepseek-v4.1-flash-1214\", \"x/local-only\"]\n"
         );
         let mut config = config_without_model_override();
-        super::merge_composed_config(&mut config, SHARED_WITH_ROUTING, &local).unwrap();
+        super::merge_composed_config(&mut config, SHARED_WITH_ROUTING, &local, "the shared base")
+            .unwrap();
         assert_eq!(
             config.review.model_routing.unwrap().allowed_models,
             [
@@ -1821,6 +1862,52 @@ all_paths = ["docs/**"]
                 "deepseek/deepseek-v4.1-flash-1214",
                 "x/local-only"
             ]
+        );
+    }
+
+    #[test]
+    fn a_default_model_outside_inherited_allowed_models_names_the_shared_base() {
+        let local = format!("{LOCAL_RULES_ONLY}\n[provider]\nmodel = \"foo/not-allowed\"\n");
+        let mut config = config_without_model_override();
+        super::merge_composed_config(
+            &mut config,
+            SHARED_WITH_ROUTING,
+            &local,
+            "the shared base org/shared-config:configs/cururu/base.toml at abc",
+        )
+        .unwrap();
+        let error = crate::model_routing::check_configuration(&config)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("the default model ([provider].model) `foo/not-allowed`"),
+            "{error}"
+        );
+        assert!(
+            error
+                .contains("declared in the shared base org/shared-config:configs/cururu/base.toml"),
+            "{error}"
+        );
+        // print-config shows the list, where it came from and the rules.
+        let lines = crate::model_routing::describe(config.review.model_routing.as_ref().unwrap());
+        assert!(lines[0].starts_with("review.model_routing.allowed_models: [deepseek/deepseek-v4.1-flash-1214, openai/gpt-6.1-terra] (from the shared base"), "{lines:?}");
+        assert_eq!(
+            lines[1],
+            "review.model_routing.rules[0]: id docs, model openai/gpt-6.1-terra, all_paths [docs/**]"
+        );
+        // Declared in the repository file, the error names that file.
+        let own = format!(
+            "{local}\n[review.model_routing]\nallowed_models = [\"openai/gpt-6.1-terra\"]\n"
+        );
+        let mut config = config_without_model_override();
+        super::merge_composed_config(&mut config, SHARED_WITH_ROUTING, &own, "the shared base")
+            .unwrap();
+        let error = crate::model_routing::check_configuration(&config)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("declared in the repository file .cururu.toml"),
+            "{error}"
         );
     }
 

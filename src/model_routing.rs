@@ -22,6 +22,9 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 pub struct ModelRouting {
     pub allowed_models: Vec<String>,
     pub rules: Vec<ModelRule>,
+    /// Which file declared `allowed_models` (the repository file or the
+    /// shared base), for error messages; set once the files are merged.
+    pub allowed_models_source: Option<String>,
 }
 
 /// One `[[review.model_routing.rules]]` entry.
@@ -29,6 +32,7 @@ pub struct ModelRouting {
 pub struct ModelRule {
     pub id: String,
     pub model: String,
+    pub all_paths: Vec<String>,
     matcher: GlobSet,
     pub max_changed_files: Option<usize>,
     pub max_changed_lines: Option<usize>,
@@ -175,6 +179,7 @@ impl ModelRouting {
             rules.push(ModelRule {
                 id: rule.id,
                 model: rule.model,
+                all_paths: rule.all_paths,
                 matcher: builder.build()?,
                 max_changed_files: rule.max_changed_files,
                 max_changed_lines: rule.max_changed_lines,
@@ -183,15 +188,35 @@ impl ModelRouting {
         Ok(Self {
             allowed_models,
             rules,
+            allowed_models_source: None,
         })
     }
 
     fn ensure_allowed(&self, model: &str, what: &str) -> anyhow::Result<()> {
+        let source = self
+            .allowed_models_source
+            .as_deref()
+            .map_or_else(String::new, |source| format!(", declared in {source}"));
         anyhow::ensure!(
             self.allowed_models.iter().any(|allowed| allowed == model),
-            "{what} `{model}` is not in review.model_routing.allowed_models ({}); add it to the list or choose a listed model",
+            "{what} `{model}` is not in review.model_routing.allowed_models ({}{source}); add it to the list or choose a listed model",
             self.allowed_models.join(", ")
         );
+        Ok(())
+    }
+
+    /// The check a review makes before any model call, without a PR: the
+    /// default model and an explicit override must be allowed. Each rule's
+    /// model was checked when the section was read.
+    pub fn check_models(
+        &self,
+        default_model: &str,
+        override_model: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.ensure_allowed(default_model, "the default model ([provider].model)")?;
+        if let Some(model) = override_model {
+            self.ensure_allowed(model, "the explicit model override (LLM_MODEL / llm_model)")?;
+        }
         Ok(())
     }
 
@@ -204,9 +229,8 @@ impl ModelRouting {
         input: &RoutingInput,
         deciding: bool,
     ) -> anyhow::Result<ModelChoice> {
-        self.ensure_allowed(default_model, "the default model ([provider].model)")?;
+        self.check_models(default_model, override_model)?;
         if let Some(model) = override_model {
-            self.ensure_allowed(model, "the explicit model override (LLM_MODEL / llm_model)")?;
             return Ok(ModelChoice {
                 model: model.to_owned(),
                 source: ChoiceSource::Override,
@@ -237,6 +261,64 @@ impl ModelRouting {
                 },
             ))
     }
+}
+
+/// Whether a configuration file sets `review.model_routing.allowed_models`.
+#[must_use]
+pub fn declares_allowed_models(raw: &str) -> bool {
+    toml::from_str::<toml::Value>(raw).is_ok_and(|value| {
+        value
+            .get("review")
+            .and_then(|review| review.get("model_routing"))
+            .and_then(|routing| routing.get("allowed_models"))
+            .is_some()
+    })
+}
+
+/// Check the models of the merged configuration as a review would, without
+/// a PR: for `print-config` and `status`.
+pub fn check_configuration(config: &crate::config::AppConfig) -> anyhow::Result<()> {
+    config
+        .review
+        .model_routing
+        .as_ref()
+        .map_or(Ok(()), |routing| {
+            routing.check_models(&config.configured_model, config.model_override.as_deref())
+        })
+}
+
+/// Lines describing `[review.model_routing]` for `print-config`.
+#[must_use]
+pub fn describe(routing: &ModelRouting) -> Vec<String> {
+    let mut lines = vec![format!(
+        "review.model_routing.allowed_models: [{}]{}",
+        routing.allowed_models.join(", "),
+        routing
+            .allowed_models_source
+            .as_deref()
+            .map_or_else(String::new, |source| format!(" (from {source})"))
+    )];
+    if routing.rules.is_empty() {
+        lines.push("review.model_routing.rules: none".into());
+    }
+    for (index, rule) in routing.rules.iter().enumerate() {
+        let mut line = format!(
+            "review.model_routing.rules[{index}]: id {}, model {}, all_paths [{}]",
+            rule.id,
+            rule.model,
+            rule.all_paths.join(", ")
+        );
+        if let Some(max) = rule.max_changed_files {
+            use std::fmt::Write as _;
+            let _ = write!(line, ", max_changed_files {max}");
+        }
+        if let Some(max) = rule.max_changed_lines {
+            use std::fmt::Write as _;
+            let _ = write!(line, ", max_changed_lines {max}");
+        }
+        lines.push(line);
+    }
+    lines
 }
 
 /// Whether the review decides an auto-approval or a quality gate.

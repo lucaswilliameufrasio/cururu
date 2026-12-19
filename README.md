@@ -672,6 +672,13 @@ max_changed_lines = 150                    # optional; added plus removed lines
   `.cururu.toml` replaces the base's whole list, it is not appended, so repeat
   the base's models you still want. The configuration fails when no layer
   declares `allowed_models`.
+- **Check before CI.** `cururu print-config` makes the same check as a
+  review (the default model and any `LLM_MODEL` override must be in
+  `allowed_models`; each rule's model is checked when the section is read),
+  fails with the review's error and says whether the list came from
+  `.cururu.toml` or the shared base. It also prints `allowed_models` and the
+  rules. `cururu status` runs the check too when `.cururu.toml` declares the
+  list; it does not load the shared base.
 - **Precedence.** An allowed explicit override wins. Otherwise rules are
   evaluated in the order declared and the first whose conditions all hold
   picks the model; with no match, the default model is used.

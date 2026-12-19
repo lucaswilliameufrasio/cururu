@@ -409,6 +409,7 @@ fn print_auto_approval(config: &AppConfig, shared_base: bool) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn status(path: &Path) -> anyhow::Result<()> {
     let mut config = AppConfig::from_local_env()?;
     let raw = match std::fs::read_to_string(path) {
@@ -449,6 +450,26 @@ pub fn status(path: &Path) -> anyhow::Result<()> {
             shared.describe_reference()
         ),
         (Some(_), None) => println!("  Configuration: {}", path.display()),
+    }
+    if shared.is_none()
+        && let Some(routing) = &mut config.review.model_routing
+    {
+        routing.allowed_models_source = Some("the repository file .cururu.toml".into());
+    }
+    // The check a review makes before any model call; with a shared base it
+    // runs only when this file declares the list (the base is not loaded).
+    crate::model_routing::check_configuration(&config)?;
+    match (&config.review.model_routing, &shared) {
+        (Some(routing), _) => println!(
+            "  Model routing: {} allowed model(s), {} rule(s); default model {} is allowed",
+            routing.allowed_models.len(),
+            routing.rules.len(),
+            config.configured_model
+        ),
+        (None, Some(_)) => println!(
+            "  Model routing: not set in this file; the shared configuration may set it (check `cururu print-config`)"
+        ),
+        (None, None) => println!("  Model routing: off"),
     }
     let review = &config.review;
     println!(
@@ -668,5 +689,24 @@ mod tests {
         )
         .unwrap();
         status(&path).unwrap();
+    }
+
+    #[test]
+    fn status_rejects_a_default_model_outside_allowed_models() {
+        // The default model is checked first, whatever LLM_MODEL holds.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".cururu.toml");
+        std::fs::write(
+            &path,
+            "version = 1\n[provider]\nmodel = \"foo/not-allowed\"\n[review.model_routing]\nallowed_models = [\"x/allowed\"]\n",
+        )
+        .unwrap();
+        let error = status(&path).unwrap_err().to_string();
+        assert!(error.contains("foo/not-allowed"), "{error}");
+        assert!(error.contains("allowed_models (x/allowed"), "{error}");
+        assert!(
+            error.contains("declared in the repository file .cururu.toml"),
+            "{error}"
+        );
     }
 }
