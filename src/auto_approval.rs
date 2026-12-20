@@ -1390,6 +1390,7 @@ mod tests {
             reviewed_files: None,
             incremental: None,
             model_choice: None,
+            reasoning_effort: None,
         }
     }
 

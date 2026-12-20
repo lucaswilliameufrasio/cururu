@@ -86,6 +86,8 @@ pub struct ReviewOutput {
     pub incremental: Option<crate::incremental::Selection>,
     /// The model `[review.model_routing]` chose and why, when configured.
     pub model_choice: Option<crate::model_routing::ModelChoice>,
+    /// The configured `reasoning_effort`, shown next to the model when set.
+    pub reasoning_effort: Option<String>,
 }
 
 impl ReviewOutput {
@@ -605,6 +607,7 @@ pub async fn run_review_with_evaluator_tracked(
         reviewed_files,
         incremental: selection,
         model_choice,
+        reasoning_effort: config.llm.reasoning_effort.clone(),
     })
 }
 

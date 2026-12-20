@@ -392,6 +392,13 @@ fn render_header(output: &ReviewOutput, out: &mut String) {
         "**Model:** `{}`  ",
         neutralize_markers(&output.model).replace('`', "'")
     );
+    if let Some(effort) = &output.reasoning_effort {
+        let _ = writeln!(
+            out,
+            "**Reasoning effort:** `{}`  ",
+            neutralize_markers(effort).replace('`', "'")
+        );
+    }
     if let Some(choice) = &output.model_choice {
         let _ = writeln!(out, "**Model choice:** {}  ", escape_md(&choice.reason()));
     }
@@ -801,6 +808,7 @@ mod tests {
             reviewed_files: None,
             incremental: None,
             model_choice: None,
+            reasoning_effort: None,
             evaluation: Some(crate::evaluation::EvaluationReport {
                 model: "jev-1.13.0".into(),
                 findings: vec![crate::evaluation::EvaluatedFinding {
@@ -831,6 +839,12 @@ mod tests {
         assert!(body.contains("0.20"));
         assert!(body.contains("Evaluator token usage: 10 input / 2 output"));
         assert!(body.contains("3 candidate(s) were not sent to Jev"));
+        assert!(!body.contains("**Reasoning effort:**"));
+
+        let mut with_effort = output;
+        with_effort.reasoning_effort = Some("low".into());
+        let body = render_summary_comment(&with_effort);
+        assert!(body.contains("**Model:** `m`  \n**Reasoning effort:** `low`  \n"));
     }
 
     #[test]
@@ -875,6 +889,7 @@ mod tests {
             reviewed_files: None,
             incremental: None,
             model_choice: None,
+            reasoning_effort: None,
         };
         let body = render_summary_comment(&output);
         assert!(body.contains("Provider-reported cost (this review):** `$0.123456`"));
@@ -967,6 +982,7 @@ mod tests {
             reviewed_files: None,
             incremental: None,
             model_choice: None,
+            reasoning_effort: None,
         };
         let body = render_summary_comment(&output);
         assert!(body.lines().next() == Some(marker()), "{body}");
