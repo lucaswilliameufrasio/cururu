@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.11.1] - 2026-12-20
+
+### Upgrade notes
+
+- The review summary now shows `**Reasoning effort:**` below the model when
+  `reasoning_effort` is configured. Nothing changes when it is not set.
+
+
+### Chores
+
+- Pin v6.11.0 OCI digest
+
+### Features
+
+- *(summary)* Show the configured reasoning effort next to the model
+
 ## [6.11.0] - 2026-12-20
 
 ### Upgrade notes
