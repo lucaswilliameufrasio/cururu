@@ -194,9 +194,12 @@ impl OpenAiCompatibleAgent {
         let response = bounded_review_response(response, &self.settings.model)
             .await
             .map_err(|error| {
-                // An oversized response is deterministic; a truncated or
-                // unreadable body is usually a provider hiccup.
-                if error.to_string().contains("exceeds size limit") {
+                // An oversized response and a response cut off at the output
+                // limit are deterministic; a truncated or unreadable body is
+                // usually a provider hiccup.
+                if error.is::<InvalidReviewOutput>()
+                    || error.to_string().contains("exceeds size limit")
+                {
                     error
                 } else {
                     TransientProviderError(error.to_string()).into()
@@ -461,6 +464,17 @@ fn parse_chat_response(bytes: &[u8], model: &str) -> anyhow::Result<ChatResponse
             message.push_str("; response excerpt ");
             message.push_str(&diagnostics::excerpt(bytes));
         }
+        // A model that spends the whole output limit (often on reasoning)
+        // returns no usable content. Repeating the same request repeats the
+        // bill and the failure; report it as cut off so the caller retries
+        // once with a larger limit instead.
+        if let Some(reason @ ("length" | "max_tokens")) = facts.finish_reason.as_deref() {
+            warn!("{message}");
+            return InvalidReviewOutput {
+                finish_reason: reason.to_owned(),
+            }
+            .into();
+        }
         anyhow::anyhow!(message)
     })
 }
@@ -669,7 +683,7 @@ mod tests {
                 "model": "deepseek/deepseek-v4.1-flash-1214",
                 "choices": [{
                     "message": {"content": null, "reasoning": "fn private_code() { sk_test_0123456789abcdef }"},
-                    "finish_reason": "length"
+                    "finish_reason": "stop"
                 }],
                 "usage": {"prompt_tokens": 100, "completion_tokens": 8000, "total_tokens": 8100}
             })))
@@ -693,7 +707,7 @@ mod tests {
         );
         assert!(
             error.ends_with(
-                "finish_reason length; output tokens 8000; model deepseek/deepseek-v4.1-flash-1214)"
+                "finish_reason stop; output tokens 8000; model deepseek/deepseek-v4.1-flash-1214)"
             ),
             "{error}"
         );
@@ -727,6 +741,31 @@ mod tests {
         );
         assert!(error.contains("no credit"), "{error}");
         assert!(!error.contains("Insufficient credits"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn null_content_at_the_output_limit_is_cut_off_and_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": null}, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 100}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let agent = OpenAiCompatibleAgent::new(settings(server.uri()), String::new())
+            .unwrap()
+            .with_retry_delays(vec![std::time::Duration::ZERO; 4]);
+        let chunk = DiffChunk {
+            index: 0,
+            files: vec!["a".into()],
+            text: "diff".into(),
+        };
+        let error = agent.review_chunk(&chunk).await.unwrap_err();
+        let failure = error.downcast_ref::<InvalidReviewOutput>().unwrap();
+        assert_eq!(failure.finish_reason, "length");
     }
 
     #[tokio::test]
