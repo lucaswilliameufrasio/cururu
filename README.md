@@ -458,6 +458,7 @@ name = "openrouter"
 model = "openai/gpt-6-luna"
 temperature = 0.1
 max_output_tokens = 8000
+# reasoning_effort = "low"  # optional; omit to keep the model's default
 
 [review]
 max_diff_bytes = 180000
@@ -510,10 +511,10 @@ exclude = ["**/generated/**", "**/*.min.js"]
 | `openai` | `gpt-6-luna` | `https://api.openai.com/v1` | See provider pricing | See provider pricing |
 | `groq` | `openai/gpt-oss-120b` | `https://api.groq.com/openai/v1` | $0.15 | $0.60 |
 
-`base_url`, `model`, `temperature`, and `max_output_tokens` in TOML override the
-provider defaults. Environment variables `LLM_BASE_URL`, `LLM_MODEL`,
-`LLM_TEMPERATURE`, and `LLM_MAX_OUTPUT_TOKENS` override the corresponding TOML
-values.
+`base_url`, `model`, `temperature`, `max_output_tokens`, and `reasoning_effort`
+in TOML override the provider defaults. Environment variables `LLM_BASE_URL`,
+`LLM_MODEL`, `LLM_TEMPERATURE`, `LLM_MAX_OUTPUT_TOKENS`, and
+`LLM_REASONING_EFFORT` override the corresponding TOML values.
 
 `temperature` controls how deterministic the review is. Keep it low (`0.0` to
 `0.2`) for consistent, factual code reviews; increase it only when a project
@@ -528,6 +529,13 @@ HTTP 402. Reasoning models (Gemini, Kimi, GLM and others) spend part of the
 limit on hidden reasoning: when a complete answer uses 90% or more of the
 limit, the log warns with the reasoning share, and such models usually need
 `16000` or more.
+`reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high` or `xhigh`) is
+sent as the `reasoning_effort` request field on OpenAI-compatible providers
+(OpenAI, OpenRouter, Groq, DeepSeek, Z.ai); when unset, nothing is sent and the
+model keeps its default. Not every model accepts every level, and some ignore
+the field. A lower effort spends fewer reasoning tokens and usually costs less,
+at the risk of shallower findings. `anthropic` and `bedrock` reject the
+setting instead of silently dropping it.
 When the provider refuses a request, the error names the likely cause and the
 setting to change, plus the provider's error code when it is one of the documented public codes
 (for example `invalid_request_error`). Responses without `choices` follow the
@@ -1083,6 +1091,7 @@ through repository configuration.
 | `LLM_MODEL` | no | provider default | Override model name (with `[review.model_routing]`, it must be in `allowed_models` and wins over the rules) |
 | `LLM_TEMPERATURE` | no | `0.1` | Override response randomness |
 | `LLM_MAX_OUTPUT_TOKENS` | no | `8000` | Override maximum response tokens |
+| `LLM_REASONING_EFFORT` | no | provider default | Reasoning effort for OpenAI-compatible providers (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`) |
 | `CURURU_PROVIDER` | no | `openrouter` | Override provider name |
 | `CURURU_IGNORE` | no | lockfiles, dist, build | Comma-separated globs to skip in diff |
 | `CURURU_MAX_DIFF_BYTES` | no | `180000` | Hard cap for reviewed diff size |

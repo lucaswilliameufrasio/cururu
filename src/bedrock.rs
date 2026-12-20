@@ -139,6 +139,7 @@ impl BedrockAgent {
         system: String,
         preferences: Option<serde_json::Value>,
     ) -> anyhow::Result<Self> {
+        config.ensure_reasoning_effort_supported()?;
         let env_region = region_from_env()?;
         let auth = BedrockAuth::resolve(&config.api_key)?;
         Self::with_auth(config, system, preferences, auth, env_region)
@@ -680,6 +681,7 @@ mod tests {
             model: model.into(),
             temperature: 0.1,
             max_output_tokens: 100,
+            reasoning_effort: None,
         }
     }
 

@@ -29,17 +29,23 @@ pub fn native_agent(
     })
 }
 
-pub fn build_agent(config: &LlmConfig, prompt: String) -> anyhow::Result<Box<dyn ReviewAgent>> {
-    if config.provider.has_native_transport() {
-        return native_agent(config, || prompt, None)?.context("no native transport");
-    }
-    let settings = OpenAiCompatibleSettings {
+/// Settings for the OpenAI-compatible transport from the resolved config.
+pub fn openai_settings(config: &LlmConfig) -> OpenAiCompatibleSettings {
+    OpenAiCompatibleSettings {
         base_url: config.base_url.clone(),
         api_key: config.api_key.clone(),
         model: config.model.clone(),
         temperature: config.temperature,
         max_output_tokens: config.max_output_tokens,
-    };
+        reasoning_effort: config.reasoning_effort.clone(),
+    }
+}
+
+pub fn build_agent(config: &LlmConfig, prompt: String) -> anyhow::Result<Box<dyn ReviewAgent>> {
+    if config.provider.has_native_transport() {
+        return native_agent(config, || prompt, None)?.context("no native transport");
+    }
+    let settings = openai_settings(config);
     Ok(Box::new(OpenAiCompatibleAgent::new(settings, prompt)?))
 }
 
@@ -57,13 +63,7 @@ pub fn build_review_agent(
     if config.provider.has_native_transport() {
         return native_agent(config, || prompt, Some(evidence))?.context("no native transport");
     }
-    let settings = OpenAiCompatibleSettings {
-        base_url: config.base_url.clone(),
-        api_key: config.api_key.clone(),
-        model: config.model.clone(),
-        temperature: config.temperature,
-        max_output_tokens: config.max_output_tokens,
-    };
+    let settings = openai_settings(config);
     Ok(Box::new(
         OpenAiCompatibleAgent::new(settings, prompt)?.with_host_review_evidence(&text)?,
     ))
@@ -99,13 +99,7 @@ pub async fn recommend_after_truncation(
         }
         _ => {}
     }
-    let settings = OpenAiCompatibleSettings {
-        base_url: config.base_url.clone(),
-        api_key: config.api_key.clone(),
-        model: config.model.clone(),
-        temperature: config.temperature,
-        max_output_tokens: config.max_output_tokens,
-    };
+    let settings = openai_settings(config);
     OpenAiCompatibleAgent::new(settings, String::new())?
         .recommend_after_truncation(finish_reason)
         .await
@@ -342,6 +336,7 @@ mod tests {
                 model: "test-model".into(),
                 temperature: 0.1,
                 max_output_tokens: 100,
+                reasoning_effort: None,
             },
             "Review prompt".into(),
         )
@@ -382,6 +377,7 @@ mod tests {
                 model: provider.default_model().into(),
                 temperature: 0.1,
                 max_output_tokens: 100,
+                reasoning_effort: None,
             };
             let agent = build_agent(&config, "fixture instructions".into()).unwrap();
             let chunk = DiffChunk {

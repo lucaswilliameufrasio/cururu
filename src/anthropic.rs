@@ -46,6 +46,7 @@ impl AnthropicAgent {
         system: String,
         preferences: Option<serde_json::Value>,
     ) -> anyhow::Result<Self> {
+        config.ensure_reasoning_effort_supported()?;
         Ok(Self {
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -301,6 +302,7 @@ mod tests {
             model: "fixture".into(),
             temperature: 0.1,
             max_output_tokens: 3000,
+            reasoning_effort: None,
         };
         assert_eq!(
             crate::agent::answer_conversation(&config, "neutral", "expert", "question", "context")
@@ -358,6 +360,7 @@ mod tests {
                 model: "fixture".into(),
                 temperature: 0.1,
                 max_output_tokens: 100,
+                reasoning_effort: None,
             };
             let agent = AnthropicAgent::new(&config, String::new(), None).unwrap();
             let chunk = cururu_core::DiffChunk {
@@ -398,6 +401,7 @@ mod tests {
             model: "fixture".into(),
             temperature: 0.1,
             max_output_tokens: 100,
+            reasoning_effort: None,
         };
         let agent = AnthropicAgent::new(&config, String::new(), None).unwrap();
         let chunk = cururu_core::DiffChunk {
@@ -444,6 +448,7 @@ mod tests {
                 model: "fixture-model".into(),
                 temperature: 0.1,
                 max_output_tokens: 100,
+                reasoning_effort: None,
             };
             let agent = AnthropicAgent::new(&config, "instructions".into(), None).unwrap();
             let chunk = cururu_core::DiffChunk {
@@ -480,6 +485,7 @@ mod tests {
             model: "fixture".into(),
             temperature: 0.1,
             max_output_tokens: 100,
+            reasoning_effort: None,
         };
         let fast = vec![Duration::from_millis(1); 4];
         let agent = AnthropicAgent::new(&config, String::new(), None)

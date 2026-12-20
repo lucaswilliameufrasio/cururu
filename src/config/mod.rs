@@ -20,7 +20,7 @@ pub use codebase::CodebaseConfig;
 pub use context::ContextConfig;
 pub use env::env_optional;
 pub use github::GitHubConfig;
-pub use provider::{LlmConfig, LlmProvider};
+pub use provider::{LlmConfig, LlmProvider, parse_reasoning_effort};
 pub use publication::PublicationConfig;
 pub use review::{
     CommentMode, FailOn, PriorFeedbackResolved, ReviewConfig, ReviewPolicy, Severity,
@@ -326,6 +326,11 @@ impl AppConfig {
                 model,
                 temperature: env::env_parse("LLM_TEMPERATURE", 0.1)?,
                 max_output_tokens: env::env_parse("LLM_MAX_OUTPUT_TOKENS", 8000)?,
+                reasoning_effort: env::env_optional("LLM_REASONING_EFFORT")
+                    .map(|raw| parse_reasoning_effort(&raw))
+                    .transpose()
+                    .context("invalid LLM_REASONING_EFFORT")?
+                    .flatten(),
             },
             review: ReviewConfig {
                 max_diff_bytes: env::env_parse("CURURU_MAX_DIFF_BYTES", 180_000)?,
@@ -561,6 +566,12 @@ impl AppConfig {
                 && let Some(max_output_tokens) = tp.max_output_tokens
             {
                 self.llm.max_output_tokens = max_output_tokens;
+            }
+            if env::env_optional("LLM_REASONING_EFFORT").is_none()
+                && let Some(effort) = tp.reasoning_effort
+            {
+                self.llm.reasoning_effort = parse_reasoning_effort(&effort)
+                    .context("invalid [provider].reasoning_effort")?;
             }
         }
 

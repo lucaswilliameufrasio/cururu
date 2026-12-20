@@ -64,4 +64,37 @@ pub struct LlmConfig {
     pub model: String,
     pub temperature: f32,
     pub max_output_tokens: u32,
+    /// `reasoning_effort` for OpenAI-compatible providers; `None` keeps the
+    /// provider default.
+    pub reasoning_effort: Option<String>,
+}
+
+/// Values accepted for `reasoning_effort` by OpenAI-compatible APIs.
+pub const REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+
+impl LlmConfig {
+    /// Native transports have no `reasoning_effort` parameter; refusing it
+    /// keeps a configured effort from being silently dropped.
+    pub fn ensure_reasoning_effort_supported(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.reasoning_effort.is_none() || !self.provider.has_native_transport(),
+            "reasoning_effort is only supported on OpenAI-compatible providers, not {:?}; unset LLM_REASONING_EFFORT or [provider].reasoning_effort",
+            self.provider
+        );
+        Ok(())
+    }
+}
+
+/// Normalizes a configured reasoning effort; empty means the provider default.
+pub fn parse_reasoning_effort(raw: &str) -> anyhow::Result<Option<String>> {
+    let value = raw.trim().to_ascii_lowercase();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        REASONING_EFFORTS.contains(&value.as_str()),
+        "unsupported reasoning_effort {value:?}; expected one of: {}",
+        REASONING_EFFORTS.join(", ")
+    );
+    Ok(Some(value))
 }

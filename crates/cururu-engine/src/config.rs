@@ -50,6 +50,7 @@ pub struct ProviderToml {
     pub base_url: Option<String>,
     pub temperature: Option<f32>,
     pub max_output_tokens: Option<u32>,
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
