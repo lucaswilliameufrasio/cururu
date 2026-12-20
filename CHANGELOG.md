@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.11.0] - 2026-12-20
+
+### Upgrade notes
+
+- New optional `reasoning_effort` for OpenAI-compatible providers:
+  `[provider].reasoning_effort`, `LLM_REASONING_EFFORT` or the Action input
+  `llm_reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`).
+  When unset nothing is sent, so existing reviews are unchanged. `anthropic`
+  and `bedrock` reject the setting instead of ignoring it.
+
+
+### Chores
+
+- Pin v6.10.1 OCI digest
+
+### Features
+
+- *(provider)* Configure reasoning effort for OpenAI-compatible providers
+
 ## [6.10.1] - 2026-12-19
 
 ### Upgrade notes
