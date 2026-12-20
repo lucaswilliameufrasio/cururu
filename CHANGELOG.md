@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.11.2] - 2026-12-20
+
+### Upgrade notes
+
+- A response with no content that hit the output-token limit (a reasoning
+  model spending the whole budget) is no longer repeated up to five times at
+  the same limit. It now counts as cut off: the review retries once with twice
+  the limit, so fewer calls are billed and such reviews can succeed.
+
+
+### Bug Fixes
+
+- *(openai)* Treat empty output at the token limit as cut off, not transient
+
+### Chores
+
+- Pin v6.11.1 OCI digest
+
 ## [6.11.1] - 2026-12-20
 
 ### Upgrade notes
