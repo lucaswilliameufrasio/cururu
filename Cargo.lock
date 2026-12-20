@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "cururu"
-version = "6.11.1"
+version = "6.11.2"
 dependencies = [
  "anyhow",
  "async-trait",
