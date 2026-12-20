@@ -1184,13 +1184,7 @@ pub(crate) async fn review_with_api(
     } else {
         Box::new(
             cururu_engine::OpenAiCompatibleAgent::new(
-                cururu_engine::OpenAiCompatibleSettings {
-                    base_url: config.llm.base_url.clone(),
-                    api_key: config.llm.api_key.clone(),
-                    model: config.llm.model.clone(),
-                    temperature: config.llm.temperature,
-                    max_output_tokens: config.llm.max_output_tokens,
-                },
+                agent::openai_settings(&config.llm),
                 prepared.review_instructions.into(),
             )?
             .with_review_preferences(&cururu_engine::review_preferences::ReviewPreferences {
@@ -1943,6 +1937,14 @@ fn print_redacted_config(config: &AppConfig) {
     println!("evaluator.model: {}", config.evaluator.model);
     println!("temperature: {}", config.llm.temperature);
     println!("max_output_tokens: {}", config.llm.max_output_tokens);
+    println!(
+        "reasoning_effort: {}",
+        config
+            .llm
+            .reasoning_effort
+            .as_deref()
+            .unwrap_or("provider default")
+    );
     println!("repository: {}", config.source_control.repository);
     println!(
         "change_request_number: {}",

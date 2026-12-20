@@ -44,6 +44,9 @@ inputs:
   llm_model:
     description: "Model name (overrides [provider].model; with [review.model_routing] it must be in allowed_models and wins over the rules)"
     required: false
+  llm_reasoning_effort:
+    description: "Reasoning effort for OpenAI-compatible providers: none, minimal, low, medium, high or xhigh (overrides [provider].reasoning_effort; empty keeps the model default; rejected for anthropic and bedrock)"
+    required: false
   cururu_provider:
     description: "Provider name (openrouter, openai, groq, deepseek, zai, anthropic or bedrock)"
     required: false
@@ -124,6 +127,7 @@ runs:
     LLM_API_KEY: ${{ inputs.llm_api_key }}
     LLM_BASE_URL: ${{ inputs.llm_base_url }}
     LLM_MODEL: ${{ inputs.llm_model }}
+    LLM_REASONING_EFFORT: ${{ inputs.llm_reasoning_effort }}
     CURURU_PROVIDER: ${{ inputs.cururu_provider }}
     PR_NUMBER: ${{ inputs.pr_number }}
     EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}

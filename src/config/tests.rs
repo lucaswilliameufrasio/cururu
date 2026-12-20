@@ -22,6 +22,7 @@ fn base_config() -> AppConfig {
             model: "openai/gpt-6-luna".into(),
             temperature: 0.1,
             max_output_tokens: 4000,
+            reasoning_effort: None,
         },
         review: ReviewConfig {
             max_diff_bytes: 180_000,
@@ -521,6 +522,43 @@ fn toml_overrides_generation_parameters() {
         .unwrap();
     assert!((cfg.llm.temperature - 0.3).abs() < f32::EPSILON);
     assert_eq!(cfg.llm.max_output_tokens, 8192);
+}
+
+#[test]
+fn toml_sets_a_validated_reasoning_effort() {
+    let mut cfg = base_config();
+    cfg.merge_toml_str("version = 1\n[provider]\nreasoning_effort = \"Low\"\n")
+        .unwrap();
+    assert_eq!(cfg.llm.reasoning_effort.as_deref(), Some("low"));
+    cfg.llm.ensure_reasoning_effort_supported().unwrap();
+
+    let error = base_config()
+        .merge_toml_str("version = 1\n[provider]\nreasoning_effort = \"turbo\"\n")
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("unsupported reasoning_effort"));
+}
+
+#[test]
+fn env_reasoning_effort_wins_over_toml() {
+    let _guard = super::test_env::write();
+    temp_env::with_var("LLM_REASONING_EFFORT", Some("high"), || {
+        let mut cfg = base_config();
+        cfg.llm.reasoning_effort = Some("high".into());
+        cfg.merge_toml_str("version = 1\n[provider]\nreasoning_effort = \"low\"\n")
+            .unwrap();
+        assert_eq!(cfg.llm.reasoning_effort.as_deref(), Some("high"));
+    });
+}
+
+#[test]
+fn native_transports_refuse_a_reasoning_effort() {
+    for provider in [LlmProvider::Anthropic, LlmProvider::Bedrock] {
+        let mut cfg = base_config();
+        cfg.llm.provider = provider;
+        cfg.llm.ensure_reasoning_effort_supported().unwrap();
+        cfg.llm.reasoning_effort = Some("low".into());
+        assert!(cfg.llm.ensure_reasoning_effort_supported().is_err());
+    }
 }
 
 #[test]

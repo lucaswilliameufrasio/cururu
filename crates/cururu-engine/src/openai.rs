@@ -30,6 +30,9 @@ pub struct OpenAiCompatibleSettings {
     pub model: String,
     pub temperature: f32,
     pub max_output_tokens: u32,
+    /// Sent as `reasoning_effort` when set; omitted otherwise so the
+    /// provider keeps its own default.
+    pub reasoning_effort: Option<String>,
 }
 
 pub struct OpenAiCompatibleAgent {
@@ -92,6 +95,7 @@ impl OpenAiCompatibleAgent {
             messages,
             temperature: self.settings.temperature,
             max_tokens: max_output_tokens,
+            reasoning_effort: self.settings.reasoning_effort.as_deref(),
             response_format: ResponseFormat {
                 kind: "json_object",
             },
@@ -275,6 +279,7 @@ impl OpenAiCompatibleAgent {
             ],
             temperature: 0.1,
             max_tokens: self.settings.max_output_tokens.min(500),
+            reasoning_effort: self.settings.reasoning_effort.as_deref(),
             response_format: ResponseFormat { kind: "json_object" },
         };
         let response = self
@@ -341,6 +346,7 @@ impl ReviewAgent for OpenAiCompatibleAgent {
             ],
             temperature: self.settings.temperature,
             max_tokens: self.settings.max_output_tokens.min(2000),
+            reasoning_effort: self.settings.reasoning_effort.as_deref(),
             response_format: ResponseFormat {
                 kind: "json_object",
             },
@@ -522,6 +528,8 @@ struct ChatRequest<'a> {
     messages: Vec<ChatMessage<'a>>,
     temperature: f32,
     max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
     response_format: ResponseFormat,
 }
 
@@ -556,6 +564,7 @@ mod tests {
             model: "test-model".into(),
             temperature: 0.1,
             max_output_tokens: 100,
+            reasoning_effort: None,
         }
     }
 
@@ -789,6 +798,33 @@ mod tests {
                 .unwrap()
                 .contains("untrusted data")
         );
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_is_sent_only_when_configured() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "{\"model\":\"ignored\",\"files_reviewed\":1,\"summary\":\"ok\",\"findings\":[]}"}, "finish_reason": "stop"}]
+            }))).expect(2).mount(&server).await;
+        for effort in [None, Some("low".to_string())] {
+            let mut settings = settings(server.uri());
+            settings.reasoning_effort = effort;
+            OpenAiCompatibleAgent::new(settings, "system".to_string())
+                .unwrap()
+                .review_chunk(&DiffChunk {
+                    index: 0,
+                    text: "diff data".to_string(),
+                    files: vec!["a.rs".to_string()],
+                })
+                .await
+                .unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        let default: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let low: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert!(default.get("reasoning_effort").is_none());
+        assert_eq!(low["reasoning_effort"], "low");
     }
 
     #[tokio::test]
