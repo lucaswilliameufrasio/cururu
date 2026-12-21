@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.12.0] - 2026-12-21
+
+### Upgrade notes
+
+- New `critical_model` and `critical_paths` in `[review.model_routing]`: the
+  chunks of a PR that touch critical paths are reviewed with `critical_model`
+  and the rest with the review's model, in one review. Opt-in; nothing
+  changes without them. The route also applies with auto-approval or
+  `fail_on`, and is skipped with an explicit `LLM_MODEL`/`llm_model`.
+
+
+### Chores
+
+- Pin v6.11.2 OCI digest
+
+### Features
+
+- *(routing)* Review critical paths with a stronger model in the same review
+
 ## [6.11.2] - 2026-12-20
 
 ### Upgrade notes
