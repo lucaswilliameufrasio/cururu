@@ -88,6 +88,16 @@ pub struct ReviewOutput {
     pub model_choice: Option<crate::model_routing::ModelChoice>,
     /// The configured `reasoning_effort`, shown next to the model when set.
     pub reasoning_effort: Option<String>,
+    /// Chunks reviewed with `[review.model_routing].critical_model`, when any.
+    pub critical_review: Option<CriticalReview>,
+}
+
+/// The part of a review sent to the critical model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CriticalReview {
+    pub model: String,
+    pub chunks: usize,
+    pub total_chunks: usize,
 }
 
 impl ReviewOutput {
@@ -384,14 +394,45 @@ pub async fn run_review_with_evaluator_tracked(
         "{}{lang_instruction}",
         cururu_engine::DEFAULT_REVIEW_PROMPT.trim()
     );
-    let agent = agent::build_review_agent(
-        &config.llm,
-        system_prompt,
-        serde_json::json!({
-            "repository_context": context_store,
-            "prior_feedback": prior_feedback,
-        }),
-    )?;
+    let evidence = serde_json::json!({
+        "repository_context": context_store,
+        "prior_feedback": prior_feedback,
+    });
+    let critical_route =
+        crate::model_routing::critical_route(config, model_choice.as_ref()).cloned();
+    let agent = agent::build_review_agent(&config.llm, system_prompt.clone(), evidence.clone())?;
+    let agent: Box<dyn cururu_engine::ReviewAgent> = match &critical_route {
+        Some(route) => {
+            let mut llm = config.llm.clone();
+            llm.model.clone_from(&route.model);
+            let critical = agent::build_review_agent(&llm, system_prompt, evidence)?;
+            Box::new(agent::CriticalRoutedAgent::new(
+                agent,
+                critical,
+                route.clone(),
+            ))
+        }
+        None => agent,
+    };
+    let critical_review = critical_route.as_ref().and_then(|route| {
+        let critical_chunks = chunks
+            .iter()
+            .filter(|chunk| agent::is_critical_chunk(route, chunk))
+            .count();
+        (critical_chunks > 0).then(|| CriticalReview {
+            model: route.model.clone(),
+            chunks: critical_chunks,
+            total_chunks: chunks.len(),
+        })
+    });
+    if let Some(critical) = &critical_review {
+        info!(
+            model = %critical.model,
+            chunks = critical.chunks,
+            total = critical.total_chunks,
+            "chunks on critical paths go to the critical model"
+        );
+    }
 
     let observed_agent = ObservedReviewAgent {
         inner: agent.as_ref(),
@@ -608,6 +649,7 @@ pub async fn run_review_with_evaluator_tracked(
         incremental: selection,
         model_choice,
         reasoning_effort: config.llm.reasoning_effort.clone(),
+        critical_review,
     })
 }
 

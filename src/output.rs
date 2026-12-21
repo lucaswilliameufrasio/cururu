@@ -392,6 +392,15 @@ fn render_header(output: &ReviewOutput, out: &mut String) {
         "**Model:** `{}`  ",
         neutralize_markers(&output.model).replace('`', "'")
     );
+    if let Some(critical) = &output.critical_review {
+        let _ = writeln!(
+            out,
+            "**Critical paths model:** `{}` ({} of {} chunk(s))  ",
+            neutralize_markers(&critical.model).replace('`', "'"),
+            critical.chunks,
+            critical.total_chunks
+        );
+    }
     if let Some(effort) = &output.reasoning_effort {
         let _ = writeln!(
             out,
@@ -809,6 +818,7 @@ mod tests {
             incremental: None,
             model_choice: None,
             reasoning_effort: None,
+            critical_review: None,
             evaluation: Some(crate::evaluation::EvaluationReport {
                 model: "jev-1.13.0".into(),
                 findings: vec![crate::evaluation::EvaluatedFinding {
@@ -890,6 +900,7 @@ mod tests {
             incremental: None,
             model_choice: None,
             reasoning_effort: None,
+            critical_review: None,
         };
         let body = render_summary_comment(&output);
         assert!(body.contains("Provider-reported cost (this review):** `$0.123456`"));
@@ -983,6 +994,7 @@ mod tests {
             incremental: None,
             model_choice: None,
             reasoning_effort: None,
+            critical_review: None,
         };
         let body = render_summary_comment(&output);
         assert!(body.lines().next() == Some(marker()), "{body}");

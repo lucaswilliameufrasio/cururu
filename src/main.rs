@@ -1158,11 +1158,14 @@ pub(crate) async fn review_with_api(
     // call. Advisory api-review also applies routing rules; codebase reviews
     // only enforce the list (their selection is already filtered).
     let routed_config;
+    let mut critical_route = None;
     let config = if prepared.source == "codebase" {
         crate::model_routing::check_configuration(config)?;
         config
     } else {
         let model_choice = crate::model_routing::resolve_advisory(config, &prepared.routing_input)?;
+        critical_route =
+            crate::model_routing::critical_route(config, model_choice.as_ref()).cloned();
         routed_config = model_choice
             .as_ref()
             .and_then(|choice| crate::model_routing::apply(config, choice));
@@ -1174,31 +1177,48 @@ pub(crate) async fn review_with_api(
         evidence_text.len() <= 768 * 1024,
         "review evidence exceeds byte limit"
     );
-    let native = agent::native_agent(
-        &config.llm,
-        || prepared.review_instructions.into(),
-        Some(serde_json::json!({"preferences":prepared.review_preferences, "evidence":evidence})),
-    )?;
-    let agent: Box<dyn cururu_engine::ReviewAgent> = if let Some(native) = native {
-        native
-    } else {
-        Box::new(
-            cururu_engine::OpenAiCompatibleAgent::new(
-                agent::openai_settings(&config.llm),
-                prepared.review_instructions.into(),
-            )?
-            .with_review_preferences(&cururu_engine::review_preferences::ReviewPreferences {
-                language: Some(config.review.language.clone()),
-                tone: Some(config.review.tone.clone()),
-                technical_level: Some(config.review.technical_level.clone()),
-                suggestion_detail: Some(config.review.suggestion_detail.clone()),
-            })?
-            .with_review_context(&cururu_engine::review_context::ReviewContext {
-                focus: config.review.policy.focus.clone(),
-                files: vec![],
-            })?
-            .with_host_review_evidence(&evidence_text)?,
-        )
+    let build = |llm: &config::LlmConfig| -> anyhow::Result<Box<dyn cururu_engine::ReviewAgent>> {
+        let native = agent::native_agent(
+            llm,
+            || prepared.review_instructions.into(),
+            Some(
+                serde_json::json!({"preferences":prepared.review_preferences, "evidence":evidence}),
+            ),
+        )?;
+        Ok(if let Some(native) = native {
+            native
+        } else {
+            Box::new(
+                cururu_engine::OpenAiCompatibleAgent::new(
+                    agent::openai_settings(llm),
+                    prepared.review_instructions.into(),
+                )?
+                .with_review_preferences(&cururu_engine::review_preferences::ReviewPreferences {
+                    language: Some(config.review.language.clone()),
+                    tone: Some(config.review.tone.clone()),
+                    technical_level: Some(config.review.technical_level.clone()),
+                    suggestion_detail: Some(config.review.suggestion_detail.clone()),
+                })?
+                .with_review_context(&cururu_engine::review_context::ReviewContext {
+                    focus: config.review.policy.focus.clone(),
+                    files: vec![],
+                })?
+                .with_host_review_evidence(&evidence_text)?,
+            )
+        })
+    };
+    let agent = build(&config.llm)?;
+    let agent: Box<dyn cururu_engine::ReviewAgent> = match &critical_route {
+        Some(route) => {
+            let mut llm = config.llm.clone();
+            llm.model.clone_from(&route.model);
+            Box::new(agent::CriticalRoutedAgent::new(
+                agent,
+                build(&llm)?,
+                route.clone(),
+            ))
+        }
+        None => agent,
     };
     let checked = review_input::review_chunks_checked(
         agent.as_ref(),
