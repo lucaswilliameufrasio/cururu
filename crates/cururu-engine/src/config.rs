@@ -81,6 +81,10 @@ pub struct ModelRoutingToml {
     #[serde(default)]
     pub allowed_models: Option<Vec<String>>,
     pub rules: Option<Vec<ModelRuleToml>>,
+    /// Model for the chunks that touch `critical_paths`, within the same
+    /// review; the rest of the PR keeps the model chosen for the review.
+    pub critical_model: Option<String>,
+    pub critical_paths: Option<Vec<String>>,
 }
 
 /// One `[[review.model_routing.rules]]` entry; the first whose conditions

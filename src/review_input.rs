@@ -737,8 +737,33 @@ pub fn prepare(
     })
 }
 
+/// `files` with the ones on a `[review.model_routing]` critical path first,
+/// each group in its original order, so critical files share chunks with
+/// each other instead of pulling ordinary files to the critical model (at
+/// most one chunk mixes both). Unchanged without a critical route.
+fn critical_files_first<'a>(
+    config: &AppConfig,
+    files: &'a [ChangedFile],
+) -> std::borrow::Cow<'a, [ChangedFile]> {
+    let Some(critical) = config
+        .review
+        .model_routing
+        .as_ref()
+        .and_then(|routing| routing.critical.as_ref())
+    else {
+        return std::borrow::Cow::Borrowed(files);
+    };
+    let (mut first, rest): (Vec<ChangedFile>, Vec<ChangedFile>) = files
+        .iter()
+        .cloned()
+        .partition(|file| critical.matches(&file.path));
+    first.extend(rest);
+    std::borrow::Cow::Owned(first)
+}
+
 /// Split `files` into review chunks, and the paths sent only partially.
 pub fn build_chunks(config: &AppConfig, files: &[ChangedFile]) -> (Vec<DiffChunk>, Vec<String>) {
+    let files = &*critical_files_first(config, files);
     // A change larger than one chunk keeps room in every chunk for its
     // cross-reference note, so annotated chunks stay within chunk_bytes.
     let chunk_bytes = config.review.chunk_bytes;
@@ -783,6 +808,7 @@ pub fn build_incremental_chunks(
     if unchanged.is_empty() {
         return build_chunks(config, changed);
     }
+    let changed = &*critical_files_first(config, changed);
     let chunk_bytes = config.review.chunk_bytes;
     let reserve = cururu_core::cross_reference_reserve(chunk_bytes);
     let mut chunks =

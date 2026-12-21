@@ -69,6 +69,73 @@ pub fn build_review_agent(
     ))
 }
 
+/// Sends each chunk that touches a critical path to the critical agent and
+/// every other chunk to the review's agent, within one review.
+pub struct CriticalRoutedAgent {
+    default: Box<dyn ReviewAgent>,
+    critical: Box<dyn ReviewAgent>,
+    route: crate::model_routing::CriticalRoute,
+}
+
+impl CriticalRoutedAgent {
+    pub fn new(
+        default: Box<dyn ReviewAgent>,
+        critical: Box<dyn ReviewAgent>,
+        route: crate::model_routing::CriticalRoute,
+    ) -> Self {
+        Self {
+            default,
+            critical,
+            route,
+        }
+    }
+
+    fn agent_for(&self, chunk: &cururu_core::DiffChunk) -> &dyn ReviewAgent {
+        if is_critical_chunk(&self.route, chunk) {
+            self.critical.as_ref()
+        } else {
+            self.default.as_ref()
+        }
+    }
+}
+
+/// Whether a chunk contains a file on the route's critical paths.
+#[must_use]
+pub fn is_critical_chunk(
+    route: &crate::model_routing::CriticalRoute,
+    chunk: &cururu_core::DiffChunk,
+) -> bool {
+    chunk.files.iter().any(|path| route.matches(path))
+}
+
+#[async_trait::async_trait]
+impl ReviewAgent for CriticalRoutedAgent {
+    async fn review_chunk(&self, chunk: &cururu_core::DiffChunk) -> anyhow::Result<ChunkResult> {
+        self.agent_for(chunk).review_chunk(chunk).await
+    }
+
+    async fn review_chunk_with_more_output(
+        &self,
+        chunk: &cururu_core::DiffChunk,
+    ) -> anyhow::Result<ChunkResult> {
+        self.agent_for(chunk)
+            .review_chunk_with_more_output(chunk)
+            .await
+    }
+
+    async fn answer_question(
+        &self,
+        tone: &str,
+        technical_level: &str,
+        question: &str,
+        context: &str,
+    ) -> anyhow::Result<String> {
+        self.default
+            .answer_question(tone, technical_level, question, context)
+            .await
+    }
+}
+
 /// Answer an authorized conversation request via the configured LLM adapter.
 pub async fn answer_conversation(
     config: &LlmConfig,

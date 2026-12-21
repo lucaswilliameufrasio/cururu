@@ -13,6 +13,13 @@
 //! auto-approval or a `fail_on` gate never takes a rule's model in this
 //! pilot. Every model involved must be listed in `allowed_models`, checked
 //! before any model call.
+//!
+//! `critical_model` with `critical_paths` mixes models within one review:
+//! files on a critical path are chunked first, every chunk that contains one
+//! goes to `critical_model`, and the other chunks keep the review's model.
+//! It applies to deciding reviews too, since it only changes which model
+//! reads those chunks, and not with an explicit override, which forces one
+//! model for the whole review.
 
 use anyhow::Context as _;
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -22,6 +29,8 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 pub struct ModelRouting {
     pub allowed_models: Vec<String>,
     pub rules: Vec<ModelRule>,
+    /// `critical_model` and `critical_paths`, when both are set.
+    pub critical: Option<CriticalRoute>,
     /// Which file declared `allowed_models` (the repository file or the
     /// shared base), for error messages; set once the files are merged.
     pub allowed_models_source: Option<String>,
@@ -36,6 +45,21 @@ pub struct ModelRule {
     matcher: GlobSet,
     pub max_changed_files: Option<usize>,
     pub max_changed_lines: Option<usize>,
+}
+
+/// Chunks touching these paths are reviewed with `model`.
+#[derive(Debug, Clone)]
+pub struct CriticalRoute {
+    pub model: String,
+    pub paths: Vec<String>,
+    matcher: GlobSet,
+}
+
+impl CriticalRoute {
+    #[must_use]
+    pub fn matches(&self, path: &str) -> bool {
+        self.matcher.is_match(path)
+    }
 }
 
 /// Why the default model was used.
@@ -185,9 +209,40 @@ impl ModelRouting {
                 max_changed_lines: rule.max_changed_lines,
             });
         }
+        let critical = match (section.critical_model, section.critical_paths) {
+            (None, None) => None,
+            (Some(model), Some(paths)) => {
+                anyhow::ensure!(
+                    allowed_models.contains(&model),
+                    "{FIELD}.critical_model `{model}` is not in {FIELD}.allowed_models"
+                );
+                anyhow::ensure!(
+                    !paths.is_empty(),
+                    "{FIELD}.critical_paths must not be empty"
+                );
+                let mut builder = GlobSetBuilder::new();
+                for pattern in &paths {
+                    builder.add(Glob::new(pattern).with_context(|| {
+                        format!("invalid {FIELD}.critical_paths pattern: {pattern}")
+                    })?);
+                }
+                Some(CriticalRoute {
+                    model,
+                    paths,
+                    matcher: builder.build()?,
+                })
+            }
+            (Some(_), None) => {
+                anyhow::bail!("{FIELD}.critical_model needs {FIELD}.critical_paths")
+            }
+            (None, Some(_)) => {
+                anyhow::bail!("{FIELD}.critical_paths needs {FIELD}.critical_model")
+            }
+        };
         Ok(Self {
             allowed_models,
             rules,
+            critical,
             allowed_models_source: None,
         })
     }
@@ -301,6 +356,13 @@ pub fn describe(routing: &ModelRouting) -> Vec<String> {
     if routing.rules.is_empty() {
         lines.push("review.model_routing.rules: none".into());
     }
+    if let Some(critical) = &routing.critical {
+        lines.push(format!(
+            "review.model_routing.critical: model {}, paths [{}]",
+            critical.model,
+            critical.paths.join(", ")
+        ));
+    }
     for (index, rule) in routing.rules.iter().enumerate() {
         let mut line = format!(
             "review.model_routing.rules[{index}]: id {}, model {}, all_paths [{}]",
@@ -379,6 +441,22 @@ pub fn apply(
     })
 }
 
+/// The critical route for a review with `choice`, or None: without one
+/// configured, with an explicit override (one model for the whole review),
+/// or when it names the model the review already uses.
+#[must_use]
+pub fn critical_route<'a>(
+    config: &'a crate::config::AppConfig,
+    choice: Option<&ModelChoice>,
+) -> Option<&'a CriticalRoute> {
+    let critical = config.review.model_routing.as_ref()?.critical.as_ref()?;
+    if choice.is_some_and(|choice| choice.source == ChoiceSource::Override) {
+        return None;
+    }
+    let model = choice.map_or(config.llm.model.as_str(), |choice| choice.model.as_str());
+    (critical.model != model).then_some(critical)
+}
+
 impl ModelRule {
     fn matches(&self, files: &[RoutingFile], changed_lines: usize) -> bool {
         // An empty PR has nothing that matches a rule's paths.
@@ -412,6 +490,8 @@ mod tests {
                 max_changed_files: Some(5),
                 max_changed_lines: Some(150),
             }]),
+            critical_model: None,
+            critical_paths: None,
         })
         .unwrap()
     }
@@ -516,6 +596,8 @@ mod tests {
                 max_changed_files: None,
                 max_changed_lines: None,
             }]),
+            critical_model: None,
+            critical_paths: None,
         })
         .unwrap_err()
         .to_string();
@@ -534,11 +616,15 @@ mod tests {
         let section = |rules| ModelRoutingToml {
             allowed_models: Some(vec![TERRA.into()]),
             rules: Some(rules),
+            critical_model: None,
+            critical_paths: None,
         };
         assert!(
             ModelRouting::from_toml(ModelRoutingToml {
                 allowed_models: Some(vec![]),
                 rules: None,
+                critical_model: None,
+                critical_paths: None,
             })
             .is_err()
         );
@@ -575,6 +661,55 @@ mod tests {
             right_lines: vec![1],
         };
         assert_eq!(RoutingInput::from_files(&[quoted]).files, None);
+    }
+
+    #[test]
+    fn critical_settings_are_validated() {
+        let section = |model: Option<&str>, paths: Option<Vec<&str>>| ModelRoutingToml {
+            allowed_models: Some(vec![TERRA.into(), FLASH.into()]),
+            rules: None,
+            critical_model: model.map(Into::into),
+            critical_paths: paths.map(|paths| paths.into_iter().map(Into::into).collect()),
+        };
+        let routing =
+            ModelRouting::from_toml(section(Some(TERRA), Some(vec!["src/auth/**"]))).unwrap();
+        let critical = routing.critical.as_ref().unwrap();
+        assert!(critical.matches("src/auth/login.rs"));
+        assert!(!critical.matches("src/ui/view.rs"));
+        assert!(
+            describe(&routing)
+                .iter()
+                .any(|line| line.contains("critical: model openai/gpt-6.1-terra"))
+        );
+        for (model, paths, expected) in [
+            (
+                Some("x/unlisted"),
+                Some(vec!["src/**"]),
+                "not in review.model_routing.allowed_models",
+            ),
+            (
+                Some(TERRA),
+                None,
+                "needs review.model_routing.critical_paths",
+            ),
+            (
+                None,
+                Some(vec!["src/**"]),
+                "needs review.model_routing.critical_model",
+            ),
+            (Some(TERRA), Some(vec![]), "must not be empty"),
+            (
+                Some(TERRA),
+                Some(vec!["["]),
+                "invalid review.model_routing.critical_paths",
+            ),
+        ] {
+            let error = format!(
+                "{:#}",
+                ModelRouting::from_toml(section(model, paths)).unwrap_err()
+            );
+            assert!(error.contains(expected), "{error}");
+        }
     }
 }
 
@@ -721,6 +856,102 @@ max_changed_lines = 150
         );
         // The model is recorded with the reviewed files.
         assert_eq!(output.reviewed_files.unwrap().model.as_deref(), Some(FLASH));
+    }
+
+    const CRITICAL_CONFIG: &str = r#"
+version = 1
+
+[provider]
+name = "openrouter"
+model = "deepseek/deepseek-v4.1-flash-1017"
+
+[review]
+chunk_bytes = 1500
+
+[review.model_routing]
+allowed_models = [
+  "openai/gpt-6.1-terra",
+  "deepseek/deepseek-v4.1-flash-1017",
+]
+critical_model = "openai/gpt-6.1-terra"
+critical_paths = ["src/auth/**"]
+"#;
+
+    /// (model, files in the request) for every provider call.
+    async fn requested_chunks(server: &MockServer) -> Vec<(String, Vec<String>)> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| {
+                let body = request.body_json::<serde_json::Value>().unwrap();
+                let text = body.to_string();
+                let files = ["src/ui/view.rs", "src/auth/login.rs", "docs/guide.md"]
+                    .into_iter()
+                    .filter(|path| text.contains(&format!("+++ b/{path}")))
+                    .map(str::to_owned)
+                    .collect();
+                (body["model"].as_str().unwrap().to_owned(), files)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn chunks_on_critical_paths_go_to_the_critical_model_in_the_same_review() {
+        let server = fake_provider().await;
+        let mut config = config(&server, CRITICAL_CONFIG);
+        // A deciding review still mixes models: the route only changes who
+        // reads the critical chunks.
+        config.review.policy.fail_on = cururu_core::FailOn::High;
+        let scm = RoutingScm::new(&[
+            ("src/ui/view.rs", 120),
+            ("src/auth/login.rs", 120),
+            ("docs/guide.md", 120),
+        ]);
+        let output = crate::review::run_review(&config, &scm).await.unwrap();
+        let calls = requested_chunks(&server).await;
+        assert!(calls.len() >= 2, "{calls:?}");
+        // The critical file is chunked first and only it reaches Terra.
+        assert_eq!(
+            calls[0],
+            (TERRA.to_owned(), vec!["src/auth/login.rs".to_owned()])
+        );
+        for (model, files) in &calls[1..] {
+            assert_eq!(model, FLASH, "{calls:?}");
+            assert!(
+                !files.contains(&"src/auth/login.rs".to_owned()),
+                "{calls:?}"
+            );
+        }
+        assert_eq!(output.model, FLASH);
+        let critical = output.critical_review.clone().unwrap();
+        assert_eq!((critical.model.as_str(), critical.chunks), (TERRA, 1));
+        assert_eq!(critical.total_chunks, calls.len());
+        let summary = crate::output::render_summary_comment(&output);
+        assert!(
+            summary.contains(&format!(
+                "**Critical paths model:** `{TERRA}` (1 of {} chunk(s))",
+                calls.len()
+            )),
+            "{summary}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_override_or_a_pr_without_critical_files_uses_one_model() {
+        let server = fake_provider().await;
+        let mut config = config(&server, CRITICAL_CONFIG);
+        let ordinary = RoutingScm::new(&[("src/ui/view.rs", 20)]);
+        let output = crate::review::run_review(&config, &ordinary).await.unwrap();
+        assert!(output.critical_review.is_none());
+
+        config.model_override = Some(FLASH.into());
+        config.llm.model = FLASH.into();
+        let critical = RoutingScm::new(&[("src/auth/login.rs", 20)]);
+        let output = crate::review::run_review(&config, &critical).await.unwrap();
+        assert!(output.critical_review.is_none());
+        assert_eq!(requested_models(&server).await, [FLASH, FLASH]);
     }
 
     #[tokio::test]

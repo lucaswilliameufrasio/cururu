@@ -1391,6 +1391,7 @@ mod tests {
             incremental: None,
             model_choice: None,
             reasoning_effort: None,
+            critical_review: None,
         }
     }
 

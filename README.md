@@ -870,6 +870,44 @@ max_changed_lines = 150                    # optional; added plus removed lines
   review is not reused: no incremental selection, no carry-over, and the same
   head is reviewed again, completely, within the existing limits.
 
+#### Critical paths: two models in one review
+
+`critical_model` and `critical_paths` send the parts of a PR that touch
+critical code to a stronger model, while the rest of the same review keeps
+the cheaper one:
+
+```toml
+[provider]
+name = "openrouter"
+model = "deepseek/deepseek-v4.1-flash-1214"   # everything else
+
+[review.model_routing]
+allowed_models = [
+  "deepseek/deepseek-v4.1-flash-1214",
+  "anthropic/claude-sonnet-5.5",
+]
+critical_model = "anthropic/claude-sonnet-5.5"
+critical_paths = ["src/auth/**", "src/payments/**", "migrations/**"]
+```
+
+- Files on a critical path are chunked first, so they share chunks with each
+  other; every chunk that contains one goes to `critical_model`, the others
+  to the review's model (the default or a rule's). At most one chunk mixes
+  both groups, and it goes to the critical model.
+- Each model sees only its chunks, plus the same repository context and the
+  cross-reference notes of the chunk. A problem that only shows when reading
+  a critical file together with an ordinary one is less likely to be found
+  than in a single-model review of the whole PR.
+- `critical_model` must be in `allowed_models`, and both settings must be
+  set together. Unlike rules, the route also applies with auto-approval or
+  `fail_on`, since it only changes which model reads those chunks; choose a
+  `critical_model` at least as strong as the others. An explicit override
+  (`LLM_MODEL`, `llm_model`) uses one model for the whole review, and so does
+  a review whose model already is `critical_model`.
+- The summary adds `**Critical paths model:**` with how many chunks it read.
+  Token usage and cost add up both models. `api-review` applies the same
+  route; codebase reviews do not.
+
 ### Hidden markers and comment ownership
 
 Cururu neutralizes `<!--` in model-written text before publishing findings,
