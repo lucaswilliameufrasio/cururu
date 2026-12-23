@@ -93,11 +93,15 @@ pub struct ReviewOutput {
 }
 
 /// The part of a review sent to the critical model.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CriticalReview {
     pub model: String,
     pub chunks: usize,
     pub total_chunks: usize,
+    /// Usage of the critical chunks, None when a call did not report it.
+    pub usage: Option<provider::ProviderUsage>,
+    /// Usage of the other chunks, None when a call did not report it.
+    pub other_usage: Option<provider::ProviderUsage>,
 }
 
 impl ReviewOutput {
@@ -414,7 +418,7 @@ pub async fn run_review_with_evaluator_tracked(
         }
         None => agent,
     };
-    let critical_review = critical_route.as_ref().and_then(|route| {
+    let mut critical_review = critical_route.as_ref().and_then(|route| {
         let critical_chunks = chunks
             .iter()
             .filter(|chunk| agent::is_critical_chunk(route, chunk))
@@ -423,6 +427,8 @@ pub async fn run_review_with_evaluator_tracked(
             model: route.model.clone(),
             chunks: critical_chunks,
             total_chunks: chunks.len(),
+            usage: None,
+            other_usage: None,
         })
     });
     if let Some(critical) = &critical_review {
@@ -504,6 +510,18 @@ pub async fn run_review_with_evaluator_tracked(
 
     let model = config.llm.model.clone();
     let usage = provider::merge_usage(&chunk_results);
+    if let (Some(critical), Some(route)) = (&mut critical_review, &critical_route) {
+        let (on_critical, others): (Vec<_>, Vec<_>) = chunks
+            .iter()
+            .zip(&chunk_results)
+            .partition(|(chunk, _)| agent::is_critical_chunk(route, chunk));
+        let merged = |part: Vec<(&cururu_core::DiffChunk, &cururu_engine::ChunkResult)>| {
+            let results: Vec<_> = part.into_iter().map(|(_, result)| result.clone()).collect();
+            provider::merge_usage(&results)
+        };
+        critical.usage = merged(on_critical);
+        critical.other_usage = merged(others);
+    }
     let candidates = agent::collect_candidates(
         model.clone(),
         files.len(),

@@ -905,8 +905,12 @@ critical_paths = ["src/auth/**", "src/payments/**", "migrations/**"]
   (`LLM_MODEL`, `llm_model`) uses one model for the whole review, and so does
   a review whose model already is `critical_model`.
 - The summary adds `**Critical paths model:**` with how many chunks it read.
-  Token usage and cost add up both models. `api-review` applies the same
-  route; codebase reviews do not.
+  Token usage and cost add up both models, and `**By model (this review):**`
+  shows each one's share. `api-review` applies the same route; codebase
+  reviews do not.
+- Include the callers of critical code (handlers, routes, middleware), not
+  only the file that implements it: a bug in how they work together is
+  visible only to a model that reads both.
 
 ### Hidden markers and comment ownership
 
