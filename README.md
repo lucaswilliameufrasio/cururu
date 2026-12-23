@@ -29,7 +29,8 @@ It is an assistant, not a gate by default. It can miss problems or be wrong, so 
 
 ## Why "Cururu"?
 
-*Cururu* comes from Old Tupi, and *sapo-cururu* is the Brazilian name for the cane toad and its close
+The name is a playful answer to a paid code review product that had "frog" in its name: this one is a
+Brazilian toad. *Cururu* comes from Old Tupi, and *sapo-cururu* is the Brazilian name for the cane toad and its close
 relatives. That is the toad in the logo.
 
 ## How it works
