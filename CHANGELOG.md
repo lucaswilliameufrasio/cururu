@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.12.1] - 2026-12-23
+
+### Bug Fixes
+
+- *(summary)* Split usage by model and clarify the model choice
+- *(analyzers)* Exact paths no longer fail with the 20000-entry limit in a large working tree
+
+### Chores
+
+- Pin v6.12.0 OCI digest
+
 ## [6.12.0] - 2026-12-21
 
 ### Upgrade notes
