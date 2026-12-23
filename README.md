@@ -4,10 +4,40 @@
 
 ![cururu-github](https://the-counter.lucaswilliameufrasio.com/v1/badges/cururu-github?label=Visualiza%C3%A7%C3%B5es&label_color=%23555&color=%2350c700)
 
-Cururu is a self-service Rust reviewer for hosted change requests. Its core uses
-pluggable source-control and LLM interfaces; the current release ships GitHub
-Action, CLI, and installable GitHub App adapters. Each repository controls its
-policy, model and context; secrets remain with the Action owner or App operator.
+**Cururu reviews pull requests with AI and comments on the lines that need attention.** You choose the
+model and the rules, and it runs in your own GitHub Actions, on your own server, or from your terminal.
+
+<p align="center"><img src="docs/images/review-finding.png" width="694" alt="Cururu comment on a pull request: a HIGH finding on src/login.rs about a default administrator password, with an explanation and a suggested fix"></p>
+
+<sub>A real finding on the [demo repository](https://github.com/lucaswilliameufrasio/cururu-demo/pull/48), which contains
+mistakes on purpose. The review language is configurable; this one is in Portuguese.</sub>
+
+## What it is for
+
+- **Reviewing each pull request** before a person looks at it, with comments on the exact lines.
+- **Reviewing before you push**, using your own coding agent and no extra API key.
+- **Checking existing code**: selected files, a snippet or the committed codebase.
+- **Sharing review rules** across repositories from one base configuration.
+
+## What it solves
+
+A hosted reviewer puts one more service between your code and the model. With Cururu there is no central
+service: the keys stay with you, the policy lives in your repository, and each review shows the tokens and the
+cost when the provider reports them.
+
+It is an assistant, not a gate by default. It can miss problems or be wrong, so a person still decides.
+
+## Why "Cururu"?
+
+The name is a playful answer to a paid code review product that had "frog" in its name: this one is a
+Brazilian toad. *Cururu* comes from Old Tupi, and *sapo-cururu* is the Brazilian name for the cane toad and its close
+relatives. That is the toad in the logo.
+
+## How it works
+
+Cururu is written in Rust, with pluggable source-control and LLM interfaces. The current release ships
+GitHub Action, CLI, and installable GitHub App adapters. Each repository controls its policy, model and
+context; secrets remain with the Action owner or App operator.
 
 ```text
 pull_request event
