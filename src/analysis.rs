@@ -147,11 +147,19 @@ fn expand_paths(patterns: &[String]) -> anyhow::Result<Vec<PathBuf>> {
             files.push(direct);
         }
     }
-    let mut seen = 0usize;
-    collect_files(Path::new("."), &matcher, &mut files, &mut seen, 0)?;
+    // Exact paths were resolved above. Only a glob needs the walk, so a large
+    // working tree (`target/`, `node_modules/`) cannot fail an exact path.
+    if patterns.iter().any(|pattern| has_glob_syntax(pattern)) {
+        let mut seen = 0usize;
+        collect_files(Path::new("."), &matcher, &mut files, &mut seen, 0)?;
+    }
     files.sort();
     files.dedup();
     Ok(files)
+}
+
+fn has_glob_syntax(pattern: &str) -> bool {
+    pattern.contains(['*', '?', '[', ']', '{', '}', '\\'])
 }
 
 fn collect_files(
@@ -219,6 +227,32 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("exceeds 20000 entries"), "{error}");
+    }
+
+    #[test]
+    fn only_glob_patterns_need_the_directory_walk() {
+        for exact in ["artifacts/clippy.sarif", "/tmp/evidence.sarif"] {
+            assert!(!has_glob_syntax(exact), "{exact}");
+        }
+        for glob in [
+            "reports/**/*.sarif",
+            "a?.sarif",
+            "[ab].sarif",
+            "{a,b}.sarif",
+        ] {
+            assert!(has_glob_syntax(glob), "{glob}");
+        }
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("evidence.sarif");
+        std::fs::write(&file, "{}").unwrap();
+        let exact = file.to_str().unwrap().to_owned();
+        let missing = dir
+            .path()
+            .join("missing.sarif")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(expand_paths(&[exact, missing]).unwrap(), [file]);
     }
 
     #[test]

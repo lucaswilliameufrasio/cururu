@@ -392,6 +392,9 @@ fn render_header(output: &ReviewOutput, out: &mut String) {
         "**Model:** `{}`  ",
         neutralize_markers(&output.model).replace('`', "'")
     );
+    if let Some(choice) = &output.model_choice {
+        let _ = writeln!(out, "**Model choice:** {}  ", escape_md(&choice.reason()));
+    }
     if let Some(critical) = &output.critical_review {
         let _ = writeln!(
             out,
@@ -407,9 +410,6 @@ fn render_header(output: &ReviewOutput, out: &mut String) {
             "**Reasoning effort:** `{}`  ",
             neutralize_markers(effort).replace('`', "'")
         );
-    }
-    if let Some(choice) = &output.model_choice {
-        let _ = writeln!(out, "**Model choice:** {}  ", escape_md(&choice.reason()));
     }
     let _ = writeln!(
         out,
@@ -467,9 +467,50 @@ fn render_header(output: &ReviewOutput, out: &mut String) {
             }
         }
     }
+    if let Some(critical) = &output.critical_review {
+        render_usage_by_model(output, critical, out);
+    }
     if let Some(total) = &output.pr_usage {
         render_pr_usage(total, output.show_usage, output.show_cost, out);
     }
+}
+
+/// How the review's usage splits between the critical model and the other
+/// one; nothing when every chunk went to the critical model.
+fn render_usage_by_model(
+    output: &ReviewOutput,
+    critical: &crate::review::CriticalReview,
+    out: &mut String,
+) {
+    if critical.chunks >= critical.total_chunks {
+        return;
+    }
+    let part = |model: &str, usage: Option<&ProviderUsage>| {
+        let mut facts = Vec::new();
+        if output.show_cost {
+            facts.push(usage.and_then(|usage| usage.cost).map_or_else(
+                || "cost unavailable".to_owned(),
+                |cost| format!("`${cost:.6}`"),
+            ));
+        }
+        if output.show_usage {
+            facts.push(usage.map_or_else(
+                || "tokens unavailable".to_owned(),
+                |usage| format!("{} tokens", usage.total_tokens),
+            ));
+        }
+        format!(
+            "`{}` {}",
+            neutralize_markers(model).replace('`', "'"),
+            facts.join(", ")
+        )
+    };
+    let _ = writeln!(
+        out,
+        "**By model (this review):** {}; {}  ",
+        part(&critical.model, critical.usage.as_ref()),
+        part(&output.model, critical.other_usage.as_ref())
+    );
 }
 
 fn render_pr_usage(total: &PrUsage, show_usage: bool, show_cost: bool, out: &mut String) {

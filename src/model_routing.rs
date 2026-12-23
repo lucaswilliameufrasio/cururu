@@ -65,6 +65,8 @@ impl CriticalRoute {
 /// Why the default model was used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefaultReason {
+    /// The section has no rules (for example, only a critical route).
+    NoRules,
     /// No rule had all of its conditions met.
     NoRuleMatched,
     /// A changed path could not be read safely (a quoted path), so the
@@ -97,6 +99,7 @@ impl ModelChoice {
         match &self.source {
             ChoiceSource::Override => "explicit override (`LLM_MODEL` / `llm_model`)".into(),
             ChoiceSource::Rule(id) => format!("rule `{id}`"),
+            ChoiceSource::Default(DefaultReason::NoRules) => "default model".into(),
             ChoiceSource::Default(DefaultReason::NoRuleMatched) => {
                 "default model (no rule matched)".into()
             }
@@ -295,6 +298,9 @@ impl ModelRouting {
             model: default_model.to_owned(),
             source: ChoiceSource::Default(reason),
         };
+        if self.rules.is_empty() {
+            return Ok(default(DefaultReason::NoRules));
+        }
         if deciding {
             return Ok(default(DefaultReason::DecidingReview));
         }
@@ -802,7 +808,9 @@ max_changed_lines = 150
                 // Report the files the chunk holds, so coverage is confirmed.
                 let files = String::from_utf8_lossy(&request.body).matches("diff --git ").count();
                 let review = serde_json::json!({"model":"fixture","files_reviewed":files,"summary":"ok","findings":[]}).to_string();
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":review},"finish_reason":"stop"}]}))
+                let model = request.body_json::<serde_json::Value>().unwrap()["model"].clone();
+                let cost = if model == TERRA { 0.04 } else { 0.001 };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":review},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"cost":cost}}))
             })
             .mount(&server)
             .await;
@@ -904,6 +912,8 @@ critical_paths = ["src/auth/**"]
         // A deciding review still mixes models: the route only changes who
         // reads the critical chunks.
         config.review.policy.fail_on = cururu_core::FailOn::High;
+        config.summary.show_usage = true;
+        config.summary.show_cost = true;
         let scm = RoutingScm::new(&[
             ("src/ui/view.rs", 120),
             ("src/auth/login.rs", 120),
@@ -929,6 +939,20 @@ critical_paths = ["src/auth/**"]
         assert_eq!((critical.model.as_str(), critical.chunks), (TERRA, 1));
         assert_eq!(critical.total_chunks, calls.len());
         let summary = crate::output::render_summary_comment(&output);
+        // Without rules, the summary does not explain when rules apply.
+        assert!(
+            summary.contains("**Model choice:** default model  \n"),
+            "{summary}"
+        );
+        let others = u32::try_from(calls.len() - 1).unwrap();
+        assert!(
+            summary.contains(&format!(
+                "**By model (this review):** `{TERRA}` `$0.040000`, 110 tokens; `{FLASH}` `${:.6}`, {} tokens",
+                0.001 * f64::from(others),
+                110 * others
+            )),
+            "{summary}"
+        );
         assert!(
             summary.contains(&format!(
                 "**Critical paths model:** `{TERRA}` (1 of {} chunk(s))",
