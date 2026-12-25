@@ -14,3 +14,7 @@ resolved threads (~15 KB) failed with ..." rather than `owner/repo#123`.
 Before committing, check the staged diff and the commit message for such
 identifiers (`git diff --cached`); when an incident came from a private
 repository, search for its name explicitly.
+
+## Business rules
+
+- **Find the existing rule first:** before creating a function, validation or calculation that implements a business rule, load the `lean-implementation` skill (`lucaswilliameufrasio/agent-skills`). Do not load it for routine edits (text, renames, an isolated test).
