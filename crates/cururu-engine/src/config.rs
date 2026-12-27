@@ -70,6 +70,16 @@ pub struct ReviewToml {
     pub max_reviews_per_pr: Option<usize>,
     pub profile: Option<String>,
     pub model_routing: Option<ModelRoutingToml>,
+    pub strategy: Option<String>,
+    pub reviewers: Option<ReviewersToml>,
+}
+
+/// `[review.reviewers]`: the extra models `review.strategy` uses.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewersToml {
+    pub secondary: Option<String>,
+    pub adversarial: Option<String>,
 }
 
 /// `[review.model_routing]`: opt-in model selection per PR.

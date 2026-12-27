@@ -942,6 +942,47 @@ critical_paths = ["src/auth/**", "src/payments/**", "migrations/**"]
   only the file that implements it: a bug in how they work together is
   visible only to a model that reads both.
 
+### Review strategies: more than one reviewer
+
+A model rarely reports every problem in one pass, so each push can bring new
+comments about code that was already there. `[review].strategy` adds model
+calls to the same review, before anything is published:
+
+| Strategy | What it does | Extra calls per chunk |
+|---|---|---|
+| `single` (default) | One reviewer. | none |
+| `independent` | A second model reviews the same chunks without seeing the first one's findings; a check merges the findings they share. | 1 review, and 1 check when both found something |
+| `adversarial` | Another model tries to refute each finding. | 1 check when there are findings |
+| `consensus` | Both. | 1 review and 1 check |
+
+```toml
+[review]
+strategy = "consensus"
+
+[review.reviewers]
+secondary = "openai/gpt-6-luna"                       # independent, consensus
+adversarial = "deepseek/deepseek-v4.1-flash-1017"     # adversarial, consensus
+```
+
+- The first reviewer is the review's usual model, including `critical_model`
+  on critical paths. The extra models use the same provider and credential,
+  and must be in `allowed_models` when `[review.model_routing]` is set. An
+  explicit override (`LLM_MODEL`, `llm_model`) replaces only the first one.
+- Choose a `secondary` from another model family: two versions of the same
+  model tend to miss the same problems.
+- With `independent`, the check only merges. It uses `adversarial` when set
+  and the review's model otherwise.
+- **A refuted finding is not hidden.** It moves to "Contested findings" in the
+  summary, with the reason. If it would block an auto-approval or fail
+  `fail_on`, it stays published with the objection next to it, so a wrong
+  refutation cannot approve a PR.
+- **A failed extra call never weakens the review.** If the check fails, every
+  finding is kept. If the second review fails, the first one is published and
+  its files count as not confirmed, which prevents an auto-approval.
+- The summary adds `**Strategy:**`, and `**By model (this review):**` shows
+  each model's share of the cost. `api-review` applies the strategy; codebase
+  reviews and MCP reviews by your own agent do not.
+
 ### Hidden markers and comment ownership
 
 Cururu neutralizes `<!--` in model-written text before publishing findings,

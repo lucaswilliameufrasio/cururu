@@ -347,6 +347,7 @@ impl AppConfig {
                 prior_feedback_summary_bytes: crate::prior_feedback::DEFAULT_SUMMARY_BYTES,
                 max_reviews_per_pr: 0,
                 model_routing: None,
+                strategy: crate::review_strategy::ReviewStrategy::default(),
                 policy,
             },
             context: ContextConfig::default(),
@@ -583,6 +584,28 @@ impl AppConfig {
                     crate::model_routing::ModelRouting::from_toml(routing)
                         .context("invalid [review.model_routing]")?,
                 );
+            }
+            if let Some(name) = tr.strategy {
+                validate_choice(
+                    "review.strategy",
+                    &name,
+                    crate::review_strategy::StrategyKind::NAMES,
+                )?;
+                self.review.strategy.kind = crate::review_strategy::StrategyKind::from_name(&name)
+                    .context("validated review.strategy")?;
+            }
+            if let Some(reviewers) = tr.reviewers {
+                if reviewers.secondary.is_some() {
+                    self.review.strategy.secondary = reviewers.secondary;
+                }
+                if reviewers.adversarial.is_some() {
+                    self.review.strategy.adversarial = reviewers.adversarial;
+                }
+            }
+            if !layer {
+                self.review
+                    .strategy
+                    .validate(self.review.model_routing.as_ref())?;
             }
             if let Some(v) = tr.max_diff_bytes {
                 self.review.max_diff_bytes = v;

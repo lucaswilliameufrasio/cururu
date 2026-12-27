@@ -90,6 +90,8 @@ pub struct ReviewOutput {
     pub reasoning_effort: Option<String>,
     /// Chunks reviewed with `[review.model_routing].critical_model`, when any.
     pub critical_review: Option<CriticalReview>,
+    /// What `[review].strategy` added; None for `single`.
+    pub strategy: Option<crate::review_strategy::StrategyReport>,
 }
 
 /// The part of a review sent to the critical model.
@@ -404,6 +406,11 @@ pub async fn run_review_with_evaluator_tracked(
     });
     let critical_route =
         crate::model_routing::critical_route(config, model_choice.as_ref()).cloned();
+    let extra_reviewers = crate::review_strategy::ExtraReviewers::build(
+        &config.review.strategy,
+        &config.llm,
+        |llm| agent::build_review_agent(llm, system_prompt.clone(), evidence.clone()),
+    )?;
     let agent = agent::build_review_agent(&config.llm, system_prompt.clone(), evidence.clone())?;
     let agent: Box<dyn cururu_engine::ReviewAgent> = match &critical_route {
         Some(route) => {
@@ -444,11 +451,23 @@ pub async fn run_review_with_evaluator_tracked(
         inner: agent.as_ref(),
         tracker: usage_tracker,
     };
-    let checked = crate::review_input::review_chunks_checked(
+    let (checked, strategy_report) = crate::review_strategy::review_chunks(
+        &config.review.strategy,
         &observed_agent,
+        &extra_reviewers,
         &prepared,
         chunks,
         &prior_feedback,
+        &crate::review_strategy::CheckInput {
+            repository_context: &serde_json::to_value(&context_store)?,
+            language: &config.review.language,
+            blocks: &|finding| {
+                // An unreadable policy keeps the finding.
+                crate::auto_approval::blocking_paths(config, std::iter::once(finding))
+                    .map_or(true, |paths| !paths.is_empty())
+            },
+            note_call: &|usage| usage_tracker.note_call(usage),
+        },
     )
     .await?;
     let mut unconfirmed_paths: Vec<String> = Vec::new();
@@ -509,7 +528,10 @@ pub async fn run_review_with_evaluator_tracked(
     }
 
     let model = config.llm.model.clone();
-    let usage = provider::merge_usage(&chunk_results);
+    let usage = strategy_report.as_ref().map_or_else(
+        || provider::merge_usage(&chunk_results),
+        crate::review_strategy::StrategyReport::total_usage,
+    );
     if let (Some(critical), Some(route)) = (&mut critical_review, &critical_route) {
         let (on_critical, others): (Vec<_>, Vec<_>) = chunks
             .iter()
@@ -668,6 +690,7 @@ pub async fn run_review_with_evaluator_tracked(
         model_choice,
         reasoning_effort: config.llm.reasoning_effort.clone(),
         critical_review,
+        strategy: strategy_report,
     })
 }
 

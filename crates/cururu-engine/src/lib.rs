@@ -71,6 +71,16 @@ pub trait ReviewAgent: Send + Sync {
     ) -> Result<String> {
         anyhow::bail!("LLM adapter does not support conversation answers")
     }
+
+    /// One JSON answer to `user` under `system`, without the review prompt or
+    /// evidence, and the usage it reported.
+    async fn complete_json(
+        &self,
+        _system: &str,
+        _user: &str,
+    ) -> Result<(String, Option<ReviewUsage>)> {
+        anyhow::bail!("LLM adapter does not support JSON completions")
+    }
 }
 
 /// Reviews chunks sequentially and returns no partial result after a failure.

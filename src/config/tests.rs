@@ -39,6 +39,7 @@ fn base_config() -> AppConfig {
             prior_feedback_summary_bytes: crate::prior_feedback::DEFAULT_SUMMARY_BYTES,
             max_reviews_per_pr: 0,
             model_routing: None,
+            strategy: crate::review_strategy::ReviewStrategy::default(),
             policy: ReviewPolicy::default(),
         },
         context: ContextConfig::default(),

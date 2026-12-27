@@ -100,22 +100,7 @@ impl OpenAiCompatibleAgent {
                 kind: "json_object",
             },
         };
-        let url = self.completions_url();
-        let mut attempt = 0;
-        let response = loop {
-            match self.send_review_request(&url, &request).await {
-                Ok(response) => break response,
-                Err(error)
-                    if error.is::<TransientProviderError>()
-                        && attempt < self.retry_delays.len() =>
-                {
-                    warn!(%error, attempt = attempt + 1, "transient LLM failure; retrying");
-                    tokio::time::sleep(self.retry_delays[attempt]).await;
-                    attempt += 1;
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let response = self.send_with_retries(&request).await?;
 
         let choice = response.first_choice("LLM returned no choices")?;
         let finish_reason = choice.finish_reason.as_deref().unwrap_or("unknown");
@@ -157,6 +142,25 @@ impl OpenAiCompatibleAgent {
     pub fn with_retry_delays(mut self, delays: Vec<Duration>) -> Self {
         self.retry_delays = delays;
         self
+    }
+
+    /// Send a request, retrying transient failures with bounded backoff.
+    async fn send_with_retries(&self, request: &ChatRequest<'_>) -> anyhow::Result<ChatResponse> {
+        let url = self.completions_url();
+        let mut attempt = 0;
+        loop {
+            match self.send_review_request(&url, request).await {
+                Err(error)
+                    if error.is::<TransientProviderError>()
+                        && attempt < self.retry_delays.len() =>
+                {
+                    warn!(%error, attempt = attempt + 1, "transient LLM failure; retrying");
+                    tokio::time::sleep(self.retry_delays[attempt]).await;
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Send one review request, classifying failures as transient or not.
@@ -375,6 +379,42 @@ impl ReviewAgent for OpenAiCompatibleAgent {
         let parsed: AnswerEnvelope =
             serde_json::from_str(answer_json.trim()).context("LLM returned invalid answer JSON")?;
         Ok(parsed.answer.trim().to_string())
+    }
+
+    async fn complete_json(
+        &self,
+        system: &str,
+        user: &str,
+    ) -> anyhow::Result<(String, Option<ReviewUsage>)> {
+        let request = ChatRequest {
+            model: &self.settings.model,
+            messages: vec![
+                ChatMessage {
+                    role: "system",
+                    content: system.to_owned(),
+                },
+                ChatMessage {
+                    role: "user",
+                    content: user.to_owned(),
+                },
+            ],
+            temperature: self.settings.temperature,
+            max_tokens: self.settings.max_output_tokens,
+            reasoning_effort: self.settings.reasoning_effort.as_deref(),
+            response_format: ResponseFormat {
+                kind: "json_object",
+            },
+        };
+        let response = self.send_with_retries(&request).await?;
+        let choice = response.first_choice("LLM returned no choices")?;
+        anyhow::ensure!(
+            choice.finish_reason.as_deref() == Some("stop"),
+            "the LLM did not finish its JSON answer"
+        );
+        Ok((
+            choice.message.content.clone(),
+            response.extract_metadata().usage,
+        ))
     }
 
     async fn review_chunk(&self, chunk: &cururu_core::DiffChunk) -> anyhow::Result<ChunkResult> {
