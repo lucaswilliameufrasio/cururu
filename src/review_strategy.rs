@@ -713,6 +713,8 @@ mod tests {
         let summary = crate::output::render_summary_comment(&output);
         for expected in [
             "**Strategy:** `independent` (second reviewer `y/second` added 1 finding(s); 1 duplicate(s) merged)",
+            "Findings merged as duplicates (1)",
+            "| overflow | multiplication overflows |",
             "**By model (this review):** `x/first` `$0.500000`; `y/second` `$0.500000`; `z/adversary` `$0.500000`",
         ] {
             assert!(summary.contains(expected), "{expected}\n{summary}");

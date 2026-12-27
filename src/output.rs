@@ -109,7 +109,7 @@ pub fn render_summary_comment(output: &ReviewOutput) -> String {
         }
     }
 
-    render_contested(output, &mut out);
+    render_left_out(output, &mut out);
 
     if let Some(report) = &output.evaluation {
         let _ = writeln!(
@@ -567,11 +567,34 @@ fn render_strategy(report: &crate::review_strategy::StrategyReport, out: &mut St
     );
 }
 
-/// Refuted findings stay readable, so a wrong refutation can be noticed.
-fn render_contested(output: &ReviewOutput, out: &mut String) {
+/// Merged and refuted findings stay readable, so a wrong decision of the
+/// check can be noticed.
+fn render_left_out(output: &ReviewOutput, out: &mut String) {
     let Some(report) = &output.strategy else {
         return;
     };
+    if !report.merged.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n<details><summary>Findings merged as duplicates ({})</summary>\n",
+            report.merged.len()
+        );
+        out.push_str("| File | Line | Finding | Merged into |\n|---|---:|---|---|\n");
+        for item in &report.merged {
+            let finding = &item.finding;
+            let _ = writeln!(
+                out,
+                "| `{}` | {} | {} | {} |",
+                escape_md(&truncate_chars(&finding.path, 120)),
+                finding
+                    .line
+                    .map_or_else(|| "-".into(), |line| line.to_string()),
+                escape_md(&truncate_chars(&finding.title, 160)),
+                escape_md(&truncate_chars(&item.into, 160)),
+            );
+        }
+        out.push_str("\n</details>\n");
+    }
     if report.contested.is_empty() {
         return;
     }

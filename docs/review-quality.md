@@ -126,3 +126,55 @@ exercised by a real run. The matcher found 17 of their 52 labelled true
 positives (32.7% recall, matched precision 83.3%) against 15 (28.8%, 86.7%)
 for E3 on the same two. Across the four pull requests, Cururu now completes
 all of them; E3 also completed them, by chance on one of the two failures.
+
+## Review strategies
+
+2026-12-27, `api-review` built from `1ed2746`, OpenRouter, default
+configuration in pt-BR. Eight configurations reviewed the same three synthetic
+Rust changes (login lockout, CSV export, threaded processing; one chunk each)
+three times, 72 reviews in all, none failed. Every result was checked for the
+expected model and strategy.
+
+The answer key has 25 behavior bugs. "Bugs" is the average found in one review
+of all three changes; "new in a second review" is how many of them another run
+of the same configuration adds on unchanged code; "minor" counts the other
+comments (missing tests, `unwrap` style, unvalidated input). Cost is for the
+three changes.
+
+| Configuration | Bugs (of 25) | New in a second review | Minor | Cost (USD) | Seconds per review |
+|---|---:|---:|---:|---:|---:|
+| `single`, DeepSeek 1214 | 14.0 | 0.7 | 4.0 | 0.005 | 26 |
+| `single`, GPT-6.1 Terra | 20.0 | 0.7 | 1.7 | 0.041 | 32 |
+| `independent`, 1214 + DeepSeek 1017 | 15.3 | 1.0 | 5.0 | 0.014 | 32 |
+| `independent`, 1214 + GPT-6 Luna | 16.3 | 1.7 | 4.0 | 0.011 | 32 |
+| `independent`, 1214 + Muse Ember | 19.3 | 2.0 | 5.7 | not reported | 61 |
+| `independent`, 1214 + Terra | 21.7 | 1.0 | 4.7 | 0.045 | 36 |
+| `adversarial`, 1214 contested by Luna | 15.0 | 1.3 | 4.0 | 0.009 | 34 |
+| `consensus`, 1214 + Luna, contested by 1017 | 16.3 | 1.7 | 4.3 | 0.015 | 40 |
+
+- **A second family helps, a sibling barely does.** No 1214-only review found
+  that the export can truncate one of its own inputs; every review with Luna,
+  Muse or Terra as the second `independent` reader did.
+- **The model still matters more than the strategy.** Terra alone matched or beat
+  every pair without it.
+- **Refutation is unproven.** The 18 contested reviews refuted nothing, right
+  or wrong. The findings had few false claims to refute, so this shows neither
+  a benefit nor a risk; `adversarial` against `single` is within run variation.
+- **Merging lost two problems in 177 merges.** Both were findings that
+  described two problems and were merged into one that described only the
+  first. The check's instructions now forbid it and the summary lists merged
+  findings. That change was not measured again.
+
+Limits: the key comes from the union of what these same models reported here
+and in earlier reviews, read against the code, so a bug all of them miss is
+absent. Findings were matched by title rules and then read by one agent, not
+blind. The changes are small and synthetic, and there are three runs per cell:
+differences of one or two bugs are not meaningful. Average costs leave out
+reviews whose usage was incomplete.
+
+A first attempt the same day is not in the table: a range review reads
+`.cururu.toml` from the base commit, so the benchmark's file was ignored and
+all 72 reviews ran `single` with GPT-6 Luna. They still measure repetition: on
+average a second run of the same model on unchanged code added 10% to 25% more
+distinct problems, and none of the 24 login reviews reported that a successful
+login clears every user's lockout, which every configuration above did.

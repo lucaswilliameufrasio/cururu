@@ -969,9 +969,15 @@ adversarial = "deepseek/deepseek-v4.1-flash-1017"     # adversarial, consensus
   and must be in `allowed_models` when `[review.model_routing]` is set. An
   explicit override (`LLM_MODEL`, `llm_model`) replaces only the first one.
 - Choose a `secondary` from another model family: two versions of the same
-  model tend to miss the same problems.
+  model tend to miss the same problems. In a small benchmark a second family
+  found 16% to 55% more behavior bugs in one review and a sibling model 10%;
+  see [the numbers and their limits](docs/review-quality.md#review-strategies).
+- `adversarial` and the refutation part of `consensus` are experimental: in
+  that benchmark they refuted nothing, so their benefit is not shown.
 - With `independent`, the check only merges. It uses `adversarial` when set
   and the review's model otherwise.
+- **Merged findings stay listed** in a collapsed section of the summary, next
+  to the finding that replaced them.
 - **A refuted finding is not hidden.** It moves to "Contested findings" in the
   summary, with the reason. If it would block an auto-approval or fail
   `fail_on`, it stays published with the objection next to it, so a wrong
