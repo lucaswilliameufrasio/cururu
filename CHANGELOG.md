@@ -2,6 +2,34 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.13.0] - 2026-12-27
+
+### Upgrade notes
+
+- New `[review].strategy`: `independent` adds a second model that reviews the
+  same change and merges the findings both share, so more problems are
+  reported in the first review. Its model goes in
+  `[review.reviewers].secondary`; choose another model family. Opt-in: the
+  default stays `single` and nothing changes without it.
+- `adversarial` and `consensus`, which also try to refute findings, are
+  experimental: they refuted nothing in the benchmark
+  (`docs/review-quality.md`).
+
+### Chores
+
+- Pin v6.12.1 OCI digest
+
+### Documentation
+
+- Open the README with what the project is and why
+- Tell where the Cururu name comes from
+- *(agents)* Find the existing business rule before coding
+
+### Features
+
+- *(review)* Add independent, adversarial and consensus strategies
+- *(api-review)* Report the review strategy in the JSON receipt
+
 ## [6.12.1] - 2026-12-23
 
 ### Bug Fixes
