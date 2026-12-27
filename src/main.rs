@@ -33,6 +33,7 @@ mod review;
 mod review_input;
 mod review_limit;
 mod review_local;
+mod review_strategy;
 mod review_usage;
 mod scm;
 mod setup;
@@ -152,6 +153,9 @@ struct ApiReviewReceipt<'a> {
     /// Findings dropped because the model placed them outside the diff.
     #[serde(skip_serializing_if = "is_zero")]
     dropped_findings: usize,
+    /// What `[review].strategy` added, merged and contested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strategy: Option<review_strategy::StrategyReport>,
 }
 
 #[expect(
@@ -626,6 +630,7 @@ async fn main() -> anyhow::Result<()> {
                 coverage_unconfirmed,
                 dropped_findings,
                 usage,
+                strategy,
             } = review_with_api(&config, &prepared).await?;
             let (_, mut current) = prepare_api_review(&target).await?;
             if let (Some(sarif), Some(manifest)) = (sarif, analysis_manifest) {
@@ -672,6 +677,7 @@ async fn main() -> anyhow::Result<()> {
                     unreviewable_paths: &current.unreviewable_paths,
                     truncated_paths: &current.truncated_paths,
                     dropped_findings,
+                    strategy,
                 })?
             );
             return Ok(());
@@ -1144,6 +1150,7 @@ pub(crate) struct ApiReviewRun {
     pub(crate) coverage_unconfirmed: Vec<String>,
     pub(crate) dropped_findings: usize,
     pub(crate) usage: Option<ApiUsage>,
+    pub(crate) strategy: Option<review_strategy::StrategyReport>,
 }
 
 /// Review every chunk of `prepared` with the configured provider, retrying
@@ -1207,6 +1214,16 @@ pub(crate) async fn review_with_api(
             )
         })
     };
+    // Codebase reviews keep one reviewer: extra passes over a whole
+    // repository would multiply its cost.
+    let single = crate::review_strategy::ReviewStrategy::default();
+    let strategy = if prepared.source == "codebase" {
+        &single
+    } else {
+        &config.review.strategy
+    };
+    let extra_reviewers =
+        crate::review_strategy::ExtraReviewers::build(strategy, &config.llm, build)?;
     let agent = build(&config.llm)?;
     let agent: Box<dyn cururu_engine::ReviewAgent> = match &critical_route {
         Some(route) => {
@@ -1220,13 +1237,31 @@ pub(crate) async fn review_with_api(
         }
         None => agent,
     };
-    let checked = review_input::review_chunks_checked(
+    let (checked, strategy_report) = crate::review_strategy::review_chunks(
+        strategy,
         agent.as_ref(),
+        &extra_reviewers,
         prepared,
         &prepared.chunks,
         &prepared.prior_feedback,
+        &crate::review_strategy::CheckInput {
+            repository_context: &serde_json::to_value(&prepared.repository_context)?,
+            language: &config.review.language,
+            // api-review is advisory: it approves nothing.
+            blocks: &|_| false,
+            note_call: &|_| {},
+        },
     )
     .await?;
+    for item in strategy_report.iter().flat_map(|report| &report.contested) {
+        eprintln!(
+            "Contested and left out: {}:{} {} — {}",
+            item.finding.path,
+            item.finding.line.unwrap_or_default(),
+            item.finding.title,
+            item.reason
+        );
+    }
     let unconfirmed: Vec<usize> = checked
         .iter()
         .zip(&prepared.chunks)
@@ -1259,7 +1294,13 @@ pub(crate) async fn review_with_api(
     }
     let results: Vec<cururu_engine::ChunkResult> =
         checked.into_iter().map(|item| item.result).collect();
-    let usage = complete_api_usage(&results);
+    let mut billed = results.clone();
+    billed.extend(
+        strategy_report
+            .iter()
+            .flat_map(crate::review_strategy::StrategyReport::pass_results),
+    );
+    let usage = complete_api_usage(&billed);
     let reviews = results
         .into_iter()
         .zip(&prepared.chunks)
@@ -1274,6 +1315,7 @@ pub(crate) async fn review_with_api(
         coverage_unconfirmed,
         dropped_findings,
         usage,
+        strategy: strategy_report,
     })
 }
 
@@ -1988,6 +2030,7 @@ fn print_redacted_config(config: &AppConfig) {
         }
         None => println!("review.model_routing: not configured"),
     }
+    println!("{}", config.review.strategy.describe());
     println!("policy: {:#?}", config.review.policy);
     println!("context: {:#?}", config.context);
     println!("summary: {:#?}", config.summary);

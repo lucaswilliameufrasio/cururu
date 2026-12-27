@@ -109,6 +109,8 @@ pub fn render_summary_comment(output: &ReviewOutput) -> String {
         }
     }
 
+    render_left_out(output, &mut out);
+
     if let Some(report) = &output.evaluation {
         let _ = writeln!(
             out,
@@ -404,6 +406,9 @@ fn render_header(output: &ReviewOutput, out: &mut String) {
             critical.total_chunks
         );
     }
+    if let Some(strategy) = &output.strategy {
+        render_strategy(strategy, out);
+    }
     if let Some(effort) = &output.reasoning_effort {
         let _ = writeln!(
             out,
@@ -467,24 +472,15 @@ fn render_header(output: &ReviewOutput, out: &mut String) {
             }
         }
     }
-    if let Some(critical) = &output.critical_review {
-        render_usage_by_model(output, critical, out);
-    }
+    render_usage_by_model(output, out);
     if let Some(total) = &output.pr_usage {
         render_pr_usage(total, output.show_usage, output.show_cost, out);
     }
 }
 
-/// How the review's usage splits between the critical model and the other
-/// one; nothing when every chunk went to the critical model.
-fn render_usage_by_model(
-    output: &ReviewOutput,
-    critical: &crate::review::CriticalReview,
-    out: &mut String,
-) {
-    if critical.chunks >= critical.total_chunks {
-        return;
-    }
+/// How the review's usage splits between the models that read it; nothing
+/// when a single model did.
+fn render_usage_by_model(output: &ReviewOutput, out: &mut String) {
     let part = |model: &str, usage: Option<&ProviderUsage>| {
         let mut facts = Vec::new();
         if output.show_cost {
@@ -505,12 +501,125 @@ fn render_usage_by_model(
             facts.join(", ")
         )
     };
+    let mut parts = Vec::new();
+    match (&output.critical_review, &output.strategy) {
+        (Some(critical), _) => {
+            parts.push(part(&critical.model, critical.usage.as_ref()));
+            if critical.chunks < critical.total_chunks {
+                parts.push(part(&output.model, critical.other_usage.as_ref()));
+            }
+        }
+        (None, Some(strategy)) => {
+            parts.push(part(&output.model, strategy.first_usage.as_ref()));
+        }
+        (None, None) => {}
+    }
+    for pass in output.strategy.iter().flat_map(|report| &report.passes) {
+        parts.push(part(&pass.model, pass.usage.as_ref()));
+    }
+    if parts.len() > 1 {
+        let _ = writeln!(out, "**By model (this review):** {}  ", parts.join("; "));
+    }
+}
+
+/// What the review strategy added, merged and contested.
+fn render_strategy(report: &crate::review_strategy::StrategyReport, out: &mut String) {
+    let model = |name: &str| format!("`{}`", neutralize_markers(name).replace('`', "'"));
+    let mut facts = Vec::new();
+    if let Some(name) = &report.second_model {
+        facts.push(format!(
+            "second reviewer {} added {} finding(s)",
+            model(name),
+            report.added
+        ));
+        facts.push(format!("{} duplicate(s) merged", report.merged.len()));
+    }
+    if let Some(name) = &report.adversarial_model {
+        facts.push(format!(
+            "{} refuted {} finding(s)",
+            model(name),
+            report.contested.len() + report.kept_despite_objection
+        ));
+    }
+    if report.kept_despite_objection > 0 {
+        facts.push(format!(
+            "{} of them kept because they block the decision",
+            report.kept_despite_objection
+        ));
+    }
+    if report.second_review_failures > 0 {
+        facts.push(format!(
+            "the second review failed on {} chunk(s)",
+            report.second_review_failures
+        ));
+    }
+    if report.check_failures > 0 {
+        facts.push(format!(
+            "the findings check failed on {} chunk(s), whose findings were all kept",
+            report.check_failures
+        ));
+    }
     let _ = writeln!(
         out,
-        "**By model (this review):** {}; {}  ",
-        part(&critical.model, critical.usage.as_ref()),
-        part(&output.model, critical.other_usage.as_ref())
+        "**Strategy:** `{}` ({})  ",
+        report.kind.as_str(),
+        facts.join("; ")
     );
+}
+
+/// Merged and refuted findings stay readable, so a wrong decision of the
+/// check can be noticed.
+fn render_left_out(output: &ReviewOutput, out: &mut String) {
+    let Some(report) = &output.strategy else {
+        return;
+    };
+    if !report.merged.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n<details><summary>Findings merged as duplicates ({})</summary>\n",
+            report.merged.len()
+        );
+        out.push_str("| File | Line | Finding | Merged into |\n|---|---:|---|---|\n");
+        for item in &report.merged {
+            let finding = &item.finding;
+            let _ = writeln!(
+                out,
+                "| `{}` | {} | {} | {} |",
+                escape_md(&truncate_chars(&finding.path, 120)),
+                finding
+                    .line
+                    .map_or_else(|| "-".into(), |line| line.to_string()),
+                escape_md(&truncate_chars(&finding.title, 160)),
+                escape_md(&truncate_chars(&item.into, 160)),
+            );
+        }
+        out.push_str("\n</details>\n");
+    }
+    if report.contested.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "\n<details><summary>Contested findings, not published ({})</summary>\n",
+        report.contested.len()
+    );
+    out.push_str("| Severity | File | Line | Finding | Why it was refuted |\n");
+    out.push_str("|---|---|---:|---|---|\n");
+    for item in &report.contested {
+        let finding = &item.finding;
+        let _ = writeln!(
+            out,
+            "| {} | `{}` | {} | {} | {} |",
+            escape_md(&finding.severity),
+            escape_md(&truncate_chars(&finding.path, 120)),
+            finding
+                .line
+                .map_or_else(|| "-".into(), |line| line.to_string()),
+            escape_md(&truncate_chars(&finding.title, 160)),
+            escape_md(&truncate_chars(&item.reason, 400)),
+        );
+    }
+    out.push_str("\n</details>\n");
 }
 
 fn render_pr_usage(total: &PrUsage, show_usage: bool, show_cost: bool, out: &mut String) {
@@ -860,6 +969,7 @@ mod tests {
             model_choice: None,
             reasoning_effort: None,
             critical_review: None,
+            strategy: None,
             evaluation: Some(crate::evaluation::EvaluationReport {
                 model: "jev-1.13.0".into(),
                 findings: vec![crate::evaluation::EvaluatedFinding {
@@ -942,6 +1052,7 @@ mod tests {
             model_choice: None,
             reasoning_effort: None,
             critical_review: None,
+            strategy: None,
         };
         let body = render_summary_comment(&output);
         assert!(body.contains("Provider-reported cost (this review):** `$0.123456`"));
@@ -1036,6 +1147,7 @@ mod tests {
             model_choice: None,
             reasoning_effort: None,
             critical_review: None,
+            strategy: None,
         };
         let body = render_summary_comment(&output);
         assert!(body.lines().next() == Some(marker()), "{body}");

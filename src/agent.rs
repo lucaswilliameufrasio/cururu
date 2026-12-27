@@ -205,13 +205,19 @@ pub fn collect_candidates(
     )
 }
 
+/// Whether the confidence and severity policy keeps a finding.
+#[must_use]
+pub fn passes_policy(finding: &ReviewFinding, policy: &ReviewPolicy) -> bool {
+    finding.confidence.is_finite()
+        && finding.confidence >= policy.minimum_confidence
+        && Severity::from_name(&finding.severity)
+            .is_some_and(|severity| policy.allowed_severities.contains(&severity))
+}
+
 pub fn apply_policy(mut candidates: ReviewResult, policy: &ReviewPolicy) -> ReviewResult {
-    candidates.findings.retain(|f| {
-        f.confidence.is_finite()
-            && f.confidence >= policy.minimum_confidence
-            && Severity::from_name(&f.severity)
-                .is_some_and(|severity| policy.allowed_severities.contains(&severity))
-    });
+    candidates
+        .findings
+        .retain(|finding| passes_policy(finding, policy));
     // `max_findings` is an upper bound, never a target.
     cururu_core::keep_strongest_findings(&mut candidates.findings, policy.max_findings);
     sort_review_findings(&mut candidates.findings);

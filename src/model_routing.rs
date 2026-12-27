@@ -722,7 +722,7 @@ mod tests {
 /// The routing contract end to end through `run_review`, with a fake
 /// provider that records the model each request asked for.
 #[cfg(test)]
-mod review_tests {
+pub mod review_tests {
     use crate::{config::AppConfig, incremental::ReviewedFiles, scm::ScmProvider};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -765,14 +765,14 @@ max_changed_lines = 150
         )
     }
 
-    struct RoutingScm {
+    pub struct RoutingScm {
         diff: String,
         summary_head: Option<&'static str>,
         recorded: Option<ReviewedFiles>,
     }
 
     impl RoutingScm {
-        fn new(files: &[(&str, usize)]) -> Self {
+        pub fn new(files: &[(&str, usize)]) -> Self {
             Self {
                 diff: files
                     .iter()

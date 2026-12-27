@@ -436,12 +436,16 @@ pub fn policy_fingerprint(config: &AppConfig) -> String {
     // findings policy (not how pushes are re-reviewed) and the analyzers.
     let mut findings_policy = config.review.policy.clone();
     findings_policy.incremental = cururu_engine::review_policy::Incremental::Off;
-    let policy = serde_json::json!({
+    let mut policy = serde_json::json!({
         "auto_approval": config.auto_approval.enabled.then_some(&config.auto_approval),
         "gate": gate_threshold(config).map(Severity::as_str),
         "findings_policy": format!("{findings_policy:?}"),
         "analysis": format!("{:?}", config.analysis),
     });
+    // Absent for `single`, so states recorded before strategies stay valid.
+    if config.review.strategy.kind != crate::review_strategy::StrategyKind::Single {
+        policy["strategy"] = config.review.strategy.describe().into();
+    }
     hex::encode(Sha256::digest(policy.to_string().as_bytes()))
         .chars()
         .take(16)
@@ -1392,6 +1396,7 @@ mod tests {
             model_choice: None,
             reasoning_effort: None,
             critical_review: None,
+            strategy: None,
         }
     }
 

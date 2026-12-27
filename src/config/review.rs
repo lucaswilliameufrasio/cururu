@@ -71,6 +71,8 @@ pub struct ReviewConfig {
     /// `[review.model_routing]`, when configured: the models a review may
     /// use and the rules that pick one per PR.
     pub model_routing: Option<crate::model_routing::ModelRouting>,
+    /// `[review].strategy` and the extra models it uses.
+    pub strategy: crate::review_strategy::ReviewStrategy,
     pub policy: ReviewPolicy,
 }
 

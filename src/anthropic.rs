@@ -261,6 +261,15 @@ impl ReviewAgent for AnthropicAgent {
         parse_answer(&text)
     }
 
+    async fn complete_json(
+        &self,
+        system: &str,
+        user: &str,
+    ) -> anyhow::Result<(String, Option<cururu_engine::ReviewUsage>)> {
+        self.message(system, user, self.config.max_output_tokens)
+            .await
+    }
+
     async fn review_chunk(&self, chunk: &cururu_core::DiffChunk) -> anyhow::Result<ChunkResult> {
         self.review_chunk_limited(chunk, self.config.max_output_tokens)
             .await
