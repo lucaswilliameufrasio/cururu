@@ -2,13 +2,14 @@ use serde::Deserialize;
 
 use crate::ChunkResult;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ReviewUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
     pub cached_tokens: u32,
     pub reasoning_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
 }
 

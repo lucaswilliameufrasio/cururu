@@ -153,6 +153,9 @@ struct ApiReviewReceipt<'a> {
     /// Findings dropped because the model placed them outside the diff.
     #[serde(skip_serializing_if = "is_zero")]
     dropped_findings: usize,
+    /// What `[review].strategy` added, merged and contested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strategy: Option<review_strategy::StrategyReport>,
 }
 
 #[expect(
@@ -627,6 +630,7 @@ async fn main() -> anyhow::Result<()> {
                 coverage_unconfirmed,
                 dropped_findings,
                 usage,
+                strategy,
             } = review_with_api(&config, &prepared).await?;
             let (_, mut current) = prepare_api_review(&target).await?;
             if let (Some(sarif), Some(manifest)) = (sarif, analysis_manifest) {
@@ -673,6 +677,7 @@ async fn main() -> anyhow::Result<()> {
                     unreviewable_paths: &current.unreviewable_paths,
                     truncated_paths: &current.truncated_paths,
                     dropped_findings,
+                    strategy,
                 })?
             );
             return Ok(());
@@ -1145,6 +1150,7 @@ pub(crate) struct ApiReviewRun {
     pub(crate) coverage_unconfirmed: Vec<String>,
     pub(crate) dropped_findings: usize,
     pub(crate) usage: Option<ApiUsage>,
+    pub(crate) strategy: Option<review_strategy::StrategyReport>,
 }
 
 /// Review every chunk of `prepared` with the configured provider, retrying
@@ -1309,6 +1315,7 @@ pub(crate) async fn review_with_api(
         coverage_unconfirmed,
         dropped_findings,
         usage,
+        strategy: strategy_report,
     })
 }
 

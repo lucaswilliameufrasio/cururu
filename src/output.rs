@@ -532,7 +532,7 @@ fn render_strategy(report: &crate::review_strategy::StrategyReport, out: &mut St
             model(name),
             report.added
         ));
-        facts.push(format!("{} duplicate(s) merged", report.merged));
+        facts.push(format!("{} duplicate(s) merged", report.merged.len()));
     }
     if let Some(name) = &report.adversarial_model {
         facts.push(format!(

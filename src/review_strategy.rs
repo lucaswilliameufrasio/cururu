@@ -16,11 +16,12 @@
 use anyhow::Context as _;
 use cururu_core::{DiffChunk, PriorReviewFeedback, ReviewFinding};
 use cururu_engine::{ReviewAgent, ReviewUsage};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::review_input::{CheckedChunk, PreparedReview};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StrategyKind {
     #[default]
     Single,
@@ -165,36 +166,48 @@ impl ExtraReviewers {
 
 /// Usage of one extra pass over the review; `usage` is None when a call did
 /// not report it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PassUsage {
     pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<ReviewUsage>,
 }
 
 /// A finding left out because the adversarial reviewer refuted it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ContestedFinding {
     pub finding: ReviewFinding,
     pub reason: String,
 }
 
-/// What the strategy did, for the summary.
-#[derive(Debug, Clone)]
+/// A finding left out because another one describes the same problem.
+#[derive(Debug, Clone, Serialize)]
+pub struct MergedFinding {
+    pub finding: ReviewFinding,
+    /// Title of the finding that was kept.
+    pub into: String,
+}
+
+/// What the strategy did, for the summary and the `api-review` receipt.
+#[derive(Debug, Clone, Serialize)]
 pub struct StrategyReport {
     pub kind: StrategyKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub second_model: Option<String>,
     /// The model that contested findings; None when the check only merged.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub adversarial_model: Option<String>,
     /// Findings of the second reviewer that the first had not reported.
     pub added: usize,
     /// Findings merged into another one that describes the same problem.
-    pub merged: usize,
+    pub merged: Vec<MergedFinding>,
     pub contested: Vec<ContestedFinding>,
     /// Refuted findings that stayed published because they block a decision.
     pub kept_despite_objection: usize,
     pub second_review_failures: usize,
     pub check_failures: usize,
     /// Usage of the first reviewer, critical chunks included.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub first_usage: Option<ReviewUsage>,
     pub passes: Vec<PassUsage>,
 }
@@ -260,7 +273,7 @@ pub async fn review_chunks(
         second_model: extra.second.as_ref().map(|(model, _)| model.clone()),
         adversarial_model: strategy.kind.contests().then(|| adversary_model.clone()),
         added: 0,
-        merged: 0,
+        merged: Vec::new(),
         contested: Vec::new(),
         kept_despite_objection: 0,
         second_review_failures: 0,
@@ -353,7 +366,7 @@ pub async fn review_chunks(
     tracing::info!(
         strategy = strategy.kind.as_str(),
         added = report.added,
-        merged = report.merged,
+        merged = report.merged.len(),
         contested = report.contested.len(),
         kept_despite_objection = report.kept_despite_objection,
         second_review_failures = report.second_review_failures,
@@ -519,17 +532,27 @@ fn apply_check(
             continue;
         }
         let members: Vec<usize> = (0..all.len()).filter(|id| group[*id] == head).collect();
-        report.merged += members.len() - 1;
         let mut candidates: Vec<ReviewFinding> =
             members.iter().map(|id| all[*id].clone()).collect();
         // Keep the most severe, then the most confident description.
-        cururu_core::sort_review_findings(&mut candidates);
-        if candidates.len() > 1 {
-            cururu_core::keep_strongest_findings(&mut candidates, 1);
-        }
-        let Some(mut finding) = candidates.pop() else {
+        let mut strongest = candidates.clone();
+        cururu_core::keep_strongest_findings(&mut strongest, 1);
+        let Some(mut finding) = strongest.pop() else {
             continue;
         };
+        // Both reviewers may use the same title: leave out one entry only.
+        if let Some(kept) = candidates
+            .iter()
+            .position(|item| item.title == finding.title && item.line == finding.line)
+        {
+            candidates.remove(kept);
+        }
+        report
+            .merged
+            .extend(candidates.into_iter().map(|item| MergedFinding {
+                finding: item,
+                into: finding.title.clone(),
+            }));
         // A problem two reviewers describe falls only if every description
         // was refuted.
         let objections: Option<Vec<String>> = members.iter().map(|id| objection(*id)).collect();
@@ -681,7 +704,9 @@ mod tests {
             ["multiplication overflows", "truncates the input"]
         );
         let report = output.strategy.as_ref().unwrap();
-        assert_eq!((report.added, report.merged), (1, 1));
+        assert_eq!((report.added, report.merged.len()), (1, 1));
+        assert_eq!(report.merged[0].finding.title, "overflow");
+        assert_eq!(report.merged[0].into, "multiplication overflows");
         assert!(report.contested.is_empty());
         // The review's cost adds up the three calls.
         assert_eq!(output.usage.as_ref().unwrap().cost, Some(1.5));
