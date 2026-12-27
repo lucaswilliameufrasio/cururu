@@ -13,6 +13,8 @@
 //! with unconfirmed coverage, and a refuted finding that would block an
 //! auto-approval or fail the quality gate stays published with the objection.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::Context as _;
 use cururu_core::{DiffChunk, PriorReviewFeedback, ReviewFinding};
 use cururu_engine::{ReviewAgent, ReviewUsage};
@@ -259,9 +261,18 @@ pub async fn review_chunks(
                 .await?;
         return Ok((checked, None));
     };
+    // Stops the second reviewer after its current call: with no first review
+    // its results would be paid for and thrown away.
+    let first_failed = AtomicBool::new(false);
     let (checked, second) = tokio::join!(
-        crate::review_input::review_chunks_checked(first, prepared, chunks, prior_feedback),
-        second_review(extra, prepared, chunks, prior_feedback)
+        async {
+            let checked =
+                crate::review_input::review_chunks_checked(first, prepared, chunks, prior_feedback)
+                    .await;
+            first_failed.store(checked.is_err(), Ordering::Relaxed);
+            checked
+        },
+        second_review(extra, prepared, chunks, prior_feedback, &first_failed)
     );
     // Before a failure of the first reviewer returns: these calls were paid.
     for item in &second {
@@ -377,18 +388,22 @@ pub async fn review_chunks(
 }
 
 /// One entry per chunk; None where the second review failed. Empty without a
-/// second reviewer.
+/// second reviewer, and cut short once the first one failed.
 async fn second_review(
     extra: &ExtraReviewers,
     prepared: &PreparedReview,
     chunks: &[DiffChunk],
     prior_feedback: &[PriorReviewFeedback],
+    first_failed: &AtomicBool,
 ) -> Vec<Option<CheckedChunk>> {
     let Some((model, agent)) = &extra.second else {
         return Vec::new();
     };
     let mut reviewed = Vec::with_capacity(chunks.len());
     for chunk in chunks {
+        if first_failed.load(Ordering::Relaxed) {
+            break;
+        }
         let result = crate::review_input::review_chunks_checked(
             agent.as_ref(),
             prepared,
@@ -793,6 +808,35 @@ mod tests {
             .unwrap();
         assert_eq!(titles(&output), ["one", "two"]);
         assert_eq!(output.strategy.unwrap().check_failures, 1);
+    }
+
+    #[tokio::test]
+    async fn the_second_reviewer_stops_when_the_first_one_fails() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(|request: &wiremock::Request| {
+                let body = request.body_json::<serde_json::Value>().unwrap();
+                if body["model"] == FIRST {
+                    return ResponseTemplate::new(400);
+                }
+                let review = serde_json::json!({"model":"m","files_reviewed":1,"summary":"ok","findings":[]}).to_string();
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(300))
+                    .set_body_json(serde_json::json!({"choices":[{"message":{"content":review},"finish_reason":"stop"}]}))
+            })
+            .mount(&server)
+            .await;
+        let mut config = config(&server, "independent");
+        config.review.chunk_bytes = 1500;
+        let scm = RoutingScm::new(&[
+            ("src/a.rs", 120),
+            ("src/b.rs", 120),
+            ("src/c.rs", 120),
+            ("src/d.rs", 120),
+        ]);
+        assert!(crate::review::run_review(&config, &scm).await.is_err());
+        assert_eq!(models(&server).await, [FIRST, SECOND]);
     }
 
     #[tokio::test]
