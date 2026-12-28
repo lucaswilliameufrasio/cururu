@@ -479,9 +479,10 @@ fn render_header(output: &ReviewOutput, out: &mut String) {
 }
 
 /// How the review's usage splits between the models that read it; nothing
-/// when a single model did.
+/// when a single model did. With a strategy each share says what it paid for,
+/// since one model can both review and check the findings.
 fn render_usage_by_model(output: &ReviewOutput, out: &mut String) {
-    let part = |model: &str, usage: Option<&ProviderUsage>| {
+    let part = |model: &str, role: Option<&str>, usage: Option<&ProviderUsage>| {
         let mut facts = Vec::new();
         if output.show_cost {
             facts.push(usage.and_then(|usage| usage.cost).map_or_else(
@@ -496,26 +497,44 @@ fn render_usage_by_model(output: &ReviewOutput, out: &mut String) {
             ));
         }
         format!(
-            "`{}` {}",
+            "`{}`{} {}",
             neutralize_markers(model).replace('`', "'"),
+            role.map_or_else(String::new, |role| format!(" ({role})")),
             facts.join(", ")
         )
     };
+    let strategy = output.strategy.as_ref();
     let mut parts = Vec::new();
     match (&output.critical_review, &output.strategy) {
         (Some(critical), _) => {
-            parts.push(part(&critical.model, critical.usage.as_ref()));
+            parts.push(part(
+                &critical.model,
+                strategy.map(|_| "first review, critical paths"),
+                critical.usage.as_ref(),
+            ));
             if critical.chunks < critical.total_chunks {
-                parts.push(part(&output.model, critical.other_usage.as_ref()));
+                parts.push(part(
+                    &output.model,
+                    strategy.map(|_| "first review"),
+                    critical.other_usage.as_ref(),
+                ));
             }
         }
         (None, Some(strategy)) => {
-            parts.push(part(&output.model, strategy.first_usage.as_ref()));
+            parts.push(part(
+                &output.model,
+                Some("first review"),
+                strategy.first_usage.as_ref(),
+            ));
         }
         (None, None) => {}
     }
-    for pass in output.strategy.iter().flat_map(|report| &report.passes) {
-        parts.push(part(&pass.model, pass.usage.as_ref()));
+    for pass in strategy.iter().flat_map(|report| &report.passes) {
+        parts.push(part(
+            &pass.model,
+            Some(pass.role.label()),
+            pass.usage.as_ref(),
+        ));
     }
     if parts.len() > 1 {
         let _ = writeln!(out, "**By model (this review):** {}  ", parts.join("; "));
