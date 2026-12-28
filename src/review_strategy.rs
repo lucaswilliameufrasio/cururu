@@ -166,11 +166,34 @@ impl ExtraReviewers {
     }
 }
 
+/// What an extra pass did; one model can do more than one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassRole {
+    SecondReview,
+    /// Merged the findings both reviewers share.
+    Merge,
+    /// Tried to refute the findings, besides merging the shared ones.
+    Contest,
+}
+
+impl PassRole {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SecondReview => "second review",
+            Self::Merge => "merging duplicates",
+            Self::Contest => "contesting findings",
+        }
+    }
+}
+
 /// Usage of one extra pass over the review; `usage` is None when a call did
 /// not report it.
 #[derive(Debug, Clone, Serialize)]
 pub struct PassUsage {
     pub model: String,
+    pub role: PassRole,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<ReviewUsage>,
 }
@@ -295,6 +318,7 @@ pub async fn review_chunks(
     if let Some((model, _)) = &extra.second {
         report.passes.push(PassUsage {
             model: model.clone(),
+            role: PassRole::SecondReview,
             usage: sum_usage(
                 second
                     .iter()
@@ -371,6 +395,11 @@ pub async fn review_chunks(
     if !check_usage.is_empty() {
         report.passes.push(PassUsage {
             model: adversary_model.clone(),
+            role: if strategy.kind.contests() {
+                PassRole::Contest
+            } else {
+                PassRole::Merge
+            },
             usage: sum_usage(check_usage),
         });
     }
@@ -730,11 +759,33 @@ mod tests {
             "**Strategy:** `independent` (second reviewer `y/second` added 1 finding(s); 1 duplicate(s) merged)",
             "Findings merged as duplicates (1)",
             "| overflow | multiplication overflows |",
-            "**By model (this review):** `x/first` `$0.500000`; `y/second` `$0.500000`; `z/adversary` `$0.500000`",
+            "**By model (this review):** `x/first` (first review) `$0.500000`; `y/second` (second review) `$0.500000`; `z/adversary` (merging duplicates) `$0.500000`",
         ] {
             assert!(summary.contains(expected), "{expected}\n{summary}");
         }
         assert!(!summary.contains("Contested findings"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn a_model_with_two_roles_says_what_each_cost_paid_for() {
+        let server = provider(
+            vec![finding("overflow", "medium", 3)],
+            Some(vec![finding("truncates the input", "high", 9)]),
+            r#"{"duplicates":[],"refuted":[]}"#,
+        )
+        .await;
+        let mut config = config(&server, "independent");
+        // Without its own model, the first reviewer's also merges.
+        config.review.strategy.adversarial = None;
+        let output = crate::review::run_review(&config, &scm()).await.unwrap();
+        let summary = crate::output::render_summary_comment(&output);
+        let line = summary
+            .lines()
+            .find(|line| line.starts_with("**By model"))
+            .unwrap();
+        assert!(line.contains("`x/first` (first review) `$"), "{line}");
+        assert!(line.contains("`y/second` (second review) `$"), "{line}");
+        assert!(line.contains("`x/first` (merging duplicates) "), "{line}");
     }
 
     #[tokio::test]

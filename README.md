@@ -986,7 +986,9 @@ adversarial = "deepseek/deepseek-v4.1-flash-1017"     # adversarial, consensus
   finding is kept. If the second review fails, the first one is published and
   its files count as not confirmed, which prevents an auto-approval.
 - The summary adds `**Strategy:**`, and `**By model (this review):**` shows
-  each model's share of the cost. `api-review` applies the strategy and lists
+  the cost of each step and what it paid for. A model that does two steps
+  appears twice, for example `(first review)` and `(merging duplicates)`; the
+  amounts are different calls, not a double charge. `api-review` applies the strategy and lists
   the merged and contested findings under `strategy` in its JSON; codebase
   reviews and MCP reviews by your own agent use one reviewer.
 
