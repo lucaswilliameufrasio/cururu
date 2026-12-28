@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.13.1] - 2026-12-28
+
+### Bug Fixes
+
+- *(output)* Say what each model's cost paid for
+
+### Chores
+
+- Pin v6.13.0 OCI digest
+
 ## [6.13.0] - 2026-12-27
 
 ### Upgrade notes
